@@ -241,7 +241,6 @@ Notebooks in `ugbio_comparison/reports/`, executed with papermill (e.g. with `ge
 | `report_wo_gt.ipynb` | `run_no_gt_report` HDF5 files | `h5_statistics`, `h5_statistics_wgs`, `h5outfile`, `annotation_intervals_names` (comma-separated), `is_somatic`, `filtered_vcf`, `signature_plots_folder`, `cosmic_signatures`, `run_id`, `pipeline_version` |
 ## Sequins
 
-- `sequins_vcfeval --call-vcf --truth-vcf --eval-bed --ref-fasta --sdf-dir --output-prefix`: vcfeval of calls vs. the sequins truth; writes `<prefix>.concordance.h5` (concordance dataframe, key `concordance`).
 - `sequins_report --base-file-name ... --genomes ... --median-depths ... --detected ... --concordance-h5s ...`: HTML report (detected spikes, SNP/indel precision/recall/F1, discordant variants). The h5 list holds only the detected genomes, in the order of `--genomes`.
 
 ## Dependencies
