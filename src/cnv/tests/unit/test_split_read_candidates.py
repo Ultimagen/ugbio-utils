@@ -172,6 +172,38 @@ class TestNestedFilter:
         ]
 
 
+class TestDepthBins:
+    """mosdepth indexes its regions.bed.gz as 1-based (generic tabix format); the BED preset is 0-based."""
+
+    @pytest.fixture(params=["mosdepth", "bed"])
+    def tbx(self, request, tmp_path):
+        bed = tmp_path / "d.regions.bed"
+        bed.write_text("".join(f"chr1\t{s}\t{s + 100}\t{s / 100:.2f}\n" for s in range(0, 1_000, 100)))
+        if request.param == "mosdepth":
+            path = pysam.tabix_index(str(bed), seq_col=0, start_col=1, end_col=2, csi=True, force=True)
+        else:
+            path = pysam.tabix_index(str(bed), preset="bed", csi=True, force=True)
+        with pysam.TabixFile(path, index=path + ".csi") as t:
+            yield t
+
+    def test_only_the_overlapping_bins(self, tbx):
+        assert cu._depth_bins(tbx, "chr1", 100, 300)[0].tolist() == [100, 200]
+        assert cu._depth_bins(tbx, "chr1", 150, 250)[0].tolist() == [100, 200]
+        assert cu._depth_bins(tbx, "chr1", 0, 100)[0].tolist() == [0]
+
+    def test_depths_match_the_bins(self, tbx):
+        starts, depth = cu._depth_bins(tbx, "chr1", 100, 400)
+        assert starts.dtype == np.int64
+        assert depth.tolist() == [1.0, 2.0, 3.0]  # the depth column of the bins at 100, 200, 300
+
+    def test_no_htslib_warning_on_the_first_bin(self, tbx, capfd):
+        cu._depth_bins(tbx, "chr1", 0, 300)
+        assert "Coordinate <= 0" not in capfd.readouterr().err
+
+    def test_absent_contig(self, tbx):
+        assert len(cu._depth_bins(tbx, "chr2", 0, 300)[0]) == 0
+
+
 class TestScoreWithDepth:
     """Male chrX: 1 copy (depth 30) up to 40 kb, then a PAR (2 copies, depth 60) to the end, like PAR2."""
 

@@ -71,14 +71,24 @@ def dedup_clusters(c: pd.DataFrame, p: CandidateParams) -> pd.DataFrame:
 
 
 def _depth_bins(tbx: pysam.TabixFile, chrom: str, start: int, end: int) -> tuple[np.ndarray, np.ndarray]:
-    """Start and mean depth of the depth bins overlapping [start, end)."""
+    """
+    Start and mean depth of the depth bins overlapping [start, end).
+
+    mosdepth writes its .csi index as 1-based (generic tabix format, not the 0-based BED preset), so htslib sees each
+    bin [s, e) as [s - 1, e): fetch also returns the bin that starts at end, and warns "Coordinate <= 0" on the first
+    bin of a contig. The overlap is therefore checked here on the 0-based coordinates, and htslib is silenced.
+    """
     start, end = max(start, 0), max(end, 0)
     if end <= start:
         return np.array([], dtype=np.int64), np.array([])
+    verbosity = pysam.set_verbosity(0)
     try:
         rows = [x.split("\t") for x in tbx.fetch(chrom, start, end)]
     except ValueError:  # contig absent from the depth file
         return np.array([], dtype=np.int64), np.array([])
+    finally:
+        pysam.set_verbosity(verbosity)
+    rows = [r for r in rows if int(r[1]) < end and int(r[2]) > start]
     return np.array([int(r[1]) for r in rows], dtype=np.int64), np.array([float(r[3]) for r in rows])
 
 
