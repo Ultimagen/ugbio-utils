@@ -1,0 +1,664 @@
+[
+  {
+    "name": "germline default",
+    "flags": "--input a.cram",
+    "expected": {
+      "image_height": 100,
+      "image_width": 221,
+      "sample_heights": [
+        100
+      ],
+      "bands": [
+        {
+          "role": "reads",
+          "sample": 0,
+          "height": 100
+        }
+      ],
+      "reference_rows": 5,
+      "channels": {
+        "base": 5,
+        "flag_channels": [],
+        "extra_channels": [
+          "hmer_deletion_quality",
+          "hmer_insertion_quality",
+          "non_hmer_insertion_quality"
+        ],
+        "count": 8
+      },
+      "optimal_coverages": null,
+      "cap_at_optimal_coverage": false,
+      "prioritize_alt_supporting_reads": false,
+      "add_ins_size_channel": false,
+      "max_ins_size": null,
+      "haps_height": null,
+      "paired_end_mode": false,
+      "exp_double_image": false
+    }
+  },
+  {
+    "name": "explicit default channels",
+    "flags": "--input a.cram --channels hmer_deletion_quality,hmer_insertion_quality,non_hmer_insertion_quality",
+    "expected": {
+      "image_height": 100,
+      "image_width": 221,
+      "sample_heights": [
+        100
+      ],
+      "bands": [
+        {
+          "role": "reads",
+          "sample": 0,
+          "height": 100
+        }
+      ],
+      "reference_rows": 5,
+      "channels": {
+        "base": 5,
+        "flag_channels": [],
+        "extra_channels": [
+          "hmer_deletion_quality",
+          "hmer_insertion_quality",
+          "non_hmer_insertion_quality"
+        ],
+        "count": 8
+      },
+      "optimal_coverages": null,
+      "cap_at_optimal_coverage": false,
+      "prioritize_alt_supporting_reads": false,
+      "add_ins_size_channel": false,
+      "max_ins_size": null,
+      "haps_height": null,
+      "paired_end_mode": false,
+      "exp_double_image": false
+    }
+  },
+  {
+    "name": "channels with soft_clips",
+    "flags": "--input a.cram --channels hmer_deletion_quality,hmer_insertion_quality,non_hmer_insertion_quality,soft_clips",
+    "expected": {
+      "image_height": 100,
+      "image_width": 221,
+      "sample_heights": [
+        100
+      ],
+      "bands": [
+        {
+          "role": "reads",
+          "sample": 0,
+          "height": 100
+        }
+      ],
+      "reference_rows": 5,
+      "channels": {
+        "base": 5,
+        "flag_channels": [],
+        "extra_channels": [
+          "hmer_deletion_quality",
+          "hmer_insertion_quality",
+          "non_hmer_insertion_quality",
+          "soft_clips"
+        ],
+        "count": 9
+      },
+      "optimal_coverages": null,
+      "cap_at_optimal_coverage": false,
+      "prioritize_alt_supporting_reads": false,
+      "add_ins_size_channel": false,
+      "max_ins_size": null,
+      "haps_height": null,
+      "paired_end_mode": false,
+      "exp_double_image": false
+    }
+  },
+  {
+    "name": "channels with insert_seq",
+    "flags": "--input a.cram --channels hmer_deletion_quality,insert_seq,soft_clips",
+    "expected": {
+      "image_height": 100,
+      "image_width": 221,
+      "sample_heights": [
+        100
+      ],
+      "bands": [
+        {
+          "role": "reads",
+          "sample": 0,
+          "height": 100
+        }
+      ],
+      "reference_rows": 5,
+      "channels": {
+        "base": 5,
+        "flag_channels": [
+          "ins_seq"
+        ],
+        "extra_channels": [
+          "hmer_deletion_quality",
+          "soft_clips"
+        ],
+        "count": 8
+      },
+      "optimal_coverages": null,
+      "cap_at_optimal_coverage": false,
+      "prioritize_alt_supporting_reads": false,
+      "add_ins_size_channel": false,
+      "max_ins_size": null,
+      "haps_height": null,
+      "paired_end_mode": false,
+      "exp_double_image": false
+    }
+  },
+  {
+    "name": "ins size channel default max",
+    "flags": "--input a.cram --add-ins-size-channel",
+    "expected": {
+      "image_height": 100,
+      "image_width": 221,
+      "sample_heights": [
+        100
+      ],
+      "bands": [
+        {
+          "role": "reads",
+          "sample": 0,
+          "height": 100
+        }
+      ],
+      "reference_rows": 5,
+      "channels": {
+        "base": 5,
+        "flag_channels": [
+          "ins_size"
+        ],
+        "extra_channels": [
+          "hmer_deletion_quality",
+          "hmer_insertion_quality",
+          "non_hmer_insertion_quality"
+        ],
+        "count": 9
+      },
+      "optimal_coverages": null,
+      "cap_at_optimal_coverage": false,
+      "prioritize_alt_supporting_reads": false,
+      "add_ins_size_channel": true,
+      "max_ins_size": 10,
+      "haps_height": null,
+      "paired_end_mode": false,
+      "exp_double_image": false
+    }
+  },
+  {
+    "name": "ins size channel explicit max",
+    "flags": "--input a.cram --add-ins-size-channel --max-ins-size 50",
+    "expected": {
+      "image_height": 100,
+      "image_width": 221,
+      "sample_heights": [
+        100
+      ],
+      "bands": [
+        {
+          "role": "reads",
+          "sample": 0,
+          "height": 100
+        }
+      ],
+      "reference_rows": 5,
+      "channels": {
+        "base": 5,
+        "flag_channels": [
+          "ins_size"
+        ],
+        "extra_channels": [
+          "hmer_deletion_quality",
+          "hmer_insertion_quality",
+          "non_hmer_insertion_quality"
+        ],
+        "count": 9
+      },
+      "optimal_coverages": null,
+      "cap_at_optimal_coverage": false,
+      "prioritize_alt_supporting_reads": false,
+      "add_ins_size_channel": true,
+      "max_ins_size": 50,
+      "haps_height": null,
+      "paired_end_mode": false,
+      "exp_double_image": false
+    }
+  },
+  {
+    "name": "haps8",
+    "flags": "--input a.cram --add-ins-size-channel --max-ins-size 50 --exp-pangenome-haps h.cram --haps-height 16",
+    "expected": {
+      "image_height": 121,
+      "image_width": 221,
+      "sample_heights": [
+        100,
+        21
+      ],
+      "bands": [
+        {
+          "role": "reads",
+          "sample": 0,
+          "height": 100
+        },
+        {
+          "role": "haplotypes",
+          "sample": null,
+          "height": 21
+        }
+      ],
+      "reference_rows": 5,
+      "channels": {
+        "base": 5,
+        "flag_channels": [
+          "ins_size"
+        ],
+        "extra_channels": [
+          "hmer_deletion_quality",
+          "hmer_insertion_quality",
+          "non_hmer_insertion_quality"
+        ],
+        "count": 9
+      },
+      "optimal_coverages": null,
+      "cap_at_optimal_coverage": false,
+      "prioritize_alt_supporting_reads": false,
+      "add_ins_size_channel": true,
+      "max_ins_size": 50,
+      "haps_height": 16,
+      "paired_end_mode": false,
+      "exp_double_image": false
+    }
+  },
+  {
+    "name": "haplotypes without haps-height",
+    "flags": "--input a.cram --exp-pangenome-haps h.cram",
+    "expected": {
+      "image_height": 200,
+      "image_width": 221,
+      "sample_heights": [
+        100,
+        100
+      ],
+      "bands": [
+        {
+          "role": "reads",
+          "sample": 0,
+          "height": 100
+        },
+        {
+          "role": "haplotypes",
+          "sample": null,
+          "height": 100
+        }
+      ],
+      "reference_rows": 5,
+      "channels": {
+        "base": 5,
+        "flag_channels": [],
+        "extra_channels": [
+          "hmer_deletion_quality",
+          "hmer_insertion_quality",
+          "non_hmer_insertion_quality"
+        ],
+        "count": 8
+      },
+      "optimal_coverages": null,
+      "cap_at_optimal_coverage": false,
+      "prioritize_alt_supporting_reads": false,
+      "add_ins_size_channel": false,
+      "max_ins_size": null,
+      "haps_height": null,
+      "paired_end_mode": false,
+      "exp_double_image": false
+    }
+  },
+  {
+    "name": "two samples",
+    "flags": "--input 'a.cram;b.cram'",
+    "expected": {
+      "image_height": 200,
+      "image_width": 221,
+      "sample_heights": [
+        100,
+        100
+      ],
+      "bands": [
+        {
+          "role": "reads",
+          "sample": 0,
+          "height": 100
+        },
+        {
+          "role": "reads",
+          "sample": 1,
+          "height": 100
+        }
+      ],
+      "reference_rows": 5,
+      "channels": {
+        "base": 5,
+        "flag_channels": [],
+        "extra_channels": [
+          "hmer_deletion_quality",
+          "hmer_insertion_quality",
+          "non_hmer_insertion_quality"
+        ],
+        "count": 8
+      },
+      "optimal_coverages": null,
+      "cap_at_optimal_coverage": false,
+      "prioritize_alt_supporting_reads": false,
+      "add_ins_size_channel": false,
+      "max_ins_size": null,
+      "haps_height": null,
+      "paired_end_mode": false,
+      "exp_double_image": false
+    }
+  },
+  {
+    "name": "two samples plus haplotypes",
+    "flags": "--input 'a.cram;b.cram' --exp-pangenome-haps h.cram --haps-height 16",
+    "expected": {
+      "image_height": 221,
+      "image_width": 221,
+      "sample_heights": [
+        100,
+        100,
+        21
+      ],
+      "bands": [
+        {
+          "role": "reads",
+          "sample": 0,
+          "height": 100
+        },
+        {
+          "role": "reads",
+          "sample": 1,
+          "height": 100
+        },
+        {
+          "role": "haplotypes",
+          "sample": null,
+          "height": 21
+        }
+      ],
+      "reference_rows": 5,
+      "channels": {
+        "base": 5,
+        "flag_channels": [],
+        "extra_channels": [
+          "hmer_deletion_quality",
+          "hmer_insertion_quality",
+          "non_hmer_insertion_quality"
+        ],
+        "count": 8
+      },
+      "optimal_coverages": null,
+      "cap_at_optimal_coverage": false,
+      "prioritize_alt_supporting_reads": false,
+      "add_ins_size_channel": false,
+      "max_ins_size": null,
+      "haps_height": 16,
+      "paired_end_mode": false,
+      "exp_double_image": false
+    }
+  },
+  {
+    "name": "paired end one sample",
+    "flags": "--input a.cram --paired-end-mode",
+    "expected": {
+      "image_height": 200,
+      "image_width": 221,
+      "sample_heights": [
+        100,
+        100
+      ],
+      "bands": [
+        {
+          "role": "reads",
+          "sample": 0,
+          "height": 100
+        },
+        {
+          "role": "mate",
+          "sample": 0,
+          "height": 100
+        }
+      ],
+      "reference_rows": 5,
+      "channels": {
+        "base": 5,
+        "flag_channels": [],
+        "extra_channels": [
+          "hmer_deletion_quality",
+          "hmer_insertion_quality",
+          "non_hmer_insertion_quality"
+        ],
+        "count": 8
+      },
+      "optimal_coverages": null,
+      "cap_at_optimal_coverage": false,
+      "prioritize_alt_supporting_reads": false,
+      "add_ins_size_channel": false,
+      "max_ins_size": null,
+      "haps_height": null,
+      "paired_end_mode": true,
+      "exp_double_image": false
+    }
+  },
+  {
+    "name": "paired end two samples",
+    "flags": "--input 'a.cram;b.cram' --paired-end-mode",
+    "expected": {
+      "image_height": 400,
+      "image_width": 221,
+      "sample_heights": [
+        100,
+        100,
+        100,
+        100
+      ],
+      "bands": [
+        {
+          "role": "reads",
+          "sample": 0,
+          "height": 100
+        },
+        {
+          "role": "mate",
+          "sample": 0,
+          "height": 100
+        },
+        {
+          "role": "reads",
+          "sample": 1,
+          "height": 100
+        },
+        {
+          "role": "mate",
+          "sample": 1,
+          "height": 100
+        }
+      ],
+      "reference_rows": 5,
+      "channels": {
+        "base": 5,
+        "flag_channels": [],
+        "extra_channels": [
+          "hmer_deletion_quality",
+          "hmer_insertion_quality",
+          "non_hmer_insertion_quality"
+        ],
+        "count": 8
+      },
+      "optimal_coverages": null,
+      "cap_at_optimal_coverage": false,
+      "prioritize_alt_supporting_reads": false,
+      "add_ins_size_channel": false,
+      "max_ins_size": null,
+      "haps_height": null,
+      "paired_end_mode": true,
+      "exp_double_image": false
+    }
+  },
+  {
+    "name": "exp double image",
+    "flags": "--input a.cram --exp-double-image",
+    "expected": {
+      "image_height": 200,
+      "image_width": 221,
+      "sample_heights": [
+        100,
+        100
+      ],
+      "bands": [
+        {
+          "role": "reads",
+          "sample": 0,
+          "height": 100
+        },
+        {
+          "role": "reads_double",
+          "sample": 0,
+          "height": 100
+        }
+      ],
+      "reference_rows": 5,
+      "channels": {
+        "base": 5,
+        "flag_channels": [],
+        "extra_channels": [
+          "hmer_deletion_quality",
+          "hmer_insertion_quality",
+          "non_hmer_insertion_quality"
+        ],
+        "count": 8
+      },
+      "optimal_coverages": null,
+      "cap_at_optimal_coverage": false,
+      "prioritize_alt_supporting_reads": false,
+      "add_ins_size_channel": false,
+      "max_ins_size": null,
+      "haps_height": null,
+      "paired_end_mode": false,
+      "exp_double_image": true
+    }
+  },
+  {
+    "name": "image height and width",
+    "flags": "--input a.cram --image-height 50 --image-width 151",
+    "expected": {
+      "image_height": 50,
+      "image_width": 151,
+      "sample_heights": [
+        50
+      ],
+      "bands": [
+        {
+          "role": "reads",
+          "sample": 0,
+          "height": 50
+        }
+      ],
+      "reference_rows": 5,
+      "channels": {
+        "base": 5,
+        "flag_channels": [],
+        "extra_channels": [
+          "hmer_deletion_quality",
+          "hmer_insertion_quality",
+          "non_hmer_insertion_quality"
+        ],
+        "count": 8
+      },
+      "optimal_coverages": null,
+      "cap_at_optimal_coverage": false,
+      "prioritize_alt_supporting_reads": false,
+      "add_ins_size_channel": false,
+      "max_ins_size": null,
+      "haps_height": null,
+      "paired_end_mode": false,
+      "exp_double_image": false
+    }
+  },
+  {
+    "name": "image width equals form",
+    "flags": "--input a.cram --image-width=151",
+    "expected": {
+      "image_height": 100,
+      "image_width": 151,
+      "sample_heights": [
+        100
+      ],
+      "bands": [
+        {
+          "role": "reads",
+          "sample": 0,
+          "height": 100
+        }
+      ],
+      "reference_rows": 5,
+      "channels": {
+        "base": 5,
+        "flag_channels": [],
+        "extra_channels": [
+          "hmer_deletion_quality",
+          "hmer_insertion_quality",
+          "non_hmer_insertion_quality"
+        ],
+        "count": 8
+      },
+      "optimal_coverages": null,
+      "cap_at_optimal_coverage": false,
+      "prioritize_alt_supporting_reads": false,
+      "add_ins_size_channel": false,
+      "max_ins_size": null,
+      "haps_height": null,
+      "paired_end_mode": false,
+      "exp_double_image": false
+    }
+  },
+  {
+    "name": "duplicate optimal coverages",
+    "flags": "--input a.cram --optimal-coverages 40 --optimal-coverages 1000",
+    "expected": {
+      "image_height": 100,
+      "image_width": 221,
+      "sample_heights": [
+        100
+      ],
+      "bands": [
+        {
+          "role": "reads",
+          "sample": 0,
+          "height": 100
+        }
+      ],
+      "reference_rows": 5,
+      "channels": {
+        "base": 5,
+        "flag_channels": [],
+        "extra_channels": [
+          "hmer_deletion_quality",
+          "hmer_insertion_quality",
+          "non_hmer_insertion_quality"
+        ],
+        "count": 8
+      },
+      "optimal_coverages": [
+        1000
+      ],
+      "cap_at_optimal_coverage": false,
+      "prioritize_alt_supporting_reads": false,
+      "add_ins_size_channel": false,
+      "max_ins_size": null,
+      "haps_height": null,
+      "paired_end_mode": false,
+      "exp_double_image": false
+    }
+  }
+]
