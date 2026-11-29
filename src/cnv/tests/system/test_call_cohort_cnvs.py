@@ -1,6 +1,6 @@
 """
 call_cohort_cnvs and build_cohort_counts end to end on the synthetic cohort and sample of
-src/cnv/tests/resources/cohort_cnv against the R cn.mops paths (make_cohort_cnv_goldens.sh): the single-sample mode,
+src/cnv/tests/resources/cohort_cnv against the outputs of the R cn.mops paths (expected_*): the single-sample mode,
 the cohort mode, and the BED accepted by process_cnvs.
 """
 

@@ -1,6 +1,6 @@
 """
-The cohort CNV model against the R cn.mops package (Ultimagen fork): expected values from R
-(src/cnv/tests/resources/cohort_cnv/make_cohort_cnv_goldens.sh, run in ugbio_cnv:1.36.1, and the .cn.mopsC values
+The cohort CNV model against the R cn.mops package (Ultimagen fork): expected values from R (the expected_* files of
+src/cnv/tests/resources/cohort_cnv, made with the R cn.mops scripts of ugbio_cnv:1.36.1, and the .cn.mopsC values
 below).
 """
 

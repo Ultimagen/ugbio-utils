@@ -1,8 +1,9 @@
 """
-Synthetic inputs of the cohort CNV caller tests (src/cnv/tests/resources/cohort_cnv), see make_cohort_cnv_goldens.sh.
+Synthetic inputs of the cohort CNV caller tests (src/cnv/tests/resources/cohort_cnv); the expected_* files are the
+outputs of the R cn.mops scripts of ugbio_cnv:1.36.1 on them.
 
-A 1 kb binned cohort (chr1, chr2, chrX, chrY; males and females) as CSV.gz (converted to a GRanges RDS by the
-goldens script) and as the cohort parquet, its ploidy file with the test sample (a male) last, a per-base style
+A 1 kb binned cohort (chr1, chr2, chrX, chrY; males and females) as CSV.gz (converted to a GRanges RDS for the
+R scripts) and as the cohort parquet, its ploidy file with the test sample (a male) last, a per-base style
 bedGraph of the test sample with deletions and duplications, and the .fai.
 """
 
