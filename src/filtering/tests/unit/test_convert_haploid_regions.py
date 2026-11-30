@@ -26,6 +26,18 @@ class TestInRegions:
         assert _in_regions("chrX", 10000, _HG38_PAR) is False
         assert _in_regions("chrX", 10001, _HG38_PAR) is True
 
+    def test_block_starting_before_par_overlaps(self):
+        assert _in_regions("chrX", 9000, _HG38_PAR, end=10001) is True
+
+    def test_block_ending_at_par_start_does_not_overlap(self):
+        assert _in_regions("chrX", 9000, _HG38_PAR, end=10000) is False
+
+    def test_block_starting_inside_par_overlaps(self):
+        assert _in_regions("chrX", 2781000, _HG38_PAR, end=2800000) is True
+
+    def test_block_spanning_par_overlaps(self):
+        assert _in_regions("chrX", 9000, _HG38_PAR, end=3000000) is True
+
     def test_autosome_not_in_par(self):
         assert _in_regions("chr1", 1000000, _HG38_PAR) is False
 
@@ -95,12 +107,17 @@ class TestConvertHaploidRegions:
         header.add_sample("SAMPLE")
         for chrom in ("chrX", "chrY", "chr1"):
             header.add_line(f"##contig=<ID={chrom}>")
+        header.add_line('##INFO=<ID=END,Number=1,Type=Integer,Description="End position">')
         header.add_line('##FORMAT=<ID=GT,Number=1,Type=String,Description="Genotype">')
         header.add_line('##FORMAT=<ID=GQ,Number=1,Type=Integer,Description="Genotype Quality">')
         header.add_line('##FORMAT=<ID=PL,Number=G,Type=Integer,Description="Phred-scaled likelihoods">')
         vcf = pysam.VariantFile(vcf_path, "wz", header=header)
-        for chrom, pos, gt, pls in records:
-            rec = vcf.new_record(contig=chrom, start=pos - 1, stop=pos, alleles=("A", "G"))
+        for chrom, pos, gt, pls, *block_end in records:
+            if block_end:
+                # gVCF reference block spanning [pos, END]
+                rec = vcf.new_record(contig=chrom, start=pos - 1, stop=block_end[0], alleles=("A", "<*>"))
+            else:
+                rec = vcf.new_record(contig=chrom, start=pos - 1, stop=pos, alleles=("A", "G"))
             rec.samples["SAMPLE"]["GT"] = gt
             rec.samples["SAMPLE"]["GQ"] = 30
             rec.samples["SAMPLE"]["PL"] = pls
@@ -126,6 +143,29 @@ class TestConvertHaploidRegions:
         assert len(results[0].samples[0]["PL"]) == 3
         assert len(results[1].samples[0]["PL"]) == 3
         assert len(results[2].samples[0]["PL"]) == 2
+
+    def test_gvcf_blocks_overlapping_par_preserved(self, tmp_path):
+        records = [
+            ("chrX", 5000, (0, 0), [0, 30, 300], 9000),  # ends before PAR1 -> converted
+            ("chrX", 9500, (0, 0), [0, 30, 300], 10500),  # starts before PAR1, ends inside -> preserved
+            ("chrX", 2781000, (0, 0), [0, 30, 300], 2782000),  # starts inside PAR1, ends after -> preserved
+            ("chrX", 2782000, (0, 0), [0, 30, 300], 2783000),  # after PAR1 -> converted
+            ("chrX", 155700000, (0, 0), [0, 30, 300], 155800000),  # runs into PAR2 -> preserved
+        ]
+        input_vcf = self._make_test_vcf(tmp_path, records)
+        output_vcf = str(tmp_path / "output.vcf.gz")
+
+        convert_haploid_regions(input_vcf, output_vcf, self._write_par_bed(tmp_path))
+
+        with pysam.VariantFile(output_vcf) as reader:
+            results = [(rec.stop, rec.samples[0]["GT"], rec.samples[0]["PL"]) for rec in reader]
+
+        assert [stop for stop, _, _ in results] == [r[4] for r in records]
+        assert results[0][1:] == ((0,), (0, 300))
+        assert results[1][1:] == ((0, 0), (0, 30, 300))
+        assert results[2][1:] == ((0, 0), (0, 30, 300))
+        assert results[3][1:] == ((0,), (0, 300))
+        assert results[4][1:] == ((0, 0), (0, 30, 300))
 
     def test_par_bed_defines_sex_chromosomes(self, tmp_path):
         records = [("chrX", 5000000, (1, 1), [60, 30, 0])]

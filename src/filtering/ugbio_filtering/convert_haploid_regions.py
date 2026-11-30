@@ -12,8 +12,15 @@ import pysam
 _MIN_PROBABILITY = 1e-300
 
 
-def _in_regions(chrom: str, pos: int, regions: list[tuple[str, int, int]]) -> bool:
-    return any(c == chrom and s < pos <= e for c, s, e in regions)
+def _in_regions(chrom: str, pos: int, regions: list[tuple[str, int, int]], end: int | None = None) -> bool:
+    """Return True if the 1-based closed interval [pos, end] overlaps any 0-based half-open region.
+
+    ``end`` defaults to ``pos`` (single position). For gVCF reference blocks pass INFO/END, so a
+    block that starts outside a PAR but extends into it counts as PAR and is left unchanged.
+    """
+    if end is None:
+        end = pos
+    return any(c == chrom and s < end and pos <= e for c, s, e in regions)
 
 
 def _read_par_regions(par_regions: str) -> dict[str, list[tuple[str, int, int]]]:
@@ -70,7 +77,7 @@ def convert_haploid_regions(input_vcf: str, output_vcf: str, par_regions: str) -
     writer = pysam.VariantFile(output_vcf, mode="wz", header=reader.header)
     for variant in reader:
         chrom_regions = regions_by_chrom.get(variant.chrom)
-        if chrom_regions is not None and not _in_regions(variant.chrom, variant.pos, chrom_regions):
+        if chrom_regions is not None and not _in_regions(variant.chrom, variant.pos, chrom_regions, end=variant.stop):
             writer.write(_convert_to_haploid(variant))
         else:
             writer.write(variant)
