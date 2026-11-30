@@ -167,6 +167,52 @@ class TestConvertHaploidRegions:
         assert results[3][1:] == ((0,), (0, 300))
         assert results[4][1:] == ((0, 0), (0, 30, 300))
 
+    _MIXED_RECORDS = (
+        ("chr1", 1000000, (0, 1), [30, 0, 40]),
+        ("chr1", 1000100, (0, 0), [0, 30, 300], 1000200),
+        ("chrX", 5000, (0, 0), [0, 30, 300], 9000),
+        ("chrX", 9500, (0, 0), [0, 30, 300], 10500),
+        ("chrX", 5000000, (1, 1), [60, 30, 0]),
+        ("chrY", 3000000, (0, 0), [0, 30, 300], 3000100),
+    )
+
+    def test_indexed_input_copies_other_contigs_verbatim(self, tmp_path):
+        input_vcf = self._make_test_vcf(tmp_path, self._MIXED_RECORDS)
+        output_vcf = str(tmp_path / "output.vcf.gz")
+
+        convert_haploid_regions(input_vcf, output_vcf, self._write_par_bed(tmp_path), threads=2)
+
+        def body_lines(path):
+            with pysam.BGZFile(path) as fh:
+                return [line for line in fh.read().decode().splitlines() if not line.startswith("#")]
+
+        in_lines, out_lines = body_lines(input_vcf), body_lines(output_vcf)
+        assert out_lines[:2] == in_lines[:2]  # chr1 copied as raw text
+        with pysam.VariantFile(output_vcf) as reader:
+            gts = [rec.samples[0]["GT"] for rec in reader]
+        assert gts == [(0, 1), (0, 0), (0,), (0, 0), (1,), (0,)]
+
+    def test_indexed_and_unindexed_inputs_give_same_genotypes(self, tmp_path):
+        indexed_vcf = self._make_test_vcf(tmp_path, self._MIXED_RECORDS)
+        plain_vcf = str(tmp_path / "input.vcf")
+        with pysam.BGZFile(indexed_vcf) as src, open(plain_vcf, "wb") as dst:
+            dst.write(src.read())
+        par_bed = self._write_par_bed(tmp_path)
+
+        results = []
+        for name, input_vcf in (("indexed", indexed_vcf), ("plain", plain_vcf)):
+            output_vcf = str(tmp_path / f"{name}.out.vcf.gz")
+            convert_haploid_regions(input_vcf, output_vcf, par_bed)
+            with pysam.VariantFile(output_vcf) as reader:
+                results.append(
+                    [
+                        (r.chrom, r.pos, r.stop, r.samples[0]["GT"], r.samples[0]["GQ"], r.samples[0]["PL"])
+                        for r in reader
+                    ]
+                )
+        assert results[0] == results[1]
+        assert len(results[0]) == len(self._MIXED_RECORDS)
+
     def test_par_bed_defines_sex_chromosomes(self, tmp_path):
         records = [("chrX", 5000000, (1, 1), [60, 30, 0])]
         input_vcf = self._make_test_vcf(tmp_path, records)
