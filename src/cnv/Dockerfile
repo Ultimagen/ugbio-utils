@@ -46,4 +46,3 @@ ENV PATH="/opt/venv/bin:$PATH"
 USER ugbio
 
 WORKDIR /home/ugbio
-
