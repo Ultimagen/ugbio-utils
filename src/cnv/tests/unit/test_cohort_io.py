@@ -1,6 +1,7 @@
 """The file formats of the cohort CNV caller: bedGraph means per bin (as bedtools map), cohort parquet, BED text."""
 
 import gzip
+import math
 import shutil
 import subprocess
 from pathlib import Path
@@ -184,7 +185,9 @@ def test_exp_within_two_ulp():
     rng = np.random.default_rng(3)
     a = np.concatenate([rng.uniform(-700, 700, 200000), rng.uniform(-2, 2, 200000), [0.0, -700.0, 700.0]])
     ours = np.array([_exp(v) for v in a])
-    np.testing.assert_allclose(ours, np.exp(a), rtol=4.5e-16, atol=0)
+    # against libm (math.exp), not np.exp: np.exp is not correctly rounded on CPUs with AVX512 (about 1 ulp off)
+    ref = np.array([math.exp(v) for v in a])
+    assert (np.abs(ours - ref) / np.spacing(ref)).max() <= 2
     assert _exp(-800.0) == _exp(-700.0)  # clamped: the E-step floors those terms anyway
 
 
