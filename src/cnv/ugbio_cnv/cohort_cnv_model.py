@@ -407,8 +407,6 @@ def _breakpoint_statistic(x: np.ndarray, min_seg: int) -> np.ndarray:
     stat = np.zeros(m)
     if m < 2:  # noqa: PLR2004
         return stat
-    if min_seg > 2:  # noqa: PLR2004
-        raise NotImplementedError("local maximum suppression (minSeg > 2) is not ported")
     eps = np.quantile(np.abs(np.diff(x)), 0.75)
     cand, tt, dof = _segment_tests(x, eps, min_seg, max(_SEG_MAX_INT, min_seg + 5), _SEG_CYBER_WEIGHT)
     if len(cand):
@@ -416,7 +414,26 @@ def _breakpoint_statistic(x: np.ndarray, min_seg: int) -> np.ndarray:
         ok = ~np.isnan(tt)
         p[ok] = neg_log_t_sf(tt[ok], dof[ok])
         stat[cand] = _max_pvalue(p, _SEG_DELTA)
+    # EXPERIMENT: the minSeg > 2 local maxima at every minSeg (minSeg 2: half 1); cn.mops skips it at minSeg <= 2
+    stat = _local_maxima(stat, min_seg // 2)
     return stat
+
+
+def _local_maxima(stat: np.ndarray, half: int) -> np.ndarray:
+    """
+    C segment with minSeg > 2: a position whose statistic is below that of a position up to `half` away is set to 0
+    (positions with i - half > 0 and i + half < n only; ties are kept).
+    """
+    m = len(stat)
+    out = stat.copy()
+    lo, hi = half + 1, m - half  # positions lo..hi-1 are checked
+    if hi > lo:
+        mid = stat[lo:hi]
+        below = np.zeros(hi - lo, dtype=bool)
+        for j in range(1, half + 1):
+            below |= (stat[lo - j : hi - j] > mid) | (stat[lo + j : hi + j] > mid)
+        out[lo:hi][below] = 0
+    return out
 
 
 def _merge_segments(
