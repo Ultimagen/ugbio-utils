@@ -16,7 +16,10 @@ GENOME_TITLES = {
     "sequins_clinical": "Sequins WGS Clinical Control Set",
     "sequins_core": "Sequins WGS Core Control Set",
 }
-DISCORDANT_COLUMNS = ["class", "type", "chrom", "pos", "ref", "alt", "gt", "qual", "filter", "DP"]
+DISCORDANT_COLUMNS = [
+    *("class", "type", "indel_classify", "indel_length", "is_hmer_indel"),
+    *("chrom", "pos", "ref", "alt", "gt", "qual", "filter", "DP"),
+]
 
 
 def parse_args(argv: list[str]) -> argparse.Namespace:
@@ -62,6 +65,12 @@ def metrics_table(conc: pd.DataFrame) -> pd.DataFrame:
     return pd.DataFrame(rows, columns=["type", "TP (truth)", "TP (call)", "FP", "FN", "precision", "recall", "F1"])
 
 
+def _val(v: pd.Series, key: str, default="."):
+    """Value of a record field, or default if the column is absent or null."""
+    x = v.get(key)
+    return default if x is None or pd.isna(x) else x
+
+
 def discordant_table(conc: pd.DataFrame) -> pd.DataFrame:
     """The FP and FN records (FP first), each sorted by position."""
     rows = []
@@ -76,6 +85,9 @@ def discordant_table(conc: pd.DataFrame) -> pd.DataFrame:
                 [
                     variant_class,
                     "indels" if v["indel"] else "snps",
+                    _val(v, "indel_classify"),
+                    _val(v, "indel_length"),
+                    _val(v, "hmer_indel_length", 0) > 0,
                     v["chrom"],
                     v["pos"],
                     ref,

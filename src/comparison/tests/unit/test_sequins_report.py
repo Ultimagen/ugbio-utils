@@ -40,10 +40,13 @@ def test_metrics_table():
 
 
 def test_discordant_table():
-    conc = pd.DataFrame([row("TP", "TP"), row("FP", None, pos=5), row(None, "FN", ("A", "AT"), 7, (None,), (0, 1))])
+    fn_row = row(None, "FN", ("A", "AT"), 7, (None,), (0, 1), indel_classify="ins", indel_length=1, hmer_indel_length=2)
+    conc = pd.DataFrame([row("TP", "TP"), row("FP", None, pos=5), fn_row])
     fp, fn = sequins_report.discordant_table(conc).to_dict("records")
     assert (fp["class"], fp["type"], fp["pos"], fp["alt"], fp["gt"], fp["DP"]) == ("FP", "snps", 5, "C", "0/1", 17)
     assert (fn["class"], fn["type"], fn["alt"]) == ("FN", "indels", "AT")
+    assert (fn["indel_classify"], fn["indel_length"], fn["is_hmer_indel"]) == ("ins", 1, True)
+    assert (fp["indel_classify"], fp["is_hmer_indel"]) == (".", False)
 
 
 def test_report_detected_and_not(tmp_path):
