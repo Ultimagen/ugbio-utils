@@ -4,10 +4,12 @@ Caller must ensure that the input VCF is of male samples."""
 from __future__ import annotations
 
 import argparse
+import math
 
-import numpy as np
 import pysam
-from ugbio_core.math_utils import phred, unphred
+
+# Floor for normalized probabilities before phred-scaling (avoids log10(0)).
+_MIN_PROBABILITY = 1e-300
 
 
 def _in_regions(chrom: str, pos: int, regions: list[tuple[str, int, int]]) -> bool:
@@ -36,16 +38,19 @@ def _convert_to_haploid(variant: pysam.VariantRecord) -> pysam.VariantRecord:
     if len(pls) <= num_alleles:
         return variant
 
-    hom_pls = np.asarray([pls[i * (i + 1) // 2 + i] for i in range(num_alleles)])
-    probabilities = unphred(hom_pls - hom_pls.min())
-    normalized_probabilities = probabilities / probabilities.sum()
-    haploid_pls = np.rint(phred(np.maximum(normalized_probabilities, 1e-300))).astype(int).tolist()
+    # Plain Python rather than numpy: arrays have 2-3 elements, so numpy call overhead dominates.
+    # round() is round-half-to-even like np.rint, so results match the numpy implementation.
+    hom_pls = [pls[i * (i + 3) // 2] for i in range(num_alleles)]
+    min_hom_pl = min(hom_pls)
+    probabilities = [10 ** (-(pl - min_hom_pl) / 10) for pl in hom_pls]
+    total = sum(probabilities)
+    haploid_pls = [round(-10 * math.log10(max(p / total, _MIN_PROBABILITY))) for p in probabilities]
     min_pl = min(haploid_pls)
     haploid_pls = [pl - min_pl for pl in haploid_pls]
 
-    sorted_pls = sorted((pl, allele) for allele, pl in enumerate(haploid_pls))
-    called = sorted_pls[0][1]
-    gq = sorted_pls[1][0] if len(sorted_pls) > 1 else 0
+    # Called allele is the lowest-index allele with PL 0; GQ is the second-smallest PL.
+    called = haploid_pls.index(0)
+    gq = min((pl for allele, pl in enumerate(haploid_pls) if allele != called), default=0)
 
     if call["GT"][0] is None:
         called = None
