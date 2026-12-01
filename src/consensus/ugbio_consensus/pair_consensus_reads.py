@@ -11,8 +11,10 @@ For every stem that has both digits and a ``po`` of F1R2 or F2R1, this writes th
 unaligned pair, adjacent and named ``<stem>2``:
 
 * R1 is the forward read for F1R2 and the reverse read for F2R1; flags 77 (R1) and 141 (R2).
-* The reverse read is reverse-complemented (quality reversed), because a mate is given to the aligner as
-  it was sequenced. ``tp``/``t0`` stay as they are: the read group declares them reference-oriented.
+* The reverse read is reverse-complemented, and its quality, ``tp`` and ``t0`` reversed, because a mate is
+  given to the aligner as it was sequenced. UA (``--tp reference``) reverses ``tp`` together with the
+  sequence when it aligns a read to the reverse strand, so a ``tp`` left in reference order would come out
+  mirrored: each hmer would carry the ``tp`` of the hmer at the opposite end of the read.
 
 Everything else is written unchanged: reads with no partner, a ``po`` other than F1R2/F2R1, partners
 that disagree on ``po`` or ``CS``, and partners that both lack ``CS`` (nothing shows they are one molecule).
@@ -83,12 +85,20 @@ def _tag(read, tag):
     return read.get_tag(tag) if read.has_tag(tag) else None
 
 
+def _reverse_tags(read, tags=("tp", "t0")):
+    """Reverse the per-base array/string tags; pysam keeps the array subtype from the typecode."""
+    for tag in tags:
+        if read.has_tag(tag):
+            read.set_tag(tag, read.get_tag(tag)[::-1])
+
+
 def _make_pair(forward, reverse, po: str):
     """Turn the two strand reads into R1/R2 records, in sequencing orientation, sharing one name."""
     stem = forward.query_name[:-1]
     seq, qual = reverse.query_sequence, reverse.query_qualities
     reverse.query_sequence = seq.translate(_COMPLEMENT)[::-1]
     reverse.query_qualities = qual[::-1]
+    _reverse_tags(reverse)
     r1, r2 = (forward, reverse) if po == "F1R2" else (reverse, forward)
     r1.query_name = r2.query_name = stem + PAIR_SUFFIX
     r1.flag, r2.flag = R1_FLAG, R2_FLAG
