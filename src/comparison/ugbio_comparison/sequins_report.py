@@ -26,6 +26,7 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
     ap = argparse.ArgumentParser(prog="sequins_report", description=__doc__)
     ap.add_argument("--base-file-name", required=True, help="Sample name, shown in the report title")
     ap.add_argument("--output", default="report.html", help="Output HTML file (default: %(default)s)")
+    ap.add_argument("--output-h5", default="report.h5", help="Output metrics HDF5 file (default: %(default)s)")
     ap.add_argument("--input-crams", nargs="+", required=True, help="Paths of the input CRAMs the reads came from")
     ap.add_argument("--target-coverage", type=int, required=True, help="Coverage the detected genomes were set to")
     ap.add_argument("--min-median-depth", type=int, required=True, help="Detection threshold on the median depth")
@@ -101,7 +102,8 @@ def discordant_table(conc: pd.DataFrame) -> pd.DataFrame:
     return pd.DataFrame(rows, columns=DISCORDANT_COLUMNS)
 
 
-def build_report(args: argparse.Namespace) -> str:
+def build_report(args: argparse.Namespace) -> tuple[str, pd.DataFrame]:
+    """The HTML report and the per-genome metrics table (depth, detected, target coverage, FP and FN counts)."""
     title = html.escape(args.base_file_name)
     detected = [d == "true" for d in args.detected]
     names = [g for g, d in zip(args.genomes, detected, strict=True) if d]
@@ -127,26 +129,42 @@ def build_report(args: argparse.Namespace) -> str:
         _table(summary),
     ]
     h5_files = iter(args.concordance_h5s)  # only the detected genomes have one
-    for genome, is_detected in zip(args.genomes, detected, strict=True):
+    stats = []
+    for genome, depth, is_detected in zip(args.genomes, args.median_depths, detected, strict=True):
         out.append(f"<h2>{html.escape(GENOME_TITLES.get(genome, genome))}</h2>")
+        stats.append(
+            {
+                "genome": genome,
+                "median_depth": depth,
+                "detected": is_detected,
+                "target_coverage": args.target_coverage,
+                "n_fp": float("nan"),  # undetected genomes are not evaluated
+                "n_fn": float("nan"),
+            }
+        )
         if not is_detected:
             out.append("<p>Not detected</p>")
             continue
         conc = pd.read_hdf(next(h5_files), key=H5_KEY)
         discordant = discordant_table(conc)
+        stats[-1]["n_fp"] = int((discordant["class"] == "FP").sum())
+        stats[-1]["n_fn"] = int((discordant["class"] == "FN").sum())
         out += [
             _table(metrics_table(conc)),
             "<h3>Discordant variants</h3>",
             _table(_esc(discordant)) if len(discordant) else "<p>None.</p>",
         ]
     out.append("</body></html>")
-    return "\n".join(out) + "\n"
+    return "\n".join(out) + "\n", pd.DataFrame(stats)
 
 
 def run(argv: list[str]) -> str:
     args = parse_args(argv[1:])
     with open(args.output, "w") as fh:
-        fh.write(build_report(args))
+        report, stats = build_report(args)
+        fh.write(report)
+    for i, (genome, row) in enumerate(stats.groupby("genome", sort=False)):  # one table per genome, keyed by its name
+        row.drop(columns="genome").to_hdf(args.output_h5, key=genome, mode="w" if i == 0 else "a")
     return args.output
 
 

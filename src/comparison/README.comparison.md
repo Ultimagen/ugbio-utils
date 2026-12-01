@@ -241,7 +241,7 @@ Notebooks in `ugbio_comparison/reports/`, executed with papermill (e.g. with `ge
 | `report_wo_gt.ipynb` | `run_no_gt_report` HDF5 files | `h5_statistics`, `h5_statistics_wgs`, `h5outfile`, `annotation_intervals_names` (comma-separated), `is_somatic`, `filtered_vcf`, `signature_plots_folder`, `cosmic_signatures`, `run_id`, `pipeline_version` |
 ## Sequins
 
-- `sequins_report --base-file-name ... --genomes ... --median-depths ... --detected ... --concordance-h5s ...`: HTML report (detected spikes, SNP/indel precision/recall/F1, discordant variants). The h5 list holds only the detected genomes, in the order of `--genomes`.
+- `sequins_report --base-file-name ... --genomes ... --median-depths ... --detected ... --concordance-h5s ...`: HTML report and `report.h5` (one single-row table per genome, keyed by the genome name, e.g. `sequins_clinical`: median depth, detected, target coverage, FP and FN counts; FP/FN are NaN if not detected) (detected spikes, SNP/indel precision/recall/F1, discordant variants). The h5 list holds only the detected genomes, in the order of `--genomes`.
 
 ## Dependencies
 
