@@ -93,6 +93,34 @@ def test_bedgraph_bin_means_errors(tmp_path):
         bedgraph_bin_means(unsorted, BINS.iloc[[1, 0]])
 
 
+@pytest.mark.parametrize(
+    "line",
+    [
+        "chr1\t0\t10\n",  # no depth: the next line must not be taken as its depth
+        "chr1\t0\t10\tBAD\n",
+        "chr1\t0\t10\t\n",
+        "chr1\t0\t10\t1e\n",
+        "chr1\t0\t10\t1.5garbage\n",
+        "chr1\t0\t10\t.\n",
+        "chr1\t0\t10\t-\n",
+        "chr1\t0 10\t3\n",
+        "chr1\t0\n",
+        "chr1\n",
+    ],
+)
+def test_bedgraph_bin_means_malformed_line(tmp_path, line):
+    bad = write_bedgraph(tmp_path / "b.bedGraph", line + "chr1\t20\t30\t4\n", compress="plain")
+    with pytest.raises(ValueError, match="malformed"):
+        bedgraph_bin_means(bad, BINS)
+
+
+def test_bedgraph_bin_means_number_forms(tmp_path):
+    """Depth written as .5, 5., 5e-1, with an extra column or with CRLF line ends."""
+    text = "chr1\t0\t10\t.5\nchr1\t10\t20\t5.\r\nchr1\t20\t30\t5e-1\tx\nchr1\t1000\t1010\t+2E0\n"
+    path = write_bedgraph(tmp_path / "s.bedGraph", text, compress="plain")
+    np.testing.assert_allclose(bedgraph_bin_means(path, BINS)[:2], [(0.5 + 5.0 + 0.5) / 3, 2.0])
+
+
 @pytest.mark.skipif(not shutil.which("bedtools"), reason="no bedtools")
 def test_bedgraph_bin_means_match_bedtools(tmp_path):
     """Random records against bedtools map itself, values printed as bedtools prints them."""

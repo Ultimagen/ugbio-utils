@@ -137,8 +137,9 @@ def build_merged_cohort(tmp_path) -> str:
 
 
 @pytest.mark.parametrize("mode", ["mod", "nomod"])
-def test_cohort_mode_matches_r(tmp_path, mode):
-    """Cohort mode (no --bedgraph): the calls of every sample, as cn.mops on the merged cohort in R."""
+@pytest.mark.parametrize("width", [2, 3, 4, 5])
+def test_cohort_mode_matches_r(tmp_path, mode, width):
+    """Cohort mode (no --bedgraph): the calls of every sample, as cn.mops on the merged cohort in R (-minWidth)."""
     cohort = build_merged_cohort(tmp_path)
     out = tmp_path / "out"
     cohort_cnv_caller.run(
@@ -151,11 +152,14 @@ def test_cohort_mode_matches_r(tmp_path, mode):
             "--out-dir",
             str(out),
             "--mod-cnv" if mode == "mod" else "--no-mod-cnv",
+            "--min-width",
+            str(width),
         ]
     )
-    expected = pd.read_csv(RESOURCES / f"expected_cohort.{mode}.cnvs.csv")
+    expected = pd.read_csv(RESOURCES / f"expected_cohort.{mode}{'' if width == 2 else f'.w{width}'}.cnvs.csv")
     names = [f"S{k:02d}" for k in range(20)] + ["TEST"]
-    ours = pd.concat([pd.read_csv(out / f"{n}.cnvs.csv") for n in names], ignore_index=True)
+    per_sample = [pd.read_csv(out / f"{n}.cnvs.csv") for n in names]
+    ours = pd.concat([c for c in per_sample if len(c)], ignore_index=True)  # samples with no calls: empty CSVs
     key = ["sampleName", "seqnames", "start"]
     ours = ours.sort_values(key, ignore_index=True)
     expected = expected.sort_values(key, ignore_index=True)

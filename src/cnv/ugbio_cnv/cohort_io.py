@@ -97,7 +97,7 @@ def sample_columns(df: pd.DataFrame) -> list[str]:
 def _format_score(values: np.ndarray) -> list[str]:
     """Numbers as R's as.character / format with 15 significant digits (rtracklayer and write.csv), NaN as NA."""
     values = np.asarray(values, dtype=np.float64) + 0.0  # -0.0 -> 0
-    return ["NA" if v != v else "%.15g" % v for v in values.tolist()]  # noqa: PLR0124, UP031
+    return ["NA" if np.isnan(v) else "%.15g" % v for v in values]  # noqa: UP031
 
 
 def bed_prefixes(bins: pd.DataFrame) -> list[str]:
@@ -146,28 +146,35 @@ _CHUNK = 1 << 26  # bytes of the decompressed bedGraph parsed at a time
 _PARTS = 64  # pieces of a chunk parsed in parallel
 _ERR_UNSORTED = 1
 _ERR_FORMAT = 2
-_NL, _TAB, _HASH, _MINUS, _PLUS, _DOT, _ZERO, _NINE, _E, _UPPER_E = 10, 9, 35, 45, 43, 46, 48, 57, 101, 69
+_NL, _TAB, _CR, _HASH, _MINUS, _PLUS, _DOT, _ZERO, _NINE, _E, _UPPER_E = 10, 9, 13, 35, 45, 43, 46, 48, 57, 101, 69
 
 
 @numba.njit(cache=True, nogil=True)
 def _parse_float(buf, i, end):
-    """The decimal number at buf[i:end] (sign, digits, fraction, exponent); returns the value and the index after it."""
+    """
+    The decimal number at buf[i:end] (sign, digits, fraction, exponent); returns the value, the index after it and
+    whether it is a number (a digit in the mantissa, and in the exponent if there is one).
+    """
     neg = False
-    if i < end and buf[i] == _MINUS:
-        neg = True
+    if i < end and (buf[i] == _MINUS or buf[i] == _PLUS):
+        neg = buf[i] == _MINUS
         i += 1
     v = 0.0
+    digits = i
     while i < end and _ZERO <= buf[i] <= _NINE:
         v = v * 10.0 + (buf[i] - _ZERO)
         i += 1
+    ok = i > digits
     if i < end and buf[i] == _DOT:
         i += 1
         scale = 1.0
         frac = 0.0
+        digits = i
         while i < end and _ZERO <= buf[i] <= _NINE:
             frac = frac * 10.0 + (buf[i] - _ZERO)
             scale *= 10.0
             i += 1
+        ok = ok or i > digits
         v += frac / scale
     if i < end and (buf[i] == _E or buf[i] == _UPPER_E):
         i += 1
@@ -176,11 +183,13 @@ def _parse_float(buf, i, end):
             eneg = buf[i] == _MINUS
             i += 1
         e = 0
+        digits = i
         while i < end and _ZERO <= buf[i] <= _NINE:
             e = e * 10 + (buf[i] - _ZERO)
             i += 1
+        ok = ok and i > digits
         v = v * 10.0 ** (-e if eneg else e)
-    return (-v if neg else v), i
+    return (-v if neg else v), i, ok
 
 
 @numba.njit(cache=True, nogil=True)
@@ -218,6 +227,25 @@ def _count_lines(buf, lo, hi):
 
 
 @numba.njit(cache=True, nogil=True)
+def _parse_fields(buf, tab, hi):
+    """
+    start, end and depth after the chrom (buf[tab] is its tab), the index where parsing stopped and whether the fields
+    are valid: every field and its separator are checked, and parsing stays on the line (a missing field is not taken
+    from the next line).
+    """
+    end, v = 0, 0.0
+    start, j, ok = _parse_int(buf, tab + 1, hi)
+    ok = ok and j < hi and buf[j] == _TAB
+    if ok:
+        end, j, ok = _parse_int(buf, j + 1, hi)
+        ok = ok and j < hi and buf[j] == _TAB
+    if ok:
+        v, j, ok = _parse_float(buf, j + 1, hi)
+        ok = ok and (j == hi or buf[j] == _NL or buf[j] == _TAB or buf[j] == _CR)
+    return start, end, v, j, ok
+
+
+@numba.njit(cache=True, nogil=True)
 def _parse_part(buf, lo, hi, names, name_off, out_c, out_s, out_e, out_v, k):  # noqa: PLR0913
     """Parse the complete lines of buf[lo:hi] into out_*[k:]; chrom -1: not in the bins, -2: comment / empty line."""
     i = lo
@@ -242,10 +270,8 @@ def _parse_part(buf, lo, hi, names, name_off, out_c, out_s, out_e, out_v, k):  #
         if not same:
             prev_c = _find_chrom(buf, i, tab, names, name_off)
             prev_s, prev_e = i, tab
-        start, j, ok1 = _parse_int(buf, tab + 1, hi)
-        end, j, ok2 = _parse_int(buf, j + 1, hi)
-        v, j = _parse_float(buf, j + 1, hi)
-        out_c[k] = prev_c if (ok1 and ok2) else -3
+        start, end, v, j, ok = _parse_fields(buf, tab, hi)
+        out_c[k] = prev_c if ok else -3
         out_s[k] = start
         out_e[k] = end
         out_v[k] = v

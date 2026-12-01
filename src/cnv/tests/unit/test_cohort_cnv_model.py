@@ -11,6 +11,7 @@ import pandas as pd
 import pytest
 from ugbio_cnv.cohort_cnv_model import (
     CohortCnvParams,
+    _local_maxima,
     call_cnvs,
     em_bins,
     integer_copy_numbers,
@@ -115,12 +116,13 @@ def test_sini_matches_r(norm, mode):
 
 
 @pytest.mark.parametrize("mode", ["mod", "nomod"])
-def test_segmentation_matches_r(mode):
-    """segment() of R's sINI of the TEST sample, per chromosome, gives R's segmentation."""
-    p = CohortCnvParams.mod_cnv() if mode == "mod" else CohortCnvParams()
-    sini = pd.read_csv(RESOURCES / f"expected_TEST.{mode}.sini.csv.gz")["sini"].to_numpy()
+@pytest.mark.parametrize("width", [2, 3, 4, 5])
+def test_segmentation_matches_r(mode, width):
+    """segment() of R's sINI of the TEST sample, per chromosome, gives R's segmentation (cn.mops -minWidth width)."""
+    p = CohortCnvParams.mod_cnv(width) if mode == "mod" else CohortCnvParams(min_width=width)
+    sini = pd.read_csv(RESOURCES / f"expected_TEST.{mode}.sini.csv.gz")["sini"].to_numpy()  # sINI: not minWidth
     bins = pd.read_csv(RESOURCES / "cohort.csv.gz", usecols=["seqnames", "start", "end"])
-    expected = pd.read_csv(RESOURCES / f"expected_TEST.{mode}.segmentation.csv")
+    expected = pd.read_csv(RESOURCES / f"expected_TEST.{mode}{'' if width == 2 else f'.w{width}'}.segmentation.csv")
     rows = []
     for chrom, idx in bins.groupby("seqnames", sort=False).indices.items():
         seg = segment(sini[idx], alpha=p.seg_alpha, seg_median_t=p.seg_median_t, min_seg=p.min_width)
@@ -140,6 +142,15 @@ def test_segmentation_matches_r(mode):
     assert ours[["seqnames", "start", "end"]].equals(expected[["seqnames", "start", "end"]])
     np.testing.assert_allclose(ours["mean"], expected["mean"], rtol=1e-10, atol=1e-12)
     np.testing.assert_allclose(ours["median"], expected["median"], rtol=1e-10, atol=1e-12)
+
+
+def test_local_maxima():
+    """minSeg > 2 (C segment): positions below a neighbour within half are zeroed; the ends and ties are kept."""
+    stat = np.array([0.0, 5, 3, 5, 1, 9, 2, 0])
+    np.testing.assert_array_equal(_local_maxima(stat, 1), [0, 5, 0, 5, 0, 9, 0, 0])
+    np.testing.assert_array_equal(_local_maxima(np.array([0.0, 4, 4, 4, 0]), 1), [0, 4, 4, 4, 0])
+    np.testing.assert_array_equal(_local_maxima(stat, 2), [0, 5, 3, 0, 0, 9, 2, 0])  # 3..5 checked
+    np.testing.assert_array_equal(_local_maxima(stat[:4], 2), stat[:4])  # too short: nothing checked
 
 
 def test_segment_constant_and_short():
