@@ -122,7 +122,7 @@ uv run pytest src/core/tests/
 uv run pytest src/filtering/tests/
 uv run pytest src/cnv/tests/
 
-uv run pytest --durations=0 src/ --ignore src/cnv/cnmops
+uv run pytest --durations=0 src/
 
 # Specific test file
 uv run pytest src/filtering/tests/unit/test_train_models_pipeline.py -v
@@ -130,9 +130,6 @@ uv run pytest src/filtering/tests/unit/test_train_models_pipeline.py -v
 # Docker-based testing
 docker run --rm -v .:/workdir <image> run_tests /workdir/src/core
 ```
-
-**Note:** Tests under `src/cnv/cnmops/` need R and the cn.mops packages: exclude them locally and run them in the cnv image
-(`docker run --rm -v .:/workdir <ugbio_cnv image> run_tests /workdir/src/cnv/cnmops`).
 
 ### Linting & Formatting
 
@@ -329,9 +326,9 @@ gh run view <run-id>
 - `bicseq2_post_processing.py`, `annotate_FREEC_segments.py` - Post-processing
 - `depth_cnv_caller.py`, `split_read_candidates.py`, `pair_candidates.py`, `cnmops_candidates.py`, `cnv_candidate_utils.py`, `breakpoint_refinement.py`, `depth_annotation.py` - Cohort-free depth CNV caller (100 bp mosdepth depth, weighted PELT, one call per event, split-read candidates, breakpoint refinement); filtered by FilterVCF with a `cnv` model (features: `ugbio_filtering.transformers.CNV_INFO_FIELDS`), then `collapse_cnv_calls.py` merges overlapping PASS calls of the same type
 
-**Entry Points:** 19
+**Entry Points:** 21
 - `analyze_cnv_breakpoint_reads`, `merge_cnv_sv`, `process_cnvs`, `add_cipos_to_vcf`, `plot_cnv_results`, `bicseq2_post_processing`, `annotate_FREEC_segments`, `plot_FREEC_neutral_AF`, `reformat_parascopy_bed`, `lpa_caller`, `estimate_ploidy`
-- Depth CNV caller: `build_depth_annotation`, `call_depth_cnvs`, `split_read_cnv_candidates`, `pair_cnv_candidates` (optional, paired-end), `refine_cnv_breakpoints`, `filter_nested_cnv_candidates`, `collapse_cnv_calls`; optional cn.mops candidates: `cnmops_cnv_candidates` (R scripts in `src/cnv/cnmops/`)
+- Depth CNV caller: `build_depth_annotation`, `call_depth_cnvs`, `split_read_cnv_candidates`, `pair_cnv_candidates` (optional, paired-end), `refine_cnv_breakpoints`, `filter_nested_cnv_candidates`, `collapse_cnv_calls`; optional cn.mops candidates: `cnmops_cnv_candidates`; cohort CNV caller: `build_cohort_counts` (cohort parquet from per-base bedGraphs) and `call_cohort_cnvs` (the cn.mops method in python, one sample against the cohort or every cohort sample: `cohort_cnv_caller.py`, `cohort_builder.py`, `cohort_cnv_model.py`, `cohort_normalize.py`, `cohort_io.py`; replaces the R cn.mops scripts, removed from the repo and the image)
 
 ### Other Modules
 
@@ -453,7 +450,7 @@ Excluded from pre-commit checks to preserve integrity.
 uv run pytest src/core/tests/
 
 # All modules
-uv run pytest --durations=0 src/ --ignore src/cnv/cnmops
+uv run pytest --durations=0 src/
 
 # Docker-based
 docker run --rm -v .:/workdir <image> run_tests /workdir/src/<module>
