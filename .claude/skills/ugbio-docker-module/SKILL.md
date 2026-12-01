@@ -66,12 +66,6 @@ When the module has its own strict/conflicting version constraints, it's still m
 - **pypgx**: hardcodes `python:3.11-slim-bookworm` in both stages (no `BASE_IMAGE`/`BASE_BUILD_IMAGE`), pins `numpy<2` + `pandas<2.0` to avoid a proven ABI mismatch crash. Doesn't need bcftools/samtools from `ugbio_base` for its own build step, and pypgx/pypgx-bundle (third-party GitHub clones) have their own strict version/ABI constraints independent of `ugbio_base`'s Python version.
 - **omics**, **single_cell**, **cloud_utils** are also self-contained (`python:3.11-bookworm`/`slim-bookworm`), mostly because they don't need `ugbio_base`'s bio CLI tools either — this is a legitimate, not accidental, choice per module.
 
-### Exception Still Pinned to an Old Base Entirely
-
-This is not a "which base" choice, it's a "can't upgrade yet" blocker:
-
-- **cnv**: pinned to `ugbio_base:1.7.0` (bullseye) hardcoded, no `BASE_BUILD_IMAGE` — blocked by a `libparasail8` ABI incompatibility on bookworm. See `src/cnv/DATA-9903-jalign-bookworm-migration.md` before attempting to migrate this.
-
 ## DO
 
 - DO use multi-stage with `ugbio_base_build` for the build stage, `ugbio_base` for runtime — this is what actually removes gcc/pip/dev-headers/source from the CVE-scanned final image.
@@ -80,6 +74,7 @@ This is not a "which base" choice, it's a "can't upgrade yet" blocker:
 - DO run `apt-get upgrade -y` if the Dockerfile does its own apt installs, to pick up patched system packages.
 - DO install GATK with `docker/install-gatk.sh` (COPY + RUN) if the module bundles GATK — it installs the Ultima GATK build with fixed netty (official releases still bundle a vulnerable netty) into /opt/gatk.
 - DO pin any version that's had a proven runtime incompatibility (numpy/pandas ABI, etc.) with a comment explaining *why*, not just what.
+- DO build native extensions for a portable CPU target, not `-march=native`: the build runner may have AVX-512 while the hosts running the image do not, which crashes with an illegal instruction. `ugbio_base_build` sets `PYWFA_MARCH=x86-64-v3` and `AVX2=1` for pywfa/pyabpoa (truvari dependencies), so modules that build on it need no settings of their own.
 
 ## DON'T
 
@@ -91,12 +86,16 @@ This is not a "which base" choice, it's a "can't upgrade yet" blocker:
 
 ## CVE Scanning in the Build Pipeline
 
-Two distinct scans run, with different timing and different consequences:
+Every image is built and scanned by one composite action, `.github/actions/docker-build-scan`, used both by CI (`run-workspace-tests`, nothing pushed) and by `docker-build-push.yml` (which pushes only if the action passed). Releases and the base images use `policy: block`; CI and dev member builds (`build-ugbio-member-docker.yml`) use `warn`, which only reports (secrets block under any policy). The action runs, before any push:
 
-- **Trivy config + fs scans** (`docker-build-push.yml`, before image build) — `exit-code: '1'`, severity `CRITICAL,HIGH` — **these block the build** if they find something.
-- **ECR/Inspector2 scan** (`.github/utils/ecr_scan_results.py`, step "Check ECR scan results") — runs **after** the image is built and pushed, at the end of `docker-build-push.yml`. It polls AWS Inspector2 for the pushed image's findings, writes a JSON findings file plus a GitHub step summary table, but is `continue-on-error: true` and never fails the build itself — it's a report, not a gate. This is the source of the CRITICAL counts tracked in `docs/agent_docs/DATA-9903-docker-cve-remediation-summary.md`.
+- **Trivy Dockerfile config scan** of the built Dockerfile: reports CRITICAL/HIGH; fails on CRITICAL with `policy: block`.
+- **Trivy image scan** (vulnerabilities + secrets), gated by `trivy_json_to_summary.py`: with `policy: block`, a CRITICAL vulnerability with a fix, or a CRITICAL in a language package, fails. A HIGH/CRITICAL secret fails under any policy.
+- **Build-token check**: the image must not contain the token passed as the `github_token` build secret (raw or as the base64 git `extraheader`).
+- **Syft + Grype binaries check** (`binary_findings.py`): CVEs in binaries Trivy can't see (e.g. CPython in `/usr/local`); with `policy: block`, a CRITICAL with a fix, or missing Grype results, fails. It also lists executables that belong to no package (source-built tools), report only.
 
-**Practical flow:** push your Dockerfile change → trigger `build-ugbio-member-docker.yml` for the module → check the run's step summary for the ECR scan table → compare CRITICAL count before/after.
+`ci.yml` also runs a Trivy filesystem scan of the repo (lockfile vulnerabilities, secrets and misconfigurations in every Dockerfile, including `ugbio_base/Dockerfile`); it fails the PR on CRITICAL/HIGH findings.
+
+**Practical flow:** push your Dockerfile change → the PR's CI builds and scans every module → check the job summary (Trivy table, binaries section) → compare CRITICAL count before/after. CI uploads no artifact; for the full JSON results (`trivy-results.json`, `sbom.json`, `grype-results.json`), run `build-ugbio-member-docker.yml` for the module and download its `trivy-image-findings-*` artifact. That artifact is not uploaded when a secret was found (the results embed the image config).
 
 ## Maintenance Note
 
