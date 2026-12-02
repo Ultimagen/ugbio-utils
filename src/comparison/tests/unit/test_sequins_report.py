@@ -22,7 +22,7 @@ def run(tmp_path, genomes, medians, detected, h5s):
         "sequins_report", "--base-file-name", "sample1", "--output", str(tmp_path / "report.html"),
         "--input-crams", "s3://bucket/a.cram", "s3://bucket/b<x>.cram", "--target-coverage", "40",
         "--min-median-depth", "5", "--genomes", *genomes, "--median-depths", *map(str, medians),
-        "--detected", *detected, "--concordance-h5s", *h5s,
+        "--detected", *detected, "--concordance-h5s", *h5s, "--output-h5", str(tmp_path / "report.h5"),
     ]  # fmt: skip
     return (tmp_path / sequins_report.run(argv)).read_text()
 
@@ -68,6 +68,18 @@ def test_report_no_discordant(tmp_path):
 def test_none_detected(tmp_path):
     text = run(tmp_path, ["sequins_clinical", "sequins_core"], [1, 2], ["false", "false"], [])
     assert "No sequins spike was detected." in text
+
+
+def test_output_h5_has_string_column_levels(tmp_path):
+    h5 = make_h5(tmp_path / "a.h5", [row("TP", "TP")])
+    run(tmp_path, ["sequins_clinical", "sequins_core"], [30, 1], ["true", "false"], [h5])
+    for genome in ("sequins_clinical", "sequins_core"):
+        report = pd.read_hdf(tmp_path / "report.h5", key=genome)
+        assert list(report.index) == [genome]
+        # same unstack as ugbio_core.collect_existing_metrics: column levels must be joinable strings
+        unstacked = report.unstack(level=0).to_frame().T  # noqa: PD010
+        assert all(isinstance(level, str) for col in unstacked.columns for level in col)
+        assert "___".join(unstacked.columns[0])
 
 
 def test_html_escaping(tmp_path):

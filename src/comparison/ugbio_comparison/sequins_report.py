@@ -164,7 +164,8 @@ def run(argv: list[str]) -> str:
         report, stats = build_report(args)
         fh.write(report)
     for i, (genome, row) in enumerate(stats.groupby("genome", sort=False)):  # one table per genome, keyed by its name
-        row.drop(columns="genome").to_hdf(args.output_h5, key=genome, mode="w" if i == 0 else "a")
+        # string index: collect_existing_metrics unstacks the index into column levels, which must all be strings
+        row.drop(columns="genome").set_axis([genome]).to_hdf(args.output_h5, key=genome, mode="w" if i == 0 else "a")
     return args.output
 
 
