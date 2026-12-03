@@ -122,6 +122,13 @@ class TestConvertToHaploid:
         assert call["GT"] == (None, None)
         assert call["PL"] == (None,)
 
+    def test_missing_alt_unchanged(self, tmp_path):
+        vcf_path = tmp_path / "no_alt.vcf"
+        vcf_path.write_text(str(_make_header()) + "chrX\t5000000\t.\tA\t.\t0\t.\t.\tGT:PL\t0/0:0\n")
+        with pysam.VariantFile(str(vcf_path)) as reader:
+            call = _convert_to_haploid(next(reader)).samples[0]
+        assert (call["GT"], call["PL"]) == ((0, 0), (0,))
+
     @pytest.mark.parametrize(("pl_ref", "pl_alt"), [(0, 0), (0, 1), (0, 45), (45, 0), (12, 7), (0, 2999), (0, 5000)])
     def test_biallelic_fast_path_matches_general(self, tmp_path, pl_ref, pl_alt):
         _, gq, pls = self._convert(tmp_path, (0, 0), [pl_ref, 30, pl_alt])

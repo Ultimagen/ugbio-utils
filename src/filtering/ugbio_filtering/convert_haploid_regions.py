@@ -129,7 +129,7 @@ def _convert_to_haploid(variant: pysam.VariantRecord) -> pysam.VariantRecord:
         raise ValueError("PL field is required to convert genotypes to haploid")
     if pls[0] is None:  # PL=. (missing value): nothing to convert
         return variant
-    num_alleles = len(variant.alts) + 1
+    num_alleles = len(variant.alleles)  # alts is None for ALT=.
     # A haploid PL has one value per allele (a diploid PL has n*(n+1)/2): already haploid
     if len(pls) == num_alleles:
         return variant
@@ -195,9 +195,8 @@ def _write_converted_contig(out, reader: pysam.VariantFile, contig: str, par_reg
     if not par_regions:
         logger.warning(f"No PAR intervals for {contig} in the PAR BED: converting the whole contig to haploid")
     for variant in reader.fetch(contig):
-        if not _in_regions(variant.pos, variant.stop, par_regions):
-            variant = _convert_to_haploid(variant)  # noqa: PLW2901
-        out.write(str(variant).encode())
+        in_par = _in_regions(variant.pos, variant.stop, par_regions)
+        out.write(str(variant if in_par else _convert_to_haploid(variant)).encode())
 
 
 def _copy_contigs(out, input_vcf: str, contigs: list[str], regions_bed: str) -> None:
