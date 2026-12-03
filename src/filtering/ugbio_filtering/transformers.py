@@ -137,6 +137,7 @@ CNV_INFO_FIELDS = [
     "DUP_READS_MEDIAN_INSERT_SIZE",
     "DEL_PAIRS_MEDIAN_SPAN",
     "DUP_PAIRS_MEDIAN_SPAN",
+    "REF_REPEAT_FRAC",
 ]
 # INFO fields that are features as they are (missing = 0)
 CNV_NUMERIC_FIELDS = [
@@ -160,6 +161,7 @@ CNV_NUMERIC_FIELDS = [
     "dup_reads_median_insert_size",
     "del_pairs_median_span",
     "dup_pairs_median_span",
+    "ref_repeat_frac",
 ]
 CNV_SOURCE_ENCODE = {"depth": 0, "split_read": 1, "pair": 2, "cn.mops": 3}
 BREAKPOINT_SOURCE_ENCODE = {"split_read": 1, "pair": 2}

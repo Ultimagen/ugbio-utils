@@ -38,6 +38,7 @@ def depth_cnv_df(n: int = 2) -> pd.DataFrame:
             "dup_reads_median_insert_size": None,
             "del_pairs_median_span": 5400.0,
             "dup_pairs_median_span": None,
+            "ref_repeat_frac": 0.05,
         },
         {
             "svtype": "DUP",
@@ -68,6 +69,7 @@ def depth_cnv_df(n: int = 2) -> pd.DataFrame:
             "dup_reads_median_insert_size": 1900.0,
             "del_pairs_median_span": None,
             "dup_pairs_median_span": 2100.0,
+            "ref_repeat_frac": None,
         },
     ]
     return pd.DataFrame([rows[i % 2] for i in range(n)])
@@ -135,7 +137,7 @@ class TestDepthCnvModel:
         assert model.n_estimators == 500
         assert model.max_depth == 5
         x = fitted.transform(calls)
-        assert x.shape == (40, 27)
+        assert x.shape == (40, 28)
         predictions, probabilities = apply_model(calls, model, fitted)
         assert list(predictions) == [1, 0] * 20
         assert probabilities.shape == (40, 2)
