@@ -709,7 +709,6 @@ def _get_awk_script_path(mode: str = "explode") -> str:
 
 
 _ROW_INDEX_COL = "__fm2df_row_idx"
-_SAMPLE_POS_COL = "__fm2df_sample_pos"
 
 
 def _sample_parquet_files_streaming(
@@ -722,25 +721,21 @@ def _sample_parquet_files_streaming(
     """
     Uniformly sample ``downsample_reads`` rows from the vertical concatenation of ``parquet_files``.
 
-    Bit-identical to ``pl.concat([pl.read_parquet(f) for f in parquet_files]).sample(n, seed=seed)``
+    Selects the same rows as ``pl.concat([pl.read_parquet(f) for f in parquet_files]).sample(n, seed=seed)``
     but never materialises the full concatenation: peak memory is one part-file plus the sample.
 
     The global row indices are drawn with ``Series.sample`` on an index range of the same length,
-    which uses the same RNG path as ``DataFrame.sample`` (so the same rows, in the same order, are
-    selected). Each part-file is then filtered to its selected rows and the result is re-ordered to
-    the sampled order.
+    which uses the same RNG path as ``DataFrame.sample`` (so the same rows are selected). Each
+    part-file is then filtered to its selected rows. The sampled rows are written in input (row-index)
+    order, so the output does not depend on how a given polars version orders the rows returned by
+    ``sample`` (polars 1.42 returns them sorted by index, other versions in random order).
     """
     total_rows = sum(row_counts)
-    sampled_idx = pl.Series(_ROW_INDEX_COL, range(total_rows), dtype=pl.UInt64).sample(
-        n=downsample_reads, seed=downsample_seed
+    selected_idx = (
+        pl.Series(_ROW_INDEX_COL, range(total_rows), dtype=pl.UInt64)
+        .sample(n=downsample_reads, seed=downsample_seed)
+        .sort()
     )
-    selection = pl.DataFrame(
-        {
-            _ROW_INDEX_COL: sampled_idx,
-            _SAMPLE_POS_COL: pl.int_range(0, downsample_reads, dtype=pl.UInt64, eager=True),
-        }
-    ).sort(_ROW_INDEX_COL)
-    selected_idx = selection[_ROW_INDEX_COL]
 
     picked: list[pl.DataFrame] = []
     offset = 0
@@ -758,13 +753,11 @@ def _sample_parquet_files_streaming(
             )
         offset += n_rows
 
-    sampled = (
-        pl.concat(picked, how="vertical")
-        .join(selection, on=_ROW_INDEX_COL, how="inner")
-        .sort(_SAMPLE_POS_COL)
-        .drop(_ROW_INDEX_COL, _SAMPLE_POS_COL)
-    )
-    sampled.write_parquet(output_path)
+    if not picked:  # downsample_reads == 0
+        pl.scan_parquet(parquet_files[0]).head(0).collect().write_parquet(output_path)
+        return
+    # part-files are visited in order and filtering preserves row order -> output is in row-index order
+    pl.concat(picked, how="vertical").drop(_ROW_INDEX_COL).write_parquet(output_path)
 
 
 def _merge_parquet_files_lazy(

@@ -1518,32 +1518,46 @@ def _write_parts(tmp_path: Path, sizes: list[int]) -> list[str]:
 
 
 def _reference_collect_then_sample(files: list[str], n: int, seed: int | None) -> pl.DataFrame:
-    """Previous implementation: materialise everything, then sample."""
+    """Previous implementation: materialise everything, then sample (row order depends on the polars version)."""
     merged = pl.concat([pl.read_parquet(f) for f in files], how="vertical")
     return merged if merged.height <= n else merged.sample(n=n, seed=seed)
 
 
-@pytest.mark.parametrize(
-    ("sizes", "n", "seed"),
-    [
-        ([1000, 0, 500, 2000], 300, 1),  # multi-part incl. an empty part
-        ([5000], 100, 7),  # single part
-        ([10, 20], 30, 0),  # n == total -> keep all
-        ([10, 20], 50, 3),  # n > total -> keep all
-        ([100_000, 250_000, 0, 77_777], 12_345, 42),
-        ([3] * 300, 899, 11),  # many tiny parts, nearly everything sampled
-    ],
-)
-def test_merge_downsample_bit_identical_to_collect_then_sample(tmp_path: Path, sizes, n, seed) -> None:
+def _reference_sample_in_input_order(files: list[str], n: int, seed: int | None) -> pl.DataFrame:
+    """Expected output: the rows DataFrame.sample(n, seed) selects, kept in input order."""
+    merged = pl.concat([pl.read_parquet(f) for f in files], how="vertical")
+    if merged.height <= n:
+        return merged
+    idx = pl.Series(range(merged.height), dtype=pl.UInt64).sample(n=n, seed=seed).sort()
+    return merged.with_row_index("__i").filter(pl.col("__i").is_in(idx.implode())).drop("__i")
+
+
+_MERGE_DOWNSAMPLE_CASES = [
+    ([1000, 0, 500, 2000], 300, 1),  # multi-part incl. an empty part
+    ([5000], 100, 7),  # single part
+    ([10, 20], 30, 0),  # n == total -> keep all
+    ([10, 20], 50, 3),  # n > total -> keep all
+    ([100_000, 250_000, 0, 77_777], 12_345, 42),
+    ([3] * 300, 899, 11),  # many tiny parts, nearly everything sampled
+    ([40, 60], 0, 5),  # n == 0 -> empty output with the input schema
+]
+
+
+@pytest.mark.parametrize(("sizes", "n", "seed"), _MERGE_DOWNSAMPLE_CASES)
+def test_merge_downsample_selects_same_rows_in_input_order(tmp_path: Path, sizes, n, seed) -> None:
     files = _write_parts(tmp_path, sizes)
-    expected = _reference_collect_then_sample(files, n, seed)
+    expected = _reference_sample_in_input_order(files, n, seed)
+    collect_then_sample = _reference_collect_then_sample(files, n, seed)
 
     out = tmp_path / "merged.parquet"
     _merge_parquet_files_lazy(files, str(out), downsample_reads=n, downsample_seed=seed)
     actual = pl.read_parquet(out)
 
     assert actual.schema == expected.schema
-    assert actual.equals(expected), "streaming downsample must select the same rows in the same order"
+    assert actual.equals(expected), "streaming downsample must select the sampled rows, in input order"
+    # same row set as the previous collect-then-sample implementation, whatever order this polars returns
+    key = [CHROM, POS]
+    assert actual.sort(key).equals(collect_then_sample.sort(key))
     assert not any(Path(f).exists() for f in files), "part-files should be removed after merge"
 
 
