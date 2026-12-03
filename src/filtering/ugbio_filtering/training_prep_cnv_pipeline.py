@@ -18,8 +18,13 @@
 Prepare training data for the depth CNV filtering model.
 
 Every call of at least min_len inside the benchmark BED is labelled with truvari bench against the truth: matched -> 1,
-unmatched -> 0 (pctovl 0.5, pctsize 0.5, pctseq 0, duplications matched to insertions). Writes
-<prefix>.train.h5 and <prefix>.test.h5, split by chromosome, with the INFO columns the filter reads and "label".
+unmatched -> 0 (pctovl 0.5, pctsize 0.5, pctseq 0, duplications matched to insertions).
+
+Tandem repeat expansions: the truth often writes one as an insertion somewhere inside the repeat, while the call
+spans the whole repeat, so truvari misses it. An unmatched duplication is therefore also labelled 1 when an unused
+truth insertion lies inside it (+-500 bp) and is at least half its length (one insertion per call).
+
+Writes <prefix>.train.h5 and <prefix>.test.h5, split by chromosome, with the INFO columns the filter reads and "label".
 Samples with known events (e.g. cell lines) are prepared the same way from their pieces (split_cnv_into_pieces writes
 the pieces, their truth and benchmark BED). All tables are the input of
 
@@ -29,7 +34,9 @@ the pieces, their truth and benchmark BED). All tables are the input of
 from __future__ import annotations
 
 import argparse
+import bisect
 import logging
+import math
 import os
 import sys
 import tempfile
@@ -53,6 +60,70 @@ TRUVARI_OPTIONS = {
     "dup_to_ins": True,  # T2T-Q100 writes duplications as insertions
 }
 KEY_COLUMNS = ["chrom", "pos", "id"]  # calls may share a start (e.g. two pair DUP candidates); IDs are unique
+DUP_SLACK = 500  # a matching truth insertion lies within [start - DUP_SLACK, end + DUP_SLACK] of the duplication
+DUP_MIN_INSERTION_FRACTION = 0.5  # and is at least this fraction of the duplication length
+MIN_INSERTION_LEN = 50  # truth insertions considered
+
+
+def read_insertions(truth_vcf: str, min_len: int = MIN_INSERTION_LEN) -> dict[str, list[tuple[int, int]]]:
+    """Truth insertions of at least min_len bases: {chrom: sorted [(pos, length)]}, pos 1-based as in the VCF."""
+    insertions: dict[str, list[tuple[int, int]]] = {}
+    with pysam.VariantFile(truth_vcf) as vcf:
+        for r in vcf:
+            if not r.alts:
+                continue
+            if r.alts[0].startswith("<"):
+                if r.info.get("SVTYPE") != "INS" or "SVLEN" not in r.info:
+                    continue
+                svlen = r.info["SVLEN"]
+                length = abs(svlen[0] if isinstance(svlen, tuple) else svlen)
+            else:
+                length = len(r.alts[0]) - len(r.ref)
+            if length >= min_len:
+                insertions.setdefault(r.chrom, []).append((r.pos, length))
+    return {chrom: sorted(v) for chrom, v in insertions.items()}
+
+
+def match_dups_inside(
+    dups: list[tuple[tuple, str, int, int]],
+    insertions: dict[str, list[tuple[int, int]]],
+    used: set[tuple[str, int]],
+) -> dict[tuple, tuple[str, int]]:
+    """
+    Match duplications to truth insertions inside them, one-to-one.
+
+    Parameters
+    ----------
+    dups : list of (key, chrom, start, length)
+        Duplications to match (those truvari left unmatched); start is the VCF position.
+    insertions : dict
+        read_insertions output.
+    used : set of (chrom, pos)
+        Truth insertions already matched (by truvari); they are not matched again.
+
+    Returns
+    -------
+    dict
+        {key: (chrom, insertion pos)} for the matched duplications. The insertion must lie within DUP_SLACK of the
+        call and be at least DUP_MIN_INSERTION_FRACTION of its length. The closest pairs are matched first.
+    """
+    pairs = []
+    for key, chrom, start, length in dups:
+        chrom_insertions = insertions.get(chrom, [])
+        end = start + length
+        lo = bisect.bisect_left(chrom_insertions, (start - DUP_SLACK, -1))
+        hi = bisect.bisect_right(chrom_insertions, (end + DUP_SLACK, math.inf))
+        for pos, ins_len in chrom_insertions[lo:hi]:
+            if ins_len >= DUP_MIN_INSERTION_FRACTION * length and (chrom, pos) not in used:
+                pairs.append((max(start - pos, pos - end, 0), key, (chrom, pos)))
+    pairs.sort(key=lambda x: x[0])
+    matched: dict[tuple, tuple[str, int]] = {}
+    taken = set(used)
+    for _, key, insertion in pairs:
+        if key not in matched and insertion not in taken:
+            matched[key] = insertion
+            taken.add(insertion)
+    return matched
 
 
 def read_calls(call_vcf: str) -> pd.DataFrame:
@@ -67,7 +138,8 @@ def read_calls(call_vcf: str) -> pd.DataFrame:
 
 def label_calls(call_vcf: str, truth_vcf: str, benchmark_bed: str, workdir: str, min_len: int = 500) -> pd.DataFrame:
     """
-    Label every call of at least min_len inside the benchmark BED against the truth with truvari bench.
+    Label every call of at least min_len inside the benchmark BED against the truth with truvari bench, then the
+    duplications truvari left unmatched against the truth insertions inside them (match_dups_inside).
 
     Parameters
     ----------
@@ -97,10 +169,23 @@ def label_calls(call_vcf: str, truth_vcf: str, benchmark_bed: str, workdir: str,
         allpass, truth_vcf, bench, bed=benchmark_bed, ignore_filter=True, ignore_type=False, **TRUVARI_OPTIONS
     )
     rows = []
-    for name, label in (("tp-comp", 1), ("fp", 0)):
-        with pysam.VariantFile(os.path.join(bench, f"{name}.vcf.gz")) as vcf:
-            rows += [(r.chrom, r.pos, r.id, label) for r in vcf]
-    return pd.DataFrame(rows, columns=[*KEY_COLUMNS, "label"]).drop_duplicates(KEY_COLUMNS)
+    with pysam.VariantFile(os.path.join(bench, "tp-comp.vcf.gz")) as vcf:
+        rows += [(r.chrom, r.pos, r.id, 1) for r in vcf]
+    dups = []
+    with pysam.VariantFile(os.path.join(bench, "fp.vcf.gz")) as vcf:
+        for r in vcf:
+            rows.append((r.chrom, r.pos, r.id, 0))
+            if r.info.get("SVTYPE") == "DUP":
+                dups.append(((r.chrom, r.pos, r.id), r.chrom, r.pos, r.stop - r.pos))
+    labels = pd.DataFrame(rows, columns=[*KEY_COLUMNS, "label"]).drop_duplicates(KEY_COLUMNS)
+    if dups:
+        with pysam.VariantFile(os.path.join(bench, "tp-base.vcf.gz")) as vcf:
+            used = {(r.chrom, r.pos) for r in vcf}
+        matched = match_dups_inside(dups, read_insertions(truth_vcf), used)
+        flip = pd.Series(list(zip(labels["chrom"], labels["pos"], labels["id"], strict=True))).isin(matched).to_numpy()
+        labels.loc[flip, "label"] = 1
+        logger.info(f"duplications matched to truth insertions inside them: {len(matched)} of {len(dups)} unmatched")
+    return labels
 
 
 def training_prep_cnv(

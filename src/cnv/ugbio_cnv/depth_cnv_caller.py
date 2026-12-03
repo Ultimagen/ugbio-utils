@@ -57,7 +57,8 @@ class Params:
     penalty_scale : float
         PELT penalty per changepoint is penalty_scale * log(number of units); the units are weighted by their noise.
     cn_clip : float
-        Upper clip of the per-bin copy number.
+        Upper clip of the per-bin copy number used to segment and call, so that a few very high bins (collapsed
+        repeats, satellite pile-ups) cannot dominate the segmentation. CN_MEAN is not clipped (call_copy_number).
     min_units : int
         Minimal segment length (units).
     min_abs_dcn, min_z : float
@@ -474,8 +475,8 @@ def normalize(bins: pd.DataFrame, p: Params) -> pd.DataFrame:
     Returns
     -------
     pd.DataFrame
-        A copy of bins with callable, ratio (depth / GC model), cn (2 x ratio / its autosomal median, clipped to
-        [0, cn_clip]) and uniq_frac (MAPQ>=20 / all-read depth; NaN without reads).
+        A copy of bins with callable, ratio (depth / GC model), cn_raw (2 x ratio / its autosomal median), cn
+        (cn_raw clipped to [0, cn_clip]) and uniq_frac (MAPQ>=20 / all-read depth; NaN without reads).
 
     Raises
     ------
@@ -497,7 +498,8 @@ def normalize(bins: pd.DataFrame, p: Params) -> pd.DataFrame:
             "No usable coverage: the median depth of clean autosomal bins is 0 or undefined "
             "(empty or very low-coverage input, or depth and annotation contigs do not match)"
         )
-    bins["cn"] = np.clip(2 * bins["ratio"] / median_ratio, 0, p.cn_clip)
+    bins["cn_raw"] = 2 * bins["ratio"] / median_ratio
+    bins["cn"] = np.clip(bins["cn_raw"], 0, p.cn_clip)
     bins["uniq_frac"] = np.where(bins["depth"] > 0, bins["depth_uniq"] / bins["depth"], np.nan)
     return bins
 
@@ -1083,6 +1085,46 @@ def refine_edges(calls: pd.DataFrame, bins: pd.DataFrame, p: Params) -> pd.DataF
     return calls.reset_index(drop=True)
 
 
+def call_copy_number(calls: pd.DataFrame, bins: pd.DataFrame) -> pd.DataFrame:
+    """
+    Copy number of each call from its own bins, without the cn_clip.
+
+    The segment mean is over whole units and of the clipped bins, so it reads low for a high-copy tandem expansion
+    that fills only part of a unit or goes above cn_clip. The calls are made on that mean; the copy number written
+    (CN_MEAN) is the mean of the unclipped copy number (cn_raw) of the callable bins inside the refined call, so
+    (CN_MEAN - BASE_CN) x length estimates the bases the event adds or removes. A call without such bins, or whose
+    own mean is on the wrong side of its baseline (a DEL at or above it, a DUP at or below it: a few outlier bins in a
+    long call), keeps its segment mean.
+
+    Parameters
+    ----------
+    calls : pd.DataFrame
+        Calls with chrom, start, end, direction, baseline and cn_mean (refine_edges).
+    bins : pd.DataFrame
+        Bins with callable and cn_raw (normalize).
+
+    Returns
+    -------
+    pd.DataFrame
+        The calls with cn_mean from their own bins.
+    """
+    calls = calls.copy()
+    ok = bins["callable"].to_numpy() & bins["cn_raw"].notna().to_numpy()
+    for chrom, idx in calls.groupby("chrom").groups.items():
+        on = (bins["chrom"] == chrom).to_numpy() & ok
+        starts, cn = bins["start"].to_numpy()[on], bins["cn_raw"].to_numpy()[on]
+        order = np.argsort(starts)
+        starts, cn = starts[order], cn[order]
+        for i in idx:
+            lo, hi = np.searchsorted(starts, [calls.loc[i, "start"], calls.loc[i, "end"]], side="left")
+            if hi <= lo:
+                continue
+            own, base = float(cn[lo:hi].mean()), calls.loc[i, "baseline"]
+            if (own < base) if calls.loc[i, "direction"] == "DEL" else (own > base):
+                calls.loc[i, "cn_mean"] = own
+    return calls
+
+
 # ---------------------------------------------------------------- output
 def depth_cnv_header(sample_name: str, fasta_index: str, sex: SexChromosomes | None = None) -> pysam.VariantHeader:
     """
@@ -1278,6 +1320,7 @@ def call_depth_cnvs(  # noqa: PLR0913
     if (segs["direction"] != "").any():
         calls = refine_edges(merge_calls(segs, bins, p), bins, p)
         calls = calls[(calls["end"] - calls["start"]) >= p.min_len_refined].reset_index(drop=True)
+        calls = call_copy_number(calls, bins)
     write_depth_calls(calls, output_vcf, sample_name, fasta_index, setup)
     logger.info(f"{output_vcf}: {len(calls)} depth calls (noise per unit: {segs.attrs['sigma']})")
     return calls
