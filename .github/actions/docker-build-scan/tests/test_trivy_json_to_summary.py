@@ -135,6 +135,29 @@ def test_no_secrets_block_policy_still_blocks_on_cve(tmp_path):
     assert outputs["blocking-count"] == "1"
 
 
+@pytest.mark.parametrize("package_class", ["os-pkgs", "lang-pkgs"])
+@pytest.mark.parametrize("policy", ["warn", "block"])
+@pytest.mark.parametrize(
+    ("severity", "fixed", "blocking"),
+    [("CRITICAL", None, False), ("CRITICAL", "", False), ("CRITICAL", "2", True), ("HIGH", "2", False)],
+)
+def test_vulnerability_gate(tmp_path, package_class, policy, severity, fixed, blocking):
+    vuln = {"VulnerabilityID": "CVE-3", "PkgName": "package", "InstalledVersion": "1", "Severity": severity}
+    if fixed is not None:
+        vuln["FixedVersion"] = fixed
+    result = {"Target": "packages", "Class": package_class, "Vulnerabilities": [vuln]}
+
+    proc, outputs, summary = _run(tmp_path, [result], policy)
+    blocked = blocking and policy == "block"
+    assert proc.returncode == int(blocked)
+    assert outputs["blocked"] == str(blocked).lower()
+    assert outputs["blocking-count"] == str(int(blocking))
+    assert outputs[f"{severity.lower()}-count"] == "1"
+    assert "**CVE policy:**" in summary
+    if severity == "CRITICAL":
+        assert f"| CVE-3 | package | 1 | {fixed or 'NotAvailable'} | {'yes' if blocking else 'no'} |" in summary
+
+
 def _run_raw(tmp_path: Path, args: list[str]) -> tuple[subprocess.CompletedProcess, dict]:
     outputs = tmp_path / "outputs"
     proc = subprocess.run(
