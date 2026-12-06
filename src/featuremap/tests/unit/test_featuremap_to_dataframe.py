@@ -1561,6 +1561,15 @@ def test_merge_downsample_selects_same_rows_in_input_order(tmp_path: Path, sizes
     assert not any(Path(f).exists() for f in files), "part-files should be removed after merge"
 
 
+def test_merge_downsample_negative_raises_and_keeps_parts(tmp_path: Path) -> None:
+    files = _write_parts(tmp_path, [40, 60])
+    out = tmp_path / "merged.parquet"
+    with pytest.raises(ValueError, match="downsample_reads must be >= 0"):
+        _merge_parquet_files_lazy(files, str(out), downsample_reads=-1, downsample_seed=0)
+    assert not out.exists()
+    assert all(Path(f).exists() for f in files), "part-files must not be deleted on invalid input"
+
+
 def test_merge_downsample_unseeded_returns_unique_rows(tmp_path: Path) -> None:
     files = _write_parts(tmp_path, [400, 600])
     out = tmp_path / "merged.parquet"

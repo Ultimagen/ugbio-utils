@@ -733,7 +733,7 @@ def _sample_parquet_files_streaming(
     (row-index) order, so the output does not depend on how a given polars version orders the rows
     returned by ``sample`` (polars 1.42 returns them sorted by index, other versions in random order).
     """
-    if downsample_reads <= 0:
+    if downsample_reads == 0:
         pl.scan_parquet(parquet_files[0]).head(0).collect().write_parquet(output_path)
         return
 
@@ -752,12 +752,14 @@ def _sample_parquet_files_streaming(
         lo = selected_idx.search_sorted(offset, side="left")
         hi = selected_idx.search_sorted(offset + n_rows, side="left")
         if hi > lo:
-            part_idx = selected_idx.slice(lo, hi - lo)
+            # Match on the part-local row index (starts at 0) so the global offset never has to fit the
+            # polars index dtype (UInt32 in the standard build), even when the total exceeds 2**32 rows.
+            local_idx = selected_idx.slice(lo, hi - lo) - offset
             picked.append(
                 pl.scan_parquet(parquet_file)
-                .with_row_index(_ROW_INDEX_COL, offset=offset)
+                .with_row_index(_ROW_INDEX_COL)
                 .with_columns(pl.col(_ROW_INDEX_COL).cast(pl.UInt64))
-                .filter(pl.col(_ROW_INDEX_COL).is_in(part_idx.implode()))
+                .filter(pl.col(_ROW_INDEX_COL).is_in(local_idx.implode()))
                 .collect()
             )
         offset += n_rows
@@ -790,7 +792,14 @@ def _merge_parquet_files_lazy(
         is less than this value, all reads are returned.
     downsample_seed : int | None
         Random seed for downsampling (optional, for reproducibility)
+
+    Raises
+    ------
+    ValueError
+        If ``downsample_reads`` is negative (part-files are left untouched).
     """
+    if downsample_reads is not None and downsample_reads < 0:
+        raise ValueError(f"downsample_reads must be >= 0, got {downsample_reads}")
     if not parquet_files:
         log.warning("No Parquet files to merge - creating empty output file")
         empty_df = pl.DataFrame({"CHROM": [], "POS": [], "REF": [], "ALT": []})
