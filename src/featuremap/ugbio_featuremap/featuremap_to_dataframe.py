@@ -777,9 +777,9 @@ def _merge_parquet_files_lazy(
     """
     Merge multiple Parquet files using Polars lazy evaluation for memory efficiency.
 
-    Memory is bounded by a single part-file (plus the sample when downsampling), never by the
-    total number of rows, so the merge does not scale with coverage or with the fraction of reads
-    that pass the read filters.
+    Peak memory is a single part-file (plus the sample when downsampling). The only allocation that
+    grows with the total number of rows is the downsampling row-index buffer of 4 bytes per input row
+    (about 1 GiB per 250M rows), instead of the full rows as before.
 
     Parameters
     ----------
