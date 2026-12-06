@@ -22,7 +22,6 @@ on:
           - "srsnv"
           - "pypgx"
           - "t1k"
-          - "sv"
         required: true
         default: ""
 

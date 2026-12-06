@@ -20,7 +20,8 @@ germline and somatic (tumor/normal) calling, single-end and paired-end reads.
 pip install ugbio-sv
 ```
 
-Pre-built docker image: [`ultimagenomics/ugbio_sv`](https://hub.docker.com/r/ultimagenomics/ugbio_sv)
+The SV pipeline runs it from the gridss docker image, which installs this package (Python 3.10 or later; it needs only
+pysam, numpy and parasail).
 
 ## Usage
 
