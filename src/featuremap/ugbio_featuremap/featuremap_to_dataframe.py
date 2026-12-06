@@ -722,19 +722,28 @@ def _sample_parquet_files_streaming(
     Uniformly sample ``downsample_reads`` rows from the vertical concatenation of ``parquet_files``.
 
     Selects the same rows as ``pl.concat([pl.read_parquet(f) for f in parquet_files]).sample(n, seed=seed)``
-    but never materialises the full concatenation: peak memory is one part-file plus the sample.
+    but never materialises the full concatenation: peak memory is one part-file, the sample, and a
+    row-index buffer of 4 bytes per input row (8 bytes above 2**32 rows).
 
     The global row indices are drawn with ``Series.sample`` on an index range of the same length,
-    which uses the same RNG path as ``DataFrame.sample`` (so the same rows are selected). Each
-    part-file is then filtered to its selected rows. The sampled rows are written in input (row-index)
-    order, so the output does not depend on how a given polars version orders the rows returned by
-    ``sample`` (polars 1.42 returns them sorted by index, other versions in random order).
+    which uses the same RNG path as ``DataFrame.sample`` (so the same rows are selected; the index
+    dtype does not affect the selection). A bounded-memory sampler (e.g. reservoir) is deliberately
+    not used, because it would select different rows than ``DataFrame.sample`` for the same seed.
+    Each part-file is then filtered to its selected rows. The sampled rows are written in input
+    (row-index) order, so the output does not depend on how a given polars version orders the rows
+    returned by ``sample`` (polars 1.42 returns them sorted by index, other versions in random order).
     """
+    if downsample_reads <= 0:
+        pl.scan_parquet(parquet_files[0]).head(0).collect().write_parquet(output_path)
+        return
+
     total_rows = sum(row_counts)
+    index_dtype = pl.UInt32 if total_rows < 2**32 else pl.UInt64
     selected_idx = (
-        pl.Series(_ROW_INDEX_COL, range(total_rows), dtype=pl.UInt64)
+        pl.int_range(0, total_rows, dtype=index_dtype, eager=True)
         .sample(n=downsample_reads, seed=downsample_seed)
         .sort()
+        .cast(pl.UInt64)
     )
 
     picked: list[pl.DataFrame] = []
@@ -753,9 +762,6 @@ def _sample_parquet_files_streaming(
             )
         offset += n_rows
 
-    if not picked:  # downsample_reads == 0
-        pl.scan_parquet(parquet_files[0]).head(0).collect().write_parquet(output_path)
-        return
     # part-files are visited in order and filtering preserves row order -> output is in row-index order
     pl.concat(picked, how="vertical").drop(_ROW_INDEX_COL).write_parquet(output_path)
 
