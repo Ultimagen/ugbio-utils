@@ -138,12 +138,12 @@ def run(argv: list[str]):  # noqa C901 PLR0912 PLR0915# pylint: disable=too-many
                 else:
                     it = ((x, infile.fetch(x)) for x in args.limit_to_contigs)
                 for contig, chunk in it:  # pylint: disable=too-many-nested-blocks
-                    logger.info(f"Filtering variants from {contig}")
+                    logger.debug(f"Filtering variants from {contig}")
                     vcf_df = vcftools.get_vcf_df(
                         args.input_file, chromosome=str(contig), custom_info_fields=args.custom_annotations
                     )
                     if vcf_df.shape[0] == 0:
-                        logger.info(f"No variants found on {contig}")
+                        logger.debug(f"No variants found on {contig}")
                         continue
                     logger.info(f"{vcf_df.shape[0]} variants found on {contig}")
                     if args.blacklist is not None:

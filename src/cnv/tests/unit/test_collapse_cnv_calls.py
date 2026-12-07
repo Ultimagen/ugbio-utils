@@ -157,6 +157,14 @@ class TestCollapseCnvCalls:
         positions = {p for s, e in passing for p in (s, e - 1)}
         assert max(sum(s <= p < e for s, e in passing) for p in positions) <= 2  # noqa: PLR2004
 
+    def test_no_htslib_index_error(self, tmp_path, capfd):
+        calls = [
+            ("A", 10000, 20000, "DEL", "PASS", 40.0, "depth", 1.0, 500),
+            ("B", 10400, 19600, "DEL", "PASS", 35.0, "split_read", 1.2, 10),
+        ]
+        cc.collapse_cnv_calls(_write_vcf(tmp_path / "in.vcf.gz", calls), str(tmp_path / "out.vcf.gz"))
+        assert "Could not retrieve index file" not in capfd.readouterr().err  # the truvari output is indexed
+
     def test_filtered_calls_all_kept_when_disabled(self, tmp_path):
         calls = [
             ("P", 10000, 20000, "DEL", "PASS", 40.0, "depth", 1.0, 500),

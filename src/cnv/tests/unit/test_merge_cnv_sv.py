@@ -89,6 +89,17 @@ class TestMergeCnvSvVcfs:
         pysam.tabix_index(str(vcf_path), preset="vcf", force=True)
         return vcf_path
 
+    def test_no_htslib_index_error(self, tmp_path, simple_cnv_vcf, simple_sv_vcf, fasta_index, capfd):
+        """The intermediate VCFs (truvari and sort outputs) are indexed before they are opened."""
+        merge_cnv_sv_vcfs(
+            cnv_vcf=str(simple_cnv_vcf),
+            sv_vcf=str(simple_sv_vcf),
+            output_vcf=str(tmp_path / "merged_output.vcf.gz"),
+            fasta_index=fasta_index,
+            max_sv_length=5000000,
+        )
+        assert "Could not retrieve index file" not in capfd.readouterr().err
+
     def test_parameter_filtering(self, tmp_path, simple_cnv_vcf, simple_sv_vcf, fasta_index):
         """Verify min_sv_length, max_sv_length, and min_sv_qual filtering."""
         output_vcf = tmp_path / "merged_output.vcf.gz"

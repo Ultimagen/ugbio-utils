@@ -164,6 +164,7 @@ def collapse_cnv_calls(
             pick_best=True,  # keep the highest QUAL
             erase_removed=False,
         )
+        vu.index_vcf(kept_vcf)  # truvari writes no index; without one htslib logs an error on open
         groups: dict[float, list[dict]] = defaultdict(list)
         with pysam.VariantFile(removed_vcf) as removed:
             for rec in removed:

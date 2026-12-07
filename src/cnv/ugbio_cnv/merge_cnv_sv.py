@@ -548,8 +548,9 @@ def _postprocess_collapsed_vcf(
     removed_vcf: str,
     output_vcf: str,
 ) -> None:
-    """Merge CNV source metadata from removed variants into collapsed variants."""
+    """Merge CNV source metadata from removed variants into collapsed variants; output_vcf is sorted and indexed."""
     aggregated = _aggregate_removed_variants(removed_vcf)
+    VcfUtils().index_vcf(collapsed_vcf)  # truvari writes no index; without one htslib logs an error on open
 
     collapsed_count = 0
     updated_count = 0
@@ -575,6 +576,7 @@ def _postprocess_collapsed_vcf(
 
                 vcf_out.write(record)
     VcfUtils().sort_vcf(output_vcf + ".tmp.vcf.gz", output_vcf)
+    VcfUtils().index_vcf(output_vcf)
     os.unlink(output_vcf + ".tmp.vcf.gz")
     logger.info(
         f"Post-processing complete: {collapsed_count} total variants, " f"{updated_count} updated with CNV metadata"
@@ -773,12 +775,12 @@ def merge_cnv_sv_vcfs(
         pick_best=True,
         erase_removed=False,
     )
-    temporary_files.extend([collapsed_vcf_tmp, removed_vcf])
+    temporary_files.extend([collapsed_vcf_tmp, collapsed_vcf_tmp + ".tbi", removed_vcf])
 
     logger.info("Post-processing: merging CNV_SOURCE and adding CNV_ID from removed variants")
     postprocessed_vcf = pjoin(output_directory, "postprocessed.vcf.gz")
     _postprocess_collapsed_vcf(collapsed_vcf_tmp, str(removed_vcf), postprocessed_vcf)
-    temporary_files.append(postprocessed_vcf)
+    temporary_files.extend([postprocessed_vcf, postprocessed_vcf + ".tbi"])
 
     # Apply max_sv_length filtering to large SVs without CNV overlap
     if max_sv_length is not None:
