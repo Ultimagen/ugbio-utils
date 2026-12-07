@@ -1504,7 +1504,7 @@ def _write_parts(tmp_path: Path, sizes: list[int]) -> list[str]:
     for i, n in enumerate(sizes):
         part = pl.DataFrame(
             {
-                CHROM: [f"chr{i + 1}"] * n,
+                CHROM: pl.Series([f"chr{i + 1}"] * n, dtype=pl.String),
                 POS: np.arange(n, dtype=np.int64),
                 "X_SCORE": rng.random(n),
                 "LIST_COL": pl.Series([[i, j] for j in range(n)], dtype=pl.List(pl.Int64)),
