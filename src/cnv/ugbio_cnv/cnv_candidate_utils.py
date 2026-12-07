@@ -74,9 +74,10 @@ def _depth_bins(tbx: pysam.TabixFile, chrom: str, start: int, end: int) -> tuple
     """
     Start and mean depth of the depth bins overlapping [start, end).
 
-    mosdepth writes its .csi index as 1-based (generic tabix format, not the 0-based BED preset), so htslib sees each
-    bin [s, e) as [s - 1, e): fetch also returns the bin that starts at end, and warns "Coordinate <= 0" on the first
-    bin of a contig. The overlap is therefore checked here on the 0-based coordinates, and htslib is silenced.
+    Older mosdepth (e.g. 0.3.3) writes its .csi index as 1-based (generic tabix format; 0.3.14 uses the 0-based BED
+    preset), so htslib sees each bin [s, e) as [s - 1, e): fetch also returns the bin that starts at end, and warns
+    "Coordinate <= 0" on the first bin of a contig. The overlap is therefore checked here on the 0-based coordinates,
+    and htslib is silenced, which is correct for both kinds of index.
     """
     start, end = max(start, 0), max(end, 0)
     if end <= start:

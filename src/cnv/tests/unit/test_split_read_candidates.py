@@ -173,7 +173,7 @@ class TestNestedFilter:
 
 
 class TestDepthBins:
-    """mosdepth indexes its regions.bed.gz as 1-based (generic tabix format); the BED preset is 0-based."""
+    """mosdepth 0.3.3 indexes regions.bed.gz as 1-based (generic tabix format); 0.3.14 and the BED preset: 0-based."""
 
     @pytest.fixture(params=["mosdepth", "bed"])
     def tbx(self, request, tmp_path):
