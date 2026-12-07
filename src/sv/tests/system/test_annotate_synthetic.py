@@ -1,4 +1,8 @@
-"""End-to-end sv_annotate on a synthetic 200 bp deletion (split reads, indel reads, reference reads, assembly)."""
+"""End-to-end sv_annotate on a synthetic 200 bp deletion.
+
+The sample has split reads, deletion reads and reference reads; the assembly contig spans the deletion and its
+rematched read support lists the split and deletion reads. Support comes from the assembly only.
+"""
 
 import random
 
@@ -8,6 +12,14 @@ from ugbio_sv import annotate
 
 DEL_START, DEL_END = 3001, 3200  # deleted bases (1-based, inclusive)
 N_SPLIT, N_INDEL, N_REF = 6, 4, 5
+ASM_READ_QUAL, MAPQ = 140.0, 60
+
+# the fields read downstream (link_breakpoints.R, GRIPSS, convert_vcf_format.R); nothing else is written
+DOWNSTREAM_INFO = set(
+    "SVTYPE MATEID EVENT CIPOS CIRPOS HOMSEQ HOMLEN IHOMPOS IMPRECISE SB SC BEID BEIDL AS RAS CAS VF BVF "
+    "ASSR ASRP SR IC RP BASSR BASRP BSC REF REFPAIR".split()
+)
+DOWNSTREAM_FORMAT = set("GT AF QUAL BQ BAQ VF BVF REF REFPAIR SR IC RP ASSR ASRP BSC BASSR BASRP".split())
 
 
 def _write_reference(path):
@@ -110,7 +122,7 @@ def synthetic(tmp_path):
         ("sb", 0.5),
         ("ez", " ".join(names)),
         ("ef", " ".join(names)),
-        ("eq", [140.0] * len(names)),
+        ("eq", [ASM_READ_QUAL] * len(names)),
         ("os", [100] * len(names)),
         ("oe", [300] * len(names)),
         ("ec", [0] * len(names)),
@@ -156,23 +168,28 @@ def test_annotate_synthetic_deletion(synthetic, processes):
     )
     with pysam.VariantFile(str(s["out"])) as vcf:
         records = {r.id: r for r in vcf}
-        header_info = set(vcf.header.info)
+        assert set(vcf.header.info) == DOWNSTREAM_INFO
+        assert set(vcf.header.formats) == DOWNSTREAM_FORMAT
     assert set(records) == {"ev1o", "ev1h"}
-    assert {"SR", "IC", "VF", "REF", "AS", "BEID", "IHOMPOS"} <= header_info
     lo, hi = records["ev1o"], records["ev1h"]
     assert lo.pos == DEL_START - 1 and hi.pos == DEL_END + 1
     assert lo.info["MATEID"] == ("ev1h",) and hi.info["EVENT"] == "ev1" and lo.info["SVTYPE"] == "BND"
+    n_support = N_SPLIT + N_INDEL
     for r in (lo, hi):
-        assert r.info["VF"] == N_SPLIT + N_INDEL  # every supporting fragment once
-        assert r.info["SR"] + r.info["IC"] > 0
+        assert set(r.info) <= DOWNSTREAM_INFO and set(r.samples[0]) <= DOWNSTREAM_FORMAT
+        assert r.info["VF"] == n_support  # every read rematched to the assembly, once
+        assert r.info["ASSR"] == r.samples[0]["ASSR"] == n_support
         assert r.info["AS"] + r.info["RAS"] >= 1  # the assembly supports the breakpoint
+        # the sample reads are not evidence
+        assert r.info["SR"] == r.info["IC"] == r.info["RP"] == r.info["BSC"] == 0
         # GRIDSS counts every read whose alignment spans the position, so the deletion reads count as reference too
         assert r.info["REF"] == N_REF + N_INDEL
-        assert r.info["SR"] == N_SPLIT and r.info["IC"] == N_INDEL
         assert list(r.filter.keys()) == ["PASS"]
-        vf, ref = N_SPLIT + N_INDEL, N_REF + N_INDEL
-        assert r.samples[0]["AF"][0] == pytest.approx(vf / (vf + ref), abs=1e-3)
-    assert lo.qual == pytest.approx(hi.qual, rel=0.05)
+        ref = N_REF + N_INDEL
+        assert r.samples[0]["AF"][0] == pytest.approx(n_support / (n_support + ref), abs=1e-3)
+        # assembly quality: min(sum of the rematched read scores, MAPQ x reads)
+        assert r.qual == pytest.approx(min(n_support * ASM_READ_QUAL, n_support * MAPQ))
+        assert r.samples[0]["QUAL"] == pytest.approx(r.qual)
 
 
 def _split_bam(path, parts):
@@ -198,4 +215,4 @@ def test_inputs_of_one_sample_share_a_column(synthetic):
         for r in vcf:
             assert r.info["VF"] == N_SPLIT + N_INDEL
             assert r.info["REF"] == r.samples[0]["REF"] == N_REF + N_INDEL
-            assert r.samples[0]["SR"] == N_SPLIT
+            assert r.samples[0]["ASSR"] == N_SPLIT + N_INDEL

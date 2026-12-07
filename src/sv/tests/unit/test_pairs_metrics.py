@@ -3,15 +3,12 @@ import pytest
 from ugbio_sv.annotate import chunk_regions
 from ugbio_sv.calls import _BND_RE, Call, CallIndex
 from ugbio_sv.geometry import BWD, FWD, Breakend, Breakpoint
-from ugbio_sv.metrics import LibraryMetrics, ScoringModel, _histogram_median
+from ugbio_sv.metrics import LibraryMetrics, _histogram_median
 from ugbio_sv.pairs import (
     Alignment,
     PairConcordance,
     estimate_fragment_size,
-    fragment_size,
     insert_size_bounds,
-    local_breakend,
-    pair_separation,
 )
 
 
@@ -48,17 +45,6 @@ def test_estimate_fragment_size_uses_mate_cigar_clipping():
     assert estimate_fragment_size(fwd) == 1399 - 995 + 1
 
 
-def test_fragment_size_and_separation():
-    a = _aln(1000, [(0, 100)], negative=False, mate_start=1500, mate_negative=True)
-    b = _aln(1500, [(0, 100)], negative=True, mate_start=1000, mate_negative=False)
-    assert fragment_size(a, b) == 1599 - 1000 + 1
-    assert pair_separation(a, b) == 1500 - 1099 - 1
-    # wrong orientation: no separation
-    assert pair_separation(b, a) == pair_separation(b, a)  # symmetric definition for FR
-    c = _aln(1500, [(0, 100)], negative=False, mate_start=1000, mate_negative=False)
-    assert pair_separation(a, c) == 1 << 31
-
-
 def test_insert_size_bounds_inverse_cdf():
     hist = {100: 1, 200: 98, 300: 1}
     lo, hi = insert_size_bounds(hist, 0.99)
@@ -79,16 +65,6 @@ def test_pair_concordance_bounds_from_histogram():
     discordant = _aln(1000, [(0, 100)], negative=False, mate_start=5000, mate_negative=True)
     assert conc.is_concordant(concordant)
     assert not conc.is_concordant(discordant)
-
-
-def test_local_breakend_window_for_discordant_pair():
-    local = _aln(1000, [(0, 100)], negative=False, mate_start=5000, mate_negative=True)
-    remote = _aln(5000, [(0, 100)], negative=True, mate_start=1000, mate_negative=False)
-    be = local_breakend(local, remote, max_fragment=500, contig_length=10_000)
-    # forward breakend after the read end, up to max fragment - read length - remote bases
-    assert be.direction == FWD and be.start == 1099 and be.end == 1099 + 500 - 100 - 100
-    be_unmapped_mate = local_breakend(local, None, max_fragment=500, contig_length=10_000)
-    assert be_unmapped_mate.end == 1099 + 500 - 100 - 1
 
 
 def test_histogram_median_matches_htsjdk():
@@ -119,15 +95,6 @@ def _segment(header, **kw):
     return a
 
 
-def test_cigar_metrics_count_omitted_operators():
-    header = pysam.AlignmentHeader.from_dict({"SQ": [{"SN": "chr1", "LN": 10_000}]})
-    m = LibraryMetrics()
-    m.add_read(_segment(header, cigar="10S90M"))
-    assert m.cigar_counts["S"][10] == 1 and m.cigar_counts["S"][0] == 1  # clipped start + unclipped end
-    assert m.cigar_counts["H"][0] == 2 and m.cigar_counts["D"][0] == 1 and m.cigar_counts["I"][0] == 1
-    assert m.max_soft_clip_length == 10
-
-
 def test_insert_size_histogram_uses_second_of_pair_fr():
     header = pysam.AlignmentHeader.from_dict({"SQ": [{"SN": "chr1", "LN": 10_000}]})
     m = LibraryMetrics()
@@ -136,15 +103,7 @@ def test_insert_size_histogram_uses_second_of_pair_fr():
     m.add_read(r1)
     m.add_read(r2)
     assert m.insert_sizes == {300: 1}
-    assert m.read_pairs == 1 and m.read_pairs_both_mapped == 1
-
-
-def test_scoring_soft_clip_is_capped_by_mapq():
-    m = LibraryMetrics()
-    m.cigar_counts["S"] = [90, 5, 5]
-    sm = ScoringModel(m)
-    assert sm.soft_clip(2, 60) == pytest.approx(13.0103, abs=1e-3)  # 5 of 100 clips are >= 2 bp
-    assert sm.soft_clip(2, 3) == 3
+    assert m.read_pairs == 1
 
 
 def _bp_call(cid, score, start, end):
@@ -152,15 +111,13 @@ def _bp_call(cid, score, start, end):
     return Call(record=None, id=cid, mate_id=None, event=cid, score=score, bs=bp)
 
 
-def test_breakend_evidence_tie_goes_to_leftmost_winning_call():
-    left = _bp_call("left", 840, 657, 657)
-    right = _bp_call("right", 840, 662, 682)
-    index = CallIndex([right, left])
-    evidence = Breakend(0, BWD, 600, 300, 700)
-    assert index.best_overlapping_by_position(evidence) is left
-    better = _bp_call("better", 900, 662, 682)
-    index = CallIndex([left, better])
-    assert index.best_overlapping_by_position(evidence) is better
+def test_breakpoint_evidence_goes_to_the_highest_scoring_overlapping_call():
+    low = _bp_call("low", 400, 657, 657)
+    high = _bp_call("high", 840, 650, 682)
+    far = _bp_call("far", 900, 900, 910)
+    index = CallIndex([low, high, far])
+    evidence = Breakpoint(Breakend(0, BWD, 655, 650, 660), Breakend(0, FWD, 100, 95, 105))
+    assert index.best_overlapping(evidence) is high
 
 
 def test_chunk_regions_partition_every_contig():

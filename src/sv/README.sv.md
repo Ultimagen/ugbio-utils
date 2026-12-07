@@ -4,15 +4,20 @@ Structural variant (SV) tools for the Ultima SV pipeline.
 
 `sv_annotate` replaces GRIDSS `AnnotateVariants`. It takes the candidate calls from GRIDSS `IdentifyVariants`, the
 assembly BAM with the read support tags written by `sv_rematch`, and the sample CRAMs, and writes a VCF in the GRIDSS
-format, so the downstream steps (`link_breakpoints.R`, GRIPSS, `convert_vcf_format.R`) run unchanged. It covers
-germline and somatic (tumor/normal) calling, single-end and paired-end reads.
+format, so the downstream steps (`link_breakpoints.R`, GRIPSS, `convert_vcf_format.R`) run on it. It covers germline
+and somatic (tumor/normal) calling, single-end and paired-end reads.
+
+The support of a call comes only from the assemblies: the reads `sv_rematch` aligned across the break of a contig
+give its quality (min of the summed alignment scores and MAPQ x reads), its per-sample support (ASSR/ASRP,
+BASSR/BASRP) and its fragment count (VF/BVF). The sample reads are not evidence; they give the reference support
+(REF, and REFPAIR for paired-end) and so the allele fraction.
 
 ## Tools
 
 | Tool | Purpose |
 |---|---|
-| `sv_annotate` | Annotate candidate calls with assembly and read support, reference coverage, homology, allele fraction and GRIDSS filters |
-| `sv_collect_metrics` | Collect the library metrics `sv_annotate` needs (CIGAR, insert size, read length, chimeric/discordant rates, coverage blacklist) as JSON |
+| `sv_annotate` | Annotate candidate calls with assembly support, reference coverage, homology, allele fraction and GRIDSS filters |
+| `sv_collect_metrics` | Collect the library metrics `sv_annotate` needs (insert size, read length) and the chimeric/discordant rates of the QC gate, as JSON |
 
 ## Installation
 
@@ -39,15 +44,23 @@ sv_annotate \
 
 - `--input` is repeatable, tumor first. Inputs whose read groups have the same sample name share one sample column.
 - `--metrics` is given once per `--input`: either the prefix of the GRIDSS `CollectGridssMetrics` files or a JSON
-  written by `sv_collect_metrics`.
+  written by `sv_collect_metrics`. Only paired-end libraries need it (insert size distribution for REFPAIR); without
+  it the metrics are estimated from the reads around the calls.
 - `--processes N` splits the genome into chunks and annotates them in parallel. The output is identical to a
   single-process run.
 - `--regions` annotates one shard only. A shard owns the events whose lowest breakend starts inside it.
-- `--assembly_evidence_only` (experimental) takes support only from the assemblies and the reads rematched to them.
-  The reads are still scanned for reference coverage (REF/REFPAIR).
+
+## Output fields
+
+Only the fields the downstream steps read are written:
+
+- INFO: SVTYPE MATEID EVENT CIPOS CIRPOS HOMSEQ HOMLEN IHOMPOS IMPRECISE SB SC BEID BEIDL AS RAS CAS VF BVF ASSR ASRP
+  BASSR BASRP REF REFPAIR, and SR IC RP BSC (always 0, there is no direct read evidence).
+- FORMAT: GT AF QUAL BQ BAQ VF BVF REF REFPAIR ASSR ASRP BASSR BASRP, and SR IC RP BSC (always 0).
+- FILTER: SMALL_EVENT, REF, INSUFFICIENT_SUPPORT, SINGLE_SUPPORT, LOW_QUAL.
 
 ## Compatibility with GRIDSS
 
-The algorithm follows GRIDSS `AnnotateVariants` with the configuration used by the Ultima pipeline. On HG002 whole
-genome (single-end) 98.6% of the records are identical to GRIDSS in every field the downstream steps read, and
-precision and recall are unchanged.
+The record layout, the assembly support and the reference coverage follow GRIDSS `AnnotateVariants` with the
+configuration used by the Ultima pipeline. GRIDSS also adds direct read evidence (split reads, soft clips, indels,
+read pairs) from the CRAMs; `sv_annotate` does not, so QUAL and VF count the assembly support only.

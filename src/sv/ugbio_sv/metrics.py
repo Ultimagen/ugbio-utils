@@ -1,23 +1,21 @@
-"""Per-sample library metrics used to score SV evidence, and the empirical scoring model.
+"""Per-sample library metrics and the assembly support quality.
 
-A read's soft clip / indel of length L is scored by how rare such CIGAR elements are in the library:
-``phred = -10 log10(#elements of that operator with length >= L / #elements of that operator)``, where reads without
-a clip contribute a zero-length element for each end. Scores are capped by the mapping qualities involved.
-Discordant pairs are scored by the folded fragment size distribution.
+The annotation needs the read lengths and, for paired-end libraries, the insert size distribution: concordant pairs
+give the REFPAIR reference support and the allele fraction leaves REFPAIR out for events shorter than the fragments.
+The chimeric and improper pair rates feed the pipeline's read quality gate.
 """
 
 from __future__ import annotations
 
 import json
 import math
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, fields
 from pathlib import Path
 
 import pysam
-from ugbio_sv.geometry import CIGAR_CHARS, HARD, end_clip, end_soft_clip, start_clip, start_soft_clip
+from ugbio_sv.geometry import end_clip, start_clip
 from ugbio_sv.pairs import estimate_fragment_size, record_alignment
 
-CIGAR_OPS = "MIDNSHP=X"
 HQ_MAPQ = 20  # Picard AlignmentSummaryMetricsCollector MAPPING_QUALITY_THRESHOLD
 CHIMERA_MAX_INSERT = 100000  # Picard ChimeraUtil.DEFAULT_INSERT_SIZE_LIMIT
 
@@ -26,15 +24,11 @@ CHIMERA_MAX_INSERT = 100000  # Picard ChimeraUtil.DEFAULT_INSERT_SIZE_LIMIT
 class LibraryMetrics:
     """Counts collected from a sample of reads."""
 
-    cigar_counts: dict[str, list[int]] = field(default_factory=lambda: {op: [] for op in CIGAR_OPS})
     # CollectIdsvMetrics
     reads: int = 0
-    mapped_reads: int = 0
     max_read_length: int = 0
     max_read_mapped_length: int = 0
     read_pairs: int = 0
-    read_pairs_both_mapped: int = 0
-    read_pairs_one_mapped: int = 0
     min_proper_pair_fragment_length: int | None = None
     max_proper_pair_fragment_length: int | None = None
     # CollectInsertSizeMetrics (FR orientation, trimmed to median + 10 MAD by finalise)
@@ -45,13 +39,6 @@ class LibraryMetrics:
     pf_reads_improper_pairs: int = 0
     chimeras: int = 0
     chimeras_denominator: int = 0
-    # regions at or above the coverage threshold: contig -> [[start, end], ...] (1-based closed)
-    coverage_blacklist: dict[str, list[list[int]]] = field(default_factory=dict)
-
-    @property
-    def max_soft_clip_length(self) -> int:
-        """IdsvSamFileMetrics.getMaxSoftClipLength: longest soft clip length in the CIGAR metrics."""
-        return max(0, len(self.cigar_counts.get("S", [])) - 1)
 
     @property
     def pct_chimeras(self) -> float:
@@ -62,13 +49,7 @@ class LibraryMetrics:
         return self.pf_reads_improper_pairs / self.pf_reads_aligned if self.pf_reads_aligned else 0.0
 
     # ------------------------------------------------------------------ collection
-    def _count(self, op: str, length: int) -> None:
-        counts = self.cigar_counts[op]
-        if len(counts) <= length:
-            counts.extend([0] * (length + 1 - len(counts)))
-        counts[length] += 1
-
-    def add_read(self, read: pysam.AlignedSegment) -> None:  # noqa: C901, PLR0912
+    def add_read(self, read: pysam.AlignedSegment) -> None:
         """Accumulate one record with the semantics of the GRIDSS / Picard metric collectors."""
         primary = not read.is_secondary and not read.is_supplementary
         if primary and not read.is_qcfail:
@@ -89,37 +70,12 @@ class LibraryMetrics:
                     self.min_proper_pair_fragment_length = min(self.min_proper_pair_fragment_length or fs, fs)
                 if read.is_read1:
                     self.read_pairs += 1
-                    if not read.is_unmapped and not read.mate_is_unmapped:
-                        self.read_pairs_both_mapped += 1
-                    elif read.is_unmapped != read.mate_is_unmapped:
-                        self.read_pairs_one_mapped += 1
                 elif not read.is_unmapped and not read.mate_is_unmapped and read.template_length != 0:
                     # CollectInsertSizeMetrics uses the second of pair; GRIDSS uses the FR histogram
                     if _pair_orientation_fr(read):
                         size = abs(read.template_length)
                         self.insert_sizes[size] = self.insert_sizes.get(size, 0) + 1
             self.reads += 1
-            if not read.is_unmapped:
-                self.mapped_reads += 1
-        # CollectCigarMetrics
-        if read.is_unmapped or not cigar:
-            return
-        found = set()
-        for op, length in cigar:
-            ch = CIGAR_CHARS[op]
-            self._count(ch, length)
-            found.add(ch)
-        if start_soft_clip(cigar) == 0:
-            self._count("S", 0)
-        if end_soft_clip(cigar) == 0:
-            self._count("S", 0)
-        if cigar[0][0] != HARD:
-            self._count("H", 0)
-        if cigar[-1][0] != HARD:
-            self._count("H", 0)
-        for ch in CIGAR_OPS:
-            if ch not in "SH" and ch not in found:
-                self._count(ch, 0)
 
     def _add_alignment_summary(self, read: pysam.AlignedSegment) -> None:
         if read.is_unmapped:
@@ -145,18 +101,9 @@ class LibraryMetrics:
 
     def merge(self, other: LibraryMetrics) -> None:
         """Add the counts of ``other`` (e.g. metrics collected in parallel over disjoint regions)."""
-        for op, counts in other.cigar_counts.items():
-            mine = self.cigar_counts[op]
-            if len(mine) < len(counts):
-                mine.extend([0] * (len(counts) - len(mine)))
-            for i, c in enumerate(counts):
-                mine[i] += c
         for key in (
             "reads",
-            "mapped_reads",
             "read_pairs",
-            "read_pairs_both_mapped",
-            "read_pairs_one_mapped",
             "pf_reads_aligned",
             "pf_reads_improper_pairs",
             "chimeras",
@@ -170,8 +117,6 @@ class LibraryMetrics:
             setattr(self, key, pick(vals) if vals else None)
         for size, c in other.insert_sizes.items():
             self.insert_sizes[size] = self.insert_sizes.get(size, 0) + c
-        for contig, ivs in other.coverage_blacklist.items():
-            self.coverage_blacklist.setdefault(contig, []).extend(ivs)
 
     def finalise(self, deviations: float = 10.0) -> None:
         """Trim the insert size histogram to median + deviations * MAD (Picard CollectInsertSizeMetrics output)."""
@@ -197,30 +142,22 @@ class LibraryMetrics:
         payload.pop("pct_chimeras", None)
         payload.pop("pct_pf_reads_improper_pairs", None)
         payload["insert_sizes"] = {int(k): v for k, v in payload.get("insert_sizes", {}).items()}
-        return LibraryMetrics(**payload)
+        known = {f.name for f in fields(LibraryMetrics)}
+        return LibraryMetrics(**{k: v for k, v in payload.items() if k in known})
 
     @staticmethod
     def from_gridss_working_dir(prefix: str) -> LibraryMetrics:
-        """Load GRIDSS CollectGridssMetrics outputs (``<prefix>.cigar_metrics`` etc.)."""
+        """Load GRIDSS CollectGridssMetrics outputs (``<prefix>.idsv_metrics`` and ``.insert_size_metrics``)."""
         m = LibraryMetrics()
-        for row in _read_picard_table(prefix + ".cigar_metrics"):
-            counts = m.cigar_counts[row["OPERATOR"]]
-            length = int(row["LENGTH"])
-            if len(counts) <= length:
-                counts.extend([0] * (length + 1 - len(counts)))
-            counts[length] = int(row["COUNT"])
         idsv = _read_picard_table(prefix + ".idsv_metrics")[0]
 
         def _int(key):
             return int(idsv[key]) if idsv.get(key) not in (None, "") else None
 
         m.reads = _int("READS") or 0
-        m.mapped_reads = _int("MAPPED_READS") or 0
         m.max_read_length = _int("MAX_READ_LENGTH") or 0
         m.max_read_mapped_length = _int("MAX_READ_MAPPED_LENGTH") or 0
         m.read_pairs = _int("READ_PAIRS") or 0
-        m.read_pairs_both_mapped = _int("READ_PAIRS_BOTH_MAPPED") or 0
-        m.read_pairs_one_mapped = _int("READ_PAIRS_ONE_MAPPED") or 0
         m.min_proper_pair_fragment_length = _int("MIN_PROPER_PAIR_FRAGMENT_LENGTH")
         m.max_proper_pair_fragment_length = _int("MAX_PROPER_PAIR_FRAGMENT_LENGTH")
         insert_path = Path(prefix + ".insert_size_metrics")
@@ -309,75 +246,6 @@ def _read_picard_histogram(path: Path) -> dict[int, int]:
             if fields[0].isdigit():
                 hist[int(fields[0])] = int(fields[1])
     return hist
-
-
-def _phred_table(counts: list[int]) -> list[float]:
-    total = sum(counts)
-    phred = []
-    score = 0.0
-    cumsum = total
-    for c in counts:
-        if cumsum > 0:
-            score = -10 * math.log10(max(1, cumsum) / max(1, total))
-        phred.append(score)
-        cumsum -= c
-    return phred or [0.0]
-
-
-def phred_from_probability(pr: float) -> float:
-    return -10 * math.log10(pr) if pr > 0 else 0.0
-
-
-class ScoringModel:
-    """FastEmpiricalReferenceLikelihood scoring (one dominant term, capped by MAPQ)."""
-
-    def __init__(self, metrics: LibraryMetrics):
-        self.metrics = metrics
-        self._phred = {op: _phred_table(counts) for op, counts in metrics.cigar_counts.items()}
-        hist = metrics.insert_sizes
-        self._insert_total = sum(hist.values())
-        self._insert_cdf: dict[int, float] = {}
-        if hist:
-            cum = 0
-            for size in range(max(hist) + 1):
-                cum += hist.get(size, 0)
-                self._insert_cdf[size] = cum / self._insert_total
-            self._insert_lo, self._insert_hi = min(hist), max(hist)
-
-    def cigar_phred(self, op: str, length: int) -> float:
-        if length < 0:
-            return 0.0
-        table = self._phred[op]
-        return table[length] if length < len(table) else table[-1]
-
-    def split_read(self, clip_length: int, mapq1: int, mapq2: int) -> float:
-        return min(self.cigar_phred("S", clip_length), mapq1, mapq2)
-
-    def soft_clip(self, clip_length: int, mapq: int) -> float:
-        return min(self.cigar_phred("S", clip_length), mapq)
-
-    def indel(self, op: str, length: int, mapq: int) -> float:
-        return min(self.cigar_phred(op, length), mapq)
-
-    def read_pair(self, fragment_size: int, mapq1: int, mapq2: int) -> float:
-        return min(phred_from_probability(self._read_pair_folded_cdf(fragment_size)), mapq1, mapq2)
-
-    def unmapped_mate(self, mapq: int) -> float:
-        m = self.metrics
-        one = max(1, m.read_pairs_one_mapped)
-        return min(phred_from_probability(one / max(1, m.read_pairs_one_mapped, m.mapped_reads)), mapq)
-
-    def _read_pair_folded_cdf(self, fragment_size: int) -> float:
-        total_pairs = self.metrics.read_pairs_both_mapped
-        if total_pairs <= 0:
-            return 1.0
-        from_distribution = 0.0
-        if self._insert_total and fragment_size > 0 and self._insert_lo <= fragment_size <= self._insert_hi:
-            upper = 1.0 - self._insert_cdf.get(fragment_size - 1, 0.0)
-            lower = self._insert_cdf.get(fragment_size, 1.0)
-            from_distribution = min(upper, lower) * self._insert_total
-        dp_pairs = total_pairs - self._insert_total + from_distribution
-        return min(1.0, dp_pairs / total_pairs)
 
 
 def assembly_quality(rp: int, rpq: float, sc: int, scq: float, local_mapq: int, remote_mapq: int | None) -> float:

@@ -34,10 +34,6 @@ def parse_cigar(cigar: str) -> list[tuple[int, int]]:
     return ops
 
 
-def cigar_to_str(cigar: list[tuple[int, int]]) -> str:
-    return "".join(f"{length}{CIGAR_CHARS[op]}" for op, length in cigar)
-
-
 def ref_length(cigar: list[tuple[int, int]]) -> int:
     return sum(length for op, length in cigar if op in _CONSUMES_REF)
 

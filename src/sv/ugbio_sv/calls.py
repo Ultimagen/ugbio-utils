@@ -75,26 +75,6 @@ def parse_breakend(record: pysam.VariantRecord, tid_of: dict[str, int]) -> Break
     return Breakpoint(Breakend(tid, direction, pos, start, end), Breakend(remote_tid, remote_dir, rpos, rstart, rend))
 
 
-def inserted_sequence(record: pysam.VariantRecord) -> str:
-    alt = record.alts[0]
-    ref = record.ref
-    if alt.startswith("."):
-        return alt[1 : len(alt) - len(ref)]
-    if alt.endswith("."):
-        return alt[len(ref) : -1]
-    m = _BND_RE.match(alt)
-    if m is None:
-        return ""
-    if m.group("pre"):
-        return m.group("pre")[len(ref) :]
-    return m.group("post")[: len(m.group("post")) - len(ref)]
-
-
-def _local_span(c: Call) -> tuple[int, int]:
-    loc = c.bs.local if isinstance(c.bs, Breakpoint) else c.bs
-    return loc.start, loc.end
-
-
 class CallIndex:
     """Calls grouped by (tid, direction) of their local breakend, sorted by start."""
 
@@ -131,32 +111,3 @@ class CallIndex:
             if best is None or key > best_key:
                 best, best_key = c, key
         return best
-
-    def best_overlapping_by_position(self, bs: Breakend) -> Call | None:
-        """Breakend evidence -> breakpoint calls (GRIDSS RemoteOverlapLookup.findBestOverlapping(BreakendSummary)).
-
-        Each position holds the best call (allocation order) whose local breakend covers it; scanning positions in
-        increasing order, the first call with the highest score wins, so equal-score ties go to the leftmost winner.
-        """
-        cands = list(self.overlapping(bs))
-        if len(cands) <= 1:
-            return cands[0] if cands else None
-        top = max(c.score for c in cands)
-        tied = [c for c in cands if c.score == top]
-        if len(tied) == 1:
-            return tied[0]
-        ranked = sorted(cands, key=Call.allocation_key, reverse=True)
-        spans = [_local_span(c) for c in ranked]
-        best_at, best_pos = None, None
-        for i, c in enumerate(ranked):  # a call wins the positions that no better-ranked call covers
-            lo, hi = max(spans[i][0], bs.start), min(spans[i][1], bs.end)
-            p = lo
-            moved = True
-            while moved and p <= hi:
-                moved = False
-                for s_, e in spans[:i]:
-                    if s_ <= p <= e:
-                        p, moved = e + 1, True
-            if p <= hi and c.score == top and (best_pos is None or p < best_pos):
-                best_at, best_pos = c, p
-        return best_at

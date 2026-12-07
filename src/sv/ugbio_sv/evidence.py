@@ -1,34 +1,29 @@
-"""Structural variant evidence extracted from reads and assembly contigs.
+"""Structural variant evidence extracted from the assembly contigs.
 
-Each read alignment can provide:
+Each contig alignment (records with ``aa:i:1``) can provide:
 
 * split read (SR) evidence: a breakpoint per adjacent chimeric (SA tag) alignment,
 * soft clip (SC) evidence: a breakend at a clipped alignment end without a split alignment in that direction,
-* indel (IC) evidence: two breakpoint evidences (one per side) for each indel of at least ``min_indel_size`` bases,
-* (paired-end only) discordant pair (DP) or unmapped mate (UM) evidence.
+* indel (IC) evidence: two breakpoint evidences (one per side) for each indel of at least ``min_indel_size`` bases.
 
-Assembly contigs (records with ``aa:i:1``) provide the same evidence types; their quality and supporting fragments
-come from the read support tags written by the read-to-haplotype rematching step
-(``ez``/``ef`` read names, ``eq`` alignment score, ``os``/``oe`` contig offsets, ``ec`` sample, ``et`` support type).
+The quality and supporting fragments of the evidence come from the read support tags written by the
+read-to-haplotype rematching step (``ez``/``ef`` read names, ``eq`` alignment score, ``os``/``oe`` contig offsets,
+``ec`` sample, ``et`` support type). The sample reads themselves are not evidence; they only give the reference
+support (REF/REFPAIR).
 """
 
 from __future__ import annotations
 
-import math
 from dataclasses import dataclass
 
 import pysam
 from ugbio_sv.geometry import (
     BWD,
-    DEL,
     FWD,
     HARD,
-    INS,
-    REF_SKIP,
     SOFT,
     Breakend,
     Breakpoint,
-    aligned_blocks,
     end_clip,
     end_soft_clip,
     is_indel_or_skip,
@@ -40,18 +35,7 @@ from ugbio_sv.geometry import (
     start_clip,
     start_soft_clip,
 )
-from ugbio_sv.metrics import ScoringModel, assembly_quality
-from ugbio_sv.pairs import (
-    PairConcordance,
-    are_same_read,
-    estimated_reads_overlap,
-    is_dovetailing,
-    mate_pair,
-    pair_location,
-    pair_separation,
-    record_alignment,
-)
-from ugbio_sv.pairs import fragment_size as pair_fragment_size
+from ugbio_sv.metrics import assembly_quality
 
 ADAPTERS = ("AGATCGGAAGAG", "ATGGAATTCTCG", "CTGTCTCTTATA")
 MAX_ADAPTER_MICROHOMOLOGY = 6
@@ -70,27 +54,16 @@ class Config:
     min_mapq: int = 20
     soft_clip_min_length: int = 5
     soft_clip_min_average_qual: float = 5
-    soft_clip_min_anchor_identity: float = 0.95
-    min_anchor_entropy: float = 0.5
-    dovetail_margin: int = 4
     min_size: int = 10
     min_reads: int = 2
     min_score: float = 50
     breakend_margin: int = 10
     breakpoint_low_quality: float = 120
     breakend_low_quality: float = 120
-    call_unassembled_breakpoints: bool = True
-    call_unassembled_breakends: bool = True
-    breakend_max_assembly_support_bias: float = 100
-    include_single_assembly_filter: bool = False
-    require_read_pair: bool = False
-    require_split_read: bool = False
     required_read_and_assembly_breakpoint_overlap: int = 5
     max_breakend_homology_length: int = 300
     breakend_homology_alignment_margin: int = 10
     filter_duplicates: bool = True
-    # only assembly evidence (assembly records and the reads rematched to them); the reads only give REF/REFPAIR
-    assembly_evidence_only: bool = False
 
     @property
     def min_indel_size(self) -> int:
@@ -207,14 +180,12 @@ class AssemblySupport:
     direction: str | None
 
     @staticmethod
-    def from_record(record: pysam.AlignedSegment, category_map: list[int] | None) -> AssemblySupport:
+    def from_record(record: pysam.AlignedSegment) -> AssemblySupport:
         direction = record.get_tag("ad") if record.has_tag("ad") else None
         sb = float(record.get_tag("sb")) if record.has_tag("sb") else 0.0
         if not record.has_tag("ec"):
             return AssemblySupport([], [], [], [], [], [], sb, direction)
         category = list(record.get_tag("ec"))
-        if category_map is not None:
-            category = [category_map[c] for c in category]
         fragments = record.get_tag("ef").split(" ")
         return AssemblySupport(
             list(record.get_tag("et")),
@@ -275,7 +246,7 @@ class AssemblySupport:
 
 @dataclass(slots=True, eq=False)
 class Evidence:
-    kind: str  # SR, SC, IC, DP, UM
+    kind: str  # SR, SC, IC
     eid: str
     category: int
     bs: Breakend | Breakpoint
@@ -288,30 +259,24 @@ class Evidence:
     remote_mapq: int
     negative: bool
     supplementary: bool
-    second_of_pair: bool
     involves_primary: bool
     record_pos: int
     record_cigar: tuple[tuple[int, int], ...]
     local_ca_offset: int = 0
-    remote_ca_offset: int = -1
     qual: float = 0.0
     breakend_qual: float = 0.0
-    is_assembly: bool = False
     assembly: AssemblySupport | None = None
     assembly_name: str = ""
     contig_offset: int = 0
     indel_is_high: bool = False
     remote_ca: ChimericAlignment | None = None
-    indel_op: str = ""
-    indel_len: int = 0
-    fragment_size: int = 0  # for DP
 
     @property
     def is_breakpoint(self) -> bool:
         return isinstance(self.bs, Breakpoint)
 
     def homology_sequence(self) -> str:
-        if not self.exact or self.kind in ("DP", "UM"):
+        if not self.exact:
             return ""
         loc = self.bs.local if isinstance(self.bs, Breakpoint) else self.bs
         homlen = loc.end - loc.start
@@ -324,16 +289,8 @@ class Evidence:
             return anchor[len(anchor) - local_len :] + breakend[:remote_len]
         return breakend[len(breakend) - remote_len :] + anchor[:local_len]
 
-    def strand_bias(self) -> float:
-        if self.kind in ("DP", "UM"):
-            return 1.0 if self.negative else 0.0
-        bias = self.assembly.strand_bias if self.assembly is not None else 1.0
-        return 1 - bias if self.negative else bias
-
     def fragments(self, category: int, overlap: int) -> set[str]:
-        if self.assembly is not None:
-            return self.assembly.fragments_at(self.contig_offset, overlap, category)
-        return {self.read_name} if self.category == category else set()
+        return self.assembly.fragments_at(self.contig_offset, overlap, category)
 
 
 class ReadContext:
@@ -365,33 +322,13 @@ class ReadContext:
 
 
 class EvidenceFactory:
-    """Creates and scores evidence for one input (sample CRAM or assembly BAM)."""
+    """Creates and scores the evidence of the assembly contigs."""
 
-    def __init__(
-        self,
-        config: Config,
-        ref: ReferenceCache,
-        tid_of: dict[str, int],
-        blacklist,
-        category: int,
-        scoring: ScoringModel | None,
-        *,
-        is_assembly_source: bool = False,
-        assembly_category_map: list[int] | None = None,
-        concordance: PairConcordance | None = None,
-        min_expected_anchor_bases: int = 0,
-    ):
+    def __init__(self, config: Config, ref: ReferenceCache, tid_of: dict[str, int], blacklist):
         self.config = config
         self.ref = ref
         self.tid_of = tid_of
         self.blacklist = blacklist
-        self.category = category
-        self.scoring = scoring
-        self.is_assembly_source = is_assembly_source
-        self.assembly_category_map = assembly_category_map
-        self.concordance = concordance
-        # IdsvMetrics.MAX_READ_LENGTH - max soft clip length (estimatedReadsOverlap)
-        self.min_expected_anchor_bases = min_expected_anchor_bases
 
     # ------------------------------------------------------------------ record level
     def accept_record(self, record: pysam.AlignedSegment) -> bool:  # noqa: PLR0911
@@ -410,12 +347,7 @@ class EvidenceFactory:
                 and int(primary[SA_MAPQ_FIELD]) < self.config.min_mapq
             ):
                 return False
-        if self.is_assembly_source:
-            return record.has_tag("aa") and record.get_tag("aa") == 1
-        has_indel_or_clip = any(op in (SOFT, HARD, DEL, INS, REF_SKIP) for op, _ in record.cigartuples)
-        if not has_indel_or_clip and (not record.is_paired or self._is_concordant(record)):
-            return False
-        return not self.blacklist.overlaps(record.reference_id, record.reference_start + 1, record.reference_end)
+        return record.has_tag("aa") and record.get_tag("aa") == 1
 
     def evidence_for(self, record: pysam.AlignedSegment) -> list[Evidence]:
         """All (unfiltered-out) evidence of an accepted record."""
@@ -430,7 +362,7 @@ class EvidenceFactory:
         out: list[Evidence] = []
         split = self._split_reads(ctx, sa)
         out.extend(split)
-        if start_clip(ctx.cigar) != ctx.read_len and not self._is_dovetailing(record):
+        if start_clip(ctx.cigar) != ctx.read_len:
             has_fwd = any(e.bs.local.direction == FWD for e in split)
             has_bwd = any(e.bs.local.direction == BWD for e in split)
             raw_cigar = record.cigartuples
@@ -439,112 +371,13 @@ class EvidenceFactory:
             if not has_bwd and start_soft_clip(raw_cigar) > 0:
                 out.append(self._soft_clip(ctx, BWD))
         out.extend(self._indels(ctx))
-        if record.is_paired and not record.is_supplementary and self.concordance is not None:
-            out.append(self._read_pair(ctx))
         result = []
         for e in out:
             if e is None or self._filtered(e, ctx):
                 continue
-            self._score(e, ctx, sa)
+            self._score(e)
             result.append(e)
         return result
-
-    def _is_concordant(self, record: pysam.AlignedSegment) -> bool:
-        if self.concordance is None:
-            return record.is_proper_pair
-        return self.concordance.is_concordant(record_alignment(record))
-
-    def _mate_unmapped(self, record: pysam.AlignedSegment) -> bool:
-        """Mate flag after GRIDSS transforms: low MQ and blacklisted mates count as unmapped."""
-        if record.mate_is_unmapped:
-            return True
-        if record.has_tag("MQ") and record.get_tag("MQ") < self.config.min_mapq:
-            return True
-        start = record.next_reference_start + 1
-        end = start
-        if record.has_tag("MC"):
-            end += ref_length(parse_cigar(record.get_tag("MC"))) - 1
-        return self.blacklist.overlaps(record.next_reference_id, start, end)
-
-    def _meets_anchor(self, a, *, qc_fail: bool) -> bool:
-        return (
-            not a.unmapped
-            and not qc_fail
-            and a.mapq >= self.config.min_mapq
-            and not estimated_reads_overlap(a, self.min_expected_anchor_bases)
-            and not self.concordance.is_concordant(a)
-        )
-
-    def _read_pair(self, ctx: ReadContext) -> Evidence | None:  # noqa: PLR0911
-        """Discordant pair / unmapped mate evidence (NonReferenceReadPair.create)."""
-        record = ctx.record
-        conc = self.concordance
-        local = record_alignment(record, mate_unmapped=self._mate_unmapped(record))
-        if conc.is_concordant(local):
-            return None
-        local, remote = mate_pair(local, record)
-        if shannon_entropy(record.query_sequence or "") < self.config.min_anchor_entropy:
-            return None
-        if not self._meets_anchor(local, qc_fail=record.is_qcfail):
-            return None
-        if is_dovetailing(local, remote, self.config.dovetail_margin):
-            return None
-        if _contains_adapter(record.query_sequence or ""):
-            return None
-        if conc.is_concordant_pair(local, remote):
-            return None
-        if pair_separation(local, remote) < 0:
-            return None
-        if are_same_read(local, remote):
-            return None
-        remote_anchor = self._meets_anchor(remote, qc_fail=False)
-        location = pair_location(
-            local, remote if remote_anchor else None, conc.max_concordant_fragment_size, self.ref.lengths
-        )
-        if location is None:
-            return None
-        kind = "DP" if remote_anchor else "UM"
-        loc = location.local if isinstance(location, Breakpoint) else location
-        strand = "-" if ctx.negative else "+"
-        return Evidence(
-            kind=kind,
-            eid=f"{ctx.name}/{record.flag & 0xC0}/{ctx.tid}:{ctx.pos}{strand}/{kind}{loc.direction}",
-            category=self.category,
-            bs=location,
-            exact=False,
-            untemplated="",
-            breakend_seq="",
-            anchor_seq="",
-            read_name=ctx.name,
-            local_mapq=record.mapping_quality,
-            remote_mapq=remote.mapq,
-            negative=ctx.negative,
-            supplementary=False,
-            second_of_pair=record.is_read2,
-            involves_primary=True,
-            record_pos=ctx.pos,
-            record_cigar=ctx.cigar,
-            fragment_size=pair_fragment_size(local, remote),
-        )
-
-    def _is_dovetailing(self, record: pysam.AlignedSegment) -> bool:
-        """SAMRecordUtil.isDovetailing(record, FR, margin): mate CIGAR checks only when the MC tag is present."""
-        if not record.is_paired or self._mate_unmapped(record) or record.reference_id != record.next_reference_id:
-            return False
-        margin = self.config.dovetail_margin
-        start1, start2 = record.reference_start + 1, record.next_reference_start + 1
-        if abs(start1 - start2) > margin or record.is_reverse == record.mate_is_reverse:
-            return False
-        cigar1 = record.cigartuples
-        unexpected = end_soft_clip(cigar1) if record.is_reverse else start_soft_clip(cigar1)
-        if record.has_tag("MC"):
-            cigar2 = parse_cigar(record.get_tag("MC"))
-            end1 = record.reference_end
-            end2 = start2 + ref_length(cigar2) - 1
-            if abs(end1 - end2) > margin or not (start1 <= end2 and start2 <= end1):
-                return False
-            unexpected += end_soft_clip(cigar2) if record.mate_is_reverse else start_soft_clip(cigar2)
-        return unexpected <= margin
 
     # ------------------------------------------------------------------ evidence builders
     def _make(  # noqa: PLR0913, PLR0917
@@ -597,7 +430,7 @@ class EvidenceFactory:
         ev = Evidence(
             kind=kind,
             eid=eid,
-            category=self.category,
+            category=0,
             bs=location,
             exact=True,
             untemplated=untemplated,
@@ -609,18 +442,15 @@ class EvidenceFactory:
             remote_ca=remote_ca,
             negative=ctx.negative,
             supplementary=record.is_supplementary,
-            second_of_pair=record.is_paired and record.is_read2,
             involves_primary=not record.is_supplementary,
             record_pos=ctx.pos,
             record_cigar=ctx.cigar,
             local_ca_offset=local_ca.first_aligned_offset,
+            assembly_name=ctx.name,
+            assembly=AssemblySupport.from_record(record),
         )
         nominal_offset = local_end - 1 if loc.direction == FWD else local_start
-        if self.is_assembly_source:
-            ev.is_assembly = True
-            ev.assembly_name = ctx.name
-            ev.assembly = AssemblySupport.from_record(record, self.assembly_category_map)
-            ev.contig_offset = self._contig_offset(ev, ctx, loc, nominal_offset)
+        ev.contig_offset = self._contig_offset(ev, ctx, loc, nominal_offset)
         return ev
 
     def _contig_offset(self, ev: Evidence, ctx: ReadContext, loc: Breakend, nominal_offset: int) -> int:
@@ -720,7 +550,6 @@ class EvidenceFactory:
             else:
                 ev = self._make("SR", ctx, bs, start_offset, end_offset, pre_end, start_offset, 0, pre_end, pre, "p")
             if ev is not None:
-                ev.remote_ca_offset = pre.first_aligned_offset
                 ev.involves_primary = not ctx.record.is_supplementary or pre == sa[0]
                 out.append(ev)
         if post is not None:
@@ -748,7 +577,6 @@ class EvidenceFactory:
                     "SR", ctx, bs, start_offset, end_offset, end_offset, post_start, post_start, rl, post, "n"
                 )
             if ev is not None:
-                ev.remote_ca_offset = post.first_aligned_offset
                 ev.involves_primary = not ctx.record.is_supplementary or post == sa[0]
                 out.append(ev)
         return out
@@ -808,7 +636,6 @@ class EvidenceFactory:
         unmapped_start, unmapped_end = pre_end, pre_end + indel_read
         post_start = unmapped_end
         post_end = unmapped_end + post_read - end_soft_clip(post)
-        longest = max(indel, key=lambda x: x[1])
         side = f"{i}"
         left = self._make(
             "IC",
@@ -841,14 +668,11 @@ class EvidenceFactory:
             if ev is None:
                 continue
             ev.indel_is_high = ev.bs.is_high()
-            ev.remote_ca_offset = ev.local_ca_offset
-            ev.indel_op = "I" if longest[0] == INS else ("D" if longest[0] == DEL else "N")
-            ev.indel_len = longest[1]
             out.append(ev)
         return out
 
     # ------------------------------------------------------------------ filters & scoring
-    def _filtered(self, e: Evidence, ctx: ReadContext) -> bool:  # noqa: C901, PLR0911, PLR0912
+    def _filtered(self, e: Evidence, ctx: ReadContext) -> bool:  # noqa: PLR0911
         bs = e.bs
         local = bs.local if isinstance(bs, Breakpoint) else bs
         if self.blacklist.overlaps(local.tid, local.start - 1, local.end + 1):
@@ -873,11 +697,6 @@ class EvidenceFactory:
                     return True
             if _is_adapter_soft_clip(ctx, local.direction, len(clip)):
                 return True
-            if not self.is_assembly_source:
-                if self._anchor_identity(ctx) < self.config.soft_clip_min_anchor_identity:
-                    return True
-                if _aligned_entropy(ctx) < self.config.min_anchor_entropy:
-                    return True
         return False
 
     def _is_reference_split(self, e: Evidence) -> bool:
@@ -894,72 +713,12 @@ class EvidenceFactory:
         remote_bases = remote.last_aligned_offset - remote.first_aligned_offset + 1
         return anchor_hom >= local_bases or remote_hom >= remote_bases
 
-    def _anchor_identity(self, ctx: ReadContext) -> float:
-        record = ctx.record
-        cigar = record.cigartuples
-        considered = record.query_length - start_soft_clip(cigar) - end_soft_clip(cigar)
-        if considered <= 0:
-            return 1.0
-        mismatches = 0
-        seq = record.query_sequence
-        ref = self.ref.fetch(ctx.tid, ctx.pos, record.reference_end)
-        rpos = 0
-        qpos = 0
-        for op, length in cigar:
-            if op in (0, 7, 8):
-                rs = ref[rpos : rpos + length]
-                qs = seq[qpos : qpos + length]
-                mismatches += sum(1 for x, y in zip(qs, rs, strict=False) if x != y)
-                rpos += length
-                qpos += length
-            elif op in (1, 4):
-                qpos += length
-            elif op in (2, 3):
-                rpos += length
-        return (considered - mismatches) / considered
-
-    def _score(self, e: Evidence, ctx: ReadContext, sa: list[ChimericAlignment]) -> None:
-        if e.is_assembly:
-            support = e.assembly
-            rp, rpq, sc, scq = support.counts_at(
-                e.contig_offset, self.config.required_read_and_assembly_breakpoint_overlap
-            )
-            if e.kind == "SC":
-                e.qual = e.breakend_qual = assembly_quality(rp, rpq, sc, scq, e.local_mapq, None)
-            else:
-                e.qual = e.breakend_qual = assembly_quality(rp, rpq, sc, scq, e.local_mapq, e.remote_mapq)
-            return
-        scoring = self.scoring
-        if e.kind == "DP":
-            e.qual = scoring.read_pair(e.fragment_size, e.local_mapq, e.remote_mapq)
-            e.breakend_qual = scoring.read_pair(e.fragment_size, e.local_mapq, 1 << 31)
-        elif e.kind == "UM":
-            e.qual = e.breakend_qual = scoring.unmapped_mate(e.local_mapq)
-        elif e.kind == "SC":
-            e.qual = e.breakend_qual = scoring.soft_clip(len(e.breakend_seq), e.local_mapq)
-        elif e.kind == "IC":
-            e.qual = e.breakend_qual = scoring.indel(e.indel_op, e.indel_len, e.local_mapq)
-        elif e.kind == "SR":
-            clip = len(e.breakend_seq)
-            if e.supplementary and sa:
-                primary = sa[0]
-                this_first = ChimericAlignment(ctx.tid, ctx.pos, ctx.negative, ctx.cigar, 0).first_aligned_offset
-                toward_this_bwd = (this_first < primary.first_aligned_offset) ^ primary.negative
-                clip = start_soft_clip(primary.cigar) if toward_this_bwd else end_soft_clip(primary.cigar)
-            e.qual = e.breakend_qual = scoring.split_read(clip, e.local_mapq, e.remote_mapq)
-
-
-_ADAPTER_KMERS = frozenset(ADAPTERS) | frozenset(reverse_complement(a) for a in ADAPTERS)
-_NON_ACGT = str.maketrans(dict.fromkeys("NRYKMSWBDHVnrykmswbdhv", "A"))
-
-
-def _contains_adapter(seq: str) -> bool:
-    """AdapterHelper.containsAdapter: any adapter k-mer (or its reverse complement) in the read; N encodes as A."""
-    k = len(ADAPTERS[0])
-    if len(seq) < k:
-        return False
-    seq = seq.upper().translate(_NON_ACGT)
-    return any(seq[i : i + k] in _ADAPTER_KMERS for i in range(len(seq) - k + 1))
+    def _score(self, e: Evidence) -> None:
+        """Assembly quality from the reads rematched across the break (GRIDSS min(sum eq, mapq * reads))."""
+        overlap = self.config.required_read_and_assembly_breakpoint_overlap
+        rp, rpq, sc, scq = e.assembly.counts_at(e.contig_offset, overlap)
+        remote_mapq = None if e.kind == "SC" else e.remote_mapq
+        e.qual = e.breakend_qual = assembly_quality(rp, rpq, sc, scq, e.local_mapq, remote_mapq)
 
 
 def _with_overlap(bs: Breakend, overlap: int) -> Breakend:
@@ -1006,42 +765,11 @@ def _matches_adapter(adapter: str, read: str, start: int, step: int, *, compleme
     return compared
 
 
-def _aligned_entropy(ctx: ReadContext) -> float:
-    record = ctx.record
-    cigar = record.cigartuples
-    s = start_soft_clip(cigar)
-    seq = record.query_sequence[s : record.query_length - end_soft_clip(cigar)]
-    return shannon_entropy(seq)
-
-
-def shannon_entropy(seq: str) -> float:
-    n = len(seq)
-    if n == 0:
-        return 0.0
-    total = 0
-    counts = [seq.count(b) for b in "ACGT"]
-    total = sum(counts)
-    if total == 0:
-        return 0.0
-    ent = 0.0
-    for c in counts:
-        if c:
-            p = c / total
-            ent -= p * math.log2(p)
-    return ent
-
-
-def anchored_blocks(e: Evidence) -> list[tuple[int, int]]:
-    """Reference intervals aligned by the evidence's underlying record (for the SC/ASC support CIGAR)."""
-    return aligned_blocks(e.record_pos, list(e.record_cigar))
-
-
 __all__ = [
     "Config",
     "Evidence",
     "EvidenceFactory",
     "ReferenceCache",
     "AssemblySupport",
-    "anchored_blocks",
     "reverse_complement",
 ]

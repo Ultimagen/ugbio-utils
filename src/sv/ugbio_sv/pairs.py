@@ -1,8 +1,7 @@
-"""Read pair geometry: concordance, discordant pair (DP) and unmapped mate (UM) breakend locations.
+"""Read pair concordance, for the REFPAIR reference support of paired-end libraries.
 
-Mirrors GRIDSS ``NonReferenceReadPair`` / ``ReadPairConcordanceCalculator`` / ``SAMRecordUtil`` (FR libraries).
-The mate of a record is only known through the record's mate fields (and the optional ``MC``/``MQ`` tags), so
-the mate is modelled as an :class:`Alignment` built from those fields. When ``MC`` is absent the mate has an empty
+Mirrors GRIDSS ``ReadPairConcordanceCalculator`` / ``SAMRecordUtil`` (FR libraries). The mate of a record is only
+known through the record's mate fields (and the optional ``MC`` tag). When ``MC`` is absent the mate has an empty
 CIGAR (alignment end = start - 1), exactly as htsjdk models a record with CIGAR ``*``.
 """
 
@@ -13,26 +12,11 @@ from typing import TYPE_CHECKING
 
 import numpy as np
 import pysam
-from ugbio_sv.geometry import (
-    BWD,
-    FWD,
-    HARD,
-    Breakend,
-    Breakpoint,
-    end_clip,
-    end_soft_clip,
-    parse_cigar,
-    read_length,
-    ref_length,
-    start_clip,
-    start_soft_clip,
-)
+from ugbio_sv.geometry import HARD, end_clip, parse_cigar, read_length, ref_length, start_clip
 
 if TYPE_CHECKING:
     from ugbio_sv.metrics import LibraryMetrics
 
-UNKNOWN_MAPQ = 255
-NO_SEPARATION = 1 << 31
 # GRIDSS READ_PAIR_CONCORDANT_PERCENT default is the Java float 0.995f
 CONCORDANT_PERCENT = float(np.float32(0.995))
 
@@ -87,45 +71,6 @@ def record_alignment(record: pysam.AlignedSegment, *, mate_unmapped: bool | None
     )
 
 
-def mate_pair(local: Alignment, record: pysam.AlignedSegment) -> tuple[Alignment, Alignment]:
-    """(local, remote) after GRIDSS ``NonReferenceReadPair.create(source, record)`` / ``SamPairUtil.setMateInfo``."""
-    remote_cigar = local.mate_cigar if local.mate_cigar is not None else ()
-    remote = Alignment(
-        tid=local.mate_tid,
-        start=local.mate_start,
-        cigar=remote_cigar,
-        negative=local.mate_negative,
-        read_len=len(record.get_tag("R2")) if record.has_tag("R2") else 0,
-        mapq=record.get_tag("MQ") if record.has_tag("MQ") else UNKNOWN_MAPQ,
-        unmapped=local.mate_unmapped,
-        proper_pair=local.proper_pair,
-        mate_tid=local.tid,
-        mate_start=local.start,
-        mate_negative=local.negative,
-        mate_unmapped=False,
-        mate_cigar=local.cigar,
-    )
-    if remote.unmapped:
-        remote.negative = False
-        remote.tid, remote.start = local.tid, local.start
-        local = Alignment(
-            **{
-                **_as_dict(local),
-                "mate_start": local.start,
-                "mate_negative": False,
-                "mate_unmapped": True,
-                "mate_cigar": None,
-            }
-        )
-    else:
-        local = Alignment(**{**_as_dict(local), "mate_cigar": remote_cigar})
-    return local, remote
-
-
-def _as_dict(a: Alignment) -> dict:
-    return {k: getattr(a, k) for k in Alignment.__slots__}
-
-
 class PairConcordance:
     """GRIDSS ``PercentageReadPairConcordanceCalculator`` (insert size histogram) or SAM proper-pair flag fallback."""
 
@@ -149,13 +94,6 @@ class PairConcordance:
         if a.unmapped or a.mate_unmapped or a.tid != a.mate_tid or a.negative == a.mate_negative:
             return False
         return self.min_fragment <= estimate_fragment_size(a) <= self.max_fragment
-
-    def is_concordant_pair(self, a: Alignment, b: Alignment) -> bool:
-        if self.use_flag:
-            return a.proper_pair
-        if a.unmapped or b.unmapped or a.tid != b.tid or a.negative == b.negative:
-            return False
-        return self.min_fragment <= fragment_size(a, b) <= self.max_fragment
 
 
 def insert_size_bounds(hist: dict[int, int], concordant_percent: float) -> tuple[int, int]:
@@ -189,90 +127,3 @@ def estimate_fragment_size(a: Alignment) -> int:
     else:
         r2end = a.mate_start + ref_length(mc) - 1 + end_clip(mc)
     return r2end - a.unclipped_start + 1
-
-
-def fragment_size(a: Alignment, b: Alignment) -> int:
-    """SAMRecordUtil.calculateFragmentSize."""
-    if a.unmapped or b.unmapped or a.tid != b.tid or a.negative == b.negative:
-        return 0
-    if a.negative:
-        return a.unclipped_end - b.unclipped_start + 1
-    return b.unclipped_end - a.unclipped_start + 1
-
-
-def estimated_reads_overlap(a: Alignment, min_expected_anchor_bases: int) -> bool:
-    if a.unmapped or a.mate_unmapped or a.tid != a.mate_tid or a.negative == a.mate_negative:
-        return False
-    if a.negative:
-        if a.mate_start > a.start:
-            return False
-        offset = min(min_expected_anchor_bases, a.read_len) - 1
-        return a.start <= a.mate_start + offset <= a.end
-    return a.start <= a.mate_start <= a.end
-
-
-def is_dovetailing(a: Alignment, b: Alignment, margin: int) -> bool:
-    if a.unmapped or b.unmapped or a.tid != b.tid:
-        return False
-    if abs(a.start - b.start) > margin or a.negative == b.negative:
-        return False
-    end1, end2 = a.end, b.end
-    if abs(end1 - end2) > margin:
-        return False
-    if not (a.start <= end2 and b.start <= end1):
-        return False
-    unexpected = end_soft_clip(a.cigar) if a.negative else start_soft_clip(a.cigar)
-    unexpected += end_soft_clip(b.cigar) if b.negative else start_soft_clip(b.cigar)
-    return unexpected <= margin
-
-
-def pair_separation(a: Alignment, b: Alignment | None) -> int:
-    if b is None or a.unmapped or b.unmapped or a.tid != b.tid or a.negative == b.negative:
-        return NO_SEPARATION
-    if (a.negative and a.start >= b.start) or (not a.negative and a.start <= b.start):
-        return max(a.start, b.start) - min(a.end, b.end) - 1
-    return NO_SEPARATION
-
-
-def are_same_read(a: Alignment, b: Alignment) -> bool:
-    return (
-        not a.unmapped
-        and not b.unmapped
-        and a.tid == b.tid
-        and (a.unclipped_start == b.unclipped_start or a.unclipped_end == b.unclipped_end)
-        and a.negative == b.negative
-    )
-
-
-def local_breakend(a: Alignment, b: Alignment | None, max_fragment: int, contig_length: int) -> Breakend | None:
-    """NonReferenceReadPair.calculateLocalBreakendSummary."""
-    if a.negative:
-        direction, closest, step = BWD, a.start, -1
-        extended = a.start - a.unclipped_start
-    else:
-        direction, closest, step = FWD, a.end, 1
-        extended = a.unclipped_end - a.end
-    reduced = 1
-    if b is not None and not b.unmapped:
-        reduced = b.read_len
-        reduced -= (b.start - b.unclipped_start) if b.negative else (b.unclipped_end - b.end)
-    width = max_fragment - a.read_len + extended - reduced
-    width = min(width, pair_separation(a, b))
-    if width < 0:
-        return None
-    start, end = min(closest, closest + width * step), max(closest, closest + width * step)
-    nominal = (start + end) // 2
-    if start < 1 or end > contig_length:
-        start, end = min(max(start, 1), contig_length), min(max(end, 1), contig_length)
-        nominal = min(max(nominal, start), end)
-    return Breakend(a.tid, direction, nominal, start, end)
-
-
-def pair_location(local: Alignment, remote: Alignment | None, max_fragment: int, lengths: list[int]):
-    bs_local = local_breakend(local, remote, max_fragment, lengths[local.tid])
-    if remote is None or remote.unmapped:
-        return bs_local
-    bs_remote = local_breakend(remote, local, max_fragment, lengths[remote.tid])
-    if bs_local is None or bs_remote is None:
-        return None
-    return Breakpoint(bs_local, bs_remote)
