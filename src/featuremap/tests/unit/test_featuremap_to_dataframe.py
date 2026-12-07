@@ -21,6 +21,7 @@ from ugbio_featuremap.featuremap_to_dataframe import (
     _build_explicit_schema,
     _cast_expr,
     _get_awk_script_path,
+    _merge_parquet_files_lazy,
     _resolve_bcftools_command,
     header_meta,
 )
@@ -1489,3 +1490,98 @@ def test_expand_columns_with_read_filters(tmp_path: Path) -> None:
     # RL should be aggregated (not expanded)
     assert "RL_mean" in expand_filtered_df.columns, "Should have RL_mean column (aggregated)"
     assert "RL_count" in expand_filtered_df.columns, "Should have RL_count column (aggregated)"
+
+
+# ---------------------------------------------------------------------------
+# Streaming downsample in _merge_parquet_files_lazy (BIOIN-3280)
+# ---------------------------------------------------------------------------
+
+
+def _write_parts(tmp_path: Path, sizes: list[int]) -> list[str]:
+    """Write one parquet part-file per size, with scalar, list and categorical columns."""
+    rng = np.random.default_rng(0)
+    files = []
+    for i, n in enumerate(sizes):
+        part = pl.DataFrame(
+            {
+                CHROM: pl.Series([f"chr{i + 1}"] * n, dtype=pl.String),
+                POS: np.arange(n, dtype=np.int64),
+                "X_SCORE": rng.random(n),
+                "LIST_COL": pl.Series([[i, j] for j in range(n)], dtype=pl.List(pl.Int64)),
+                "CAT_COL": pl.Series(["A" if j % 3 else "C" for j in range(n)]).cast(pl.Categorical),
+            }
+        )
+        path = tmp_path / f"part_{i:06d}.parquet"
+        part.write_parquet(path)
+        files.append(str(path))
+    return files
+
+
+def _reference_collect_then_sample(files: list[str], n: int, seed: int | None) -> pl.DataFrame:
+    """Previous implementation: materialise everything, then sample (row order depends on the polars version)."""
+    merged = pl.concat([pl.read_parquet(f) for f in files], how="vertical")
+    return merged if merged.height <= n else merged.sample(n=n, seed=seed)
+
+
+def _reference_sample_in_input_order(files: list[str], n: int, seed: int | None) -> pl.DataFrame:
+    """Expected output: the rows DataFrame.sample(n, seed) selects, kept in input order."""
+    merged = pl.concat([pl.read_parquet(f) for f in files], how="vertical")
+    if merged.height <= n:
+        return merged
+    idx = pl.Series(range(merged.height), dtype=pl.UInt64).sample(n=n, seed=seed).sort()
+    return merged.with_row_index("__i").filter(pl.col("__i").is_in(idx.implode())).drop("__i")
+
+
+_MERGE_DOWNSAMPLE_CASES = [
+    ([1000, 0, 500, 2000], 300, 1),  # multi-part incl. an empty part
+    ([5000], 100, 7),  # single part
+    ([10, 20], 30, 0),  # n == total -> keep all
+    ([10, 20], 50, 3),  # n > total -> keep all
+    ([100_000, 250_000, 0, 77_777], 12_345, 42),
+    ([3] * 300, 899, 11),  # many tiny parts, nearly everything sampled
+    ([40, 60], 0, 5),  # n == 0 -> empty output with the input schema
+]
+
+
+@pytest.mark.parametrize(("sizes", "n", "seed"), _MERGE_DOWNSAMPLE_CASES)
+def test_merge_downsample_selects_same_rows_in_input_order(tmp_path: Path, sizes, n, seed) -> None:
+    files = _write_parts(tmp_path, sizes)
+    expected = _reference_sample_in_input_order(files, n, seed)
+    collect_then_sample = _reference_collect_then_sample(files, n, seed)
+
+    out = tmp_path / "merged.parquet"
+    _merge_parquet_files_lazy(files, str(out), downsample_reads=n, downsample_seed=seed)
+    actual = pl.read_parquet(out)
+
+    assert actual.schema == expected.schema
+    assert actual.equals(expected), "streaming downsample must select the sampled rows, in input order"
+    # same row set as the previous collect-then-sample implementation, whatever order this polars returns
+    key = [CHROM, POS]
+    assert actual.sort(key).equals(collect_then_sample.sort(key))
+    assert not any(Path(f).exists() for f in files), "part-files should be removed after merge"
+
+
+def test_merge_downsample_negative_raises_and_keeps_parts(tmp_path: Path) -> None:
+    files = _write_parts(tmp_path, [40, 60])
+    out = tmp_path / "merged.parquet"
+    with pytest.raises(ValueError, match="downsample_reads must be >= 0"):
+        _merge_parquet_files_lazy(files, str(out), downsample_reads=-1, downsample_seed=0)
+    assert not out.exists()
+    assert all(Path(f).exists() for f in files), "part-files must not be deleted on invalid input"
+
+
+def test_merge_downsample_unseeded_returns_unique_rows(tmp_path: Path) -> None:
+    files = _write_parts(tmp_path, [400, 600])
+    out = tmp_path / "merged.parquet"
+    _merge_parquet_files_lazy(files, str(out), downsample_reads=250, downsample_seed=None)
+    actual = pl.read_parquet(out)
+    assert actual.height == 250
+    assert actual.select(CHROM, POS).is_unique().all()
+
+
+def test_merge_without_downsample_keeps_all_rows_in_order(tmp_path: Path) -> None:
+    files = _write_parts(tmp_path, [7, 0, 13])
+    expected = pl.concat([pl.read_parquet(f) for f in files], how="vertical")
+    out = tmp_path / "merged.parquet"
+    _merge_parquet_files_lazy(files, str(out))
+    assert pl.read_parquet(out).equals(expected)
