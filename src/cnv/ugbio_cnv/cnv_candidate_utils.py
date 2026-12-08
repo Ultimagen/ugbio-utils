@@ -40,8 +40,8 @@ class CandidateParams:
 # CRAM fields decoded (htslib required_fields): QNAME, FLAG, RNAME, POS, MAPQ, CIGAR, and RNEXT, PNEXT, TLEN for
 # pairs. Not decoding SEQ, QUAL and the tags is what makes the scans fast: on Ultima CRAMs the per-read tags are
 # most of the data, and reading any tag (SA, or a samtools -e filter) decodes them all.
-SPLIT_READ_FIELDS = "0x3F"
-PAIR_FIELDS = "0x1FE"
+SPLIT_READ_FIELDS = "63"  # 0x3F; decimal required (samtools >= 1.25 rejects hex)
+PAIR_FIELDS = "510"  # 0x1FE
 
 
 def samtools_lines(alignment: str, reference: str, region: str, args: list[str], fields: str):
