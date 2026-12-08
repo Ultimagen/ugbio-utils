@@ -166,3 +166,29 @@ def test_calls_sharing_a_start_keep_their_own_end(tmp_path):
     calls = write_vcf(str(tmp_path / "calls.vcf.gz"), [("chr1", 100_000, 105_000, {}), ("chr1", 100_000, 160_000, {})])
     read = tp.read_calls(calls).sort_values("id")
     assert list(read["id"]) == ["C0", "C1"] and list(read["end"]) == [105_000, 160_000]
+
+
+def test_duplication_with_insertion_inside(tmp_path):
+    """A repeat expansion written as a 1.6 kb insertion near the end of a 3 kb duplication: truvari compares the
+    duplication as an insertion at its start and misses it; the inside rule matches it. The second has no insertion."""
+    h = header()
+    h.add_line('##ALT=<ID=DUP,Description="Duplication">')
+    calls = str(tmp_path / "dups.vcf.gz")
+    with pysam.VariantFile(calls, "wz", header=h) as out:
+        for k, start in enumerate((200_000, 400_000)):
+            r = out.new_record(contig="chr1", start=start, stop=start + 3000, alleles=("N", "<DUP>"), id=f"D{k}")
+            r.info["SVTYPE"], r.info["SVLEN"], r.info["CN_MEAN"], r.info["BASE_CN"] = "DUP", 3000, 3.0, 2
+            r.samples["S"]["GT"] = (0, 1)
+            out.write(r)
+    pysam.tabix_index(calls, preset="vcf", force=True)
+    truth = str(tmp_path / "ins.vcf.gz")
+    with pysam.VariantFile(truth, "wz", header=header()) as out:
+        r = out.new_record(contig="chr1", start=202_799, alleles=("A", "A" + "ACGT" * 400), id="I0")
+        r.info["SVTYPE"], r.info["SVLEN"] = "INS", 1600
+        r.samples["S"]["GT"] = (0, 1)
+        out.write(r)
+    pysam.tabix_index(truth, preset="vcf", force=True)
+    bed = tmp_path / "benchmark.bed"
+    bed.write_text("chr1\t0\t5000000\n")
+    train, _ = tp.training_prep_cnv(calls, truth, str(bed), ["chr1"], str(tmp_path / "dups"))
+    assert dict(zip(train["id"], train["label"], strict=True)) == {"D0": 1, "D1": 0}

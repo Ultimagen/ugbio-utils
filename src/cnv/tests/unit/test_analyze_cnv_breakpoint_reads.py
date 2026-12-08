@@ -10,6 +10,7 @@ from ugbio_cnv import analyze_cnv_breakpoint_reads
 from ugbio_cnv.analyze_cnv_breakpoint_reads import (
     MIN_PAIR_MAPPING_QUALITY,
     MIN_PAIR_SPAN,
+    MIN_RF_GAP,
     PAIR_READ_GROUP,
     _collect_fragments_from_region,
     _FragmentEvidence,
@@ -897,44 +898,55 @@ def test_check_pair_cnv_consistency_deletion_requires_minimum_span():
     assert _check_pair(read, 5000) == (False, False, None)
 
 
-def test_check_pair_cnv_consistency_duplication_requires_minimum_span():
+def test_check_pair_cnv_consistency_duplication_has_no_span_floor():
     """
-    An everted pair with a span below the floor is not duplication evidence.
-
-    For everted pairs the floor is only the smallest believable duplication, not a background filter.
+    An everted pair is duplication evidence whatever its span: it lies inside the duplicated copy, so a short
+    duplication has only short everted pairs (the deletion floor would drop all of them).
     """
     read = _make_pe_mate("frag", PE_LEFT_START, is_reverse=True, mate_is_reverse=False)
 
-    assert _check_pair(read, 5000) == (False, False, None)
+    assert _check_pair(read, 5000) == (True, False, PE_SPAN)
 
 
-@pytest.mark.parametrize(
-    ("is_reverse", "mate_is_reverse", "classification"),
-    [(False, True, (False, True)), (True, False, (True, False))],
-    ids=["deletion", "duplication"],
-)
-def test_pair_span_gate_is_on_the_raw_span(is_reverse, mate_is_reverse, classification):
-    """Both classes compare the floor against the template length, with nothing subtracted."""
-    read = _make_pe_mate("frag", PE_LEFT_START, is_reverse=is_reverse, mate_is_reverse=mate_is_reverse)
+def test_check_pair_cnv_consistency_short_duplication():
+    """Everted pairs of a 600 bp duplication (span ~630 bp, below MIN_PAIR_SPAN) count as duplication evidence."""
+    read = _make_pe_mate(
+        "frag", PE_LEFT_START, is_reverse=True, mate_is_reverse=False, mate_reference_start=1500, template_length=630
+    )
+
+    assert _check_pair(read, end=1600) == (True, False, 630)
+
+
+def test_check_pair_cnv_consistency_ignores_overlapping_short_fragment():
+    """Mates starting within MIN_RF_GAP of each other read RF without a junction (fragment shorter than a read)."""
+    read = _make_pe_mate(
+        "frag", 1040, is_reverse=True, mate_is_reverse=False, mate_reference_start=1040 + MIN_RF_GAP, template_length=90
+    )
+
+    assert _check_pair(read, start=1100, end=1100) == (False, False, None)
+
+
+def test_pair_span_gate_is_on_the_raw_span():
+    """The deletion floor is compared against the template length, with nothing subtracted."""
+    read = _make_pe_mate("frag", PE_LEFT_START)
 
     assert _check_pair(read, PE_SPAN + 1) == (False, False, None)
-    assert _check_pair(read, PE_SPAN) == (*classification, PE_SPAN)
+    assert _check_pair(read, PE_SPAN) == (False, True, PE_SPAN)
 
 
-@pytest.mark.parametrize(
-    ("is_reverse", "mate_is_reverse", "classification"),
-    [(False, True, (False, True)), (True, False, (True, False))],
-    ids=["deletion", "duplication"],
-)
-def test_pair_span_gate_boundary_at_the_default(is_reverse, mate_is_reverse, classification):
-    """At the default floor a span of 799 is rejected and a span of 800 counts, for either class."""
+def test_pair_span_gate_boundary_at_the_default():
+    """At the default floor a deletion pair spanning 799 is rejected and one spanning 800 counts; an everted pair
+    spanning 799 is duplication evidence (no floor)."""
     short = {"start": 1000, "end": 1400, "cushion": 1500}
-    orientation = {"is_reverse": is_reverse, "mate_is_reverse": mate_is_reverse}
-    below = _make_pe_mate("frag", PE_LEFT_START, mate_reference_start=1669, template_length=799, **orientation)
-    at = _make_pe_mate("frag", PE_LEFT_START, mate_reference_start=1670, template_length=800, **orientation)
+    below = _make_pe_mate("frag", PE_LEFT_START, mate_reference_start=1669, template_length=799)
+    at = _make_pe_mate("frag", PE_LEFT_START, mate_reference_start=1670, template_length=800)
+    everted = _make_pe_mate(
+        "frag", PE_LEFT_START, is_reverse=True, mate_is_reverse=False, mate_reference_start=1669, template_length=799
+    )
 
     assert _check_pair(below, **short) == (False, False, None)
-    assert _check_pair(at, **short) == (*classification, 800)
+    assert _check_pair(at, **short) == (False, True, 800)
+    assert _check_pair(everted, **short) == (True, False, 799)
 
 
 def test_pair_span_gate_bites_when_the_interval_is_short():

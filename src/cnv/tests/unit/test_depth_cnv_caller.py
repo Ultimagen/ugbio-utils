@@ -294,6 +294,71 @@ class TestCalling:
         assert list(calls.direction) == ["DEL"]
 
 
+class TestCallCopyNumber:
+    def calls(self, cn: np.ndarray) -> tuple[pd.DataFrame, pd.DataFrame]:
+        p = dc.Params()
+        bins = dc.set_baseline(dc.normalize(make_bins({"chr1": cn}), p), dc.SexChromosomes())
+        calls = dc.refine_edges(dc.merge_calls(dc.segment(dc.make_units(bins, p), p), bins, p), bins, p)
+        return calls, dc.call_copy_number(calls, bins)
+
+    def test_high_copy_expansion_is_not_clipped(self):
+        rng = np.random.default_rng(11)
+        cn = noisy_cn(20000, rng)
+        cn[8000:8010] = noisy_cn(10, rng, level=20.0)  # 1 kb at 20 copies, above cn_clip
+        before, after = self.calls(cn)
+        assert len(after) == 1 and after.iloc[0].direction == "DUP"
+        assert before.iloc[0].cn_mean <= dc.Params().cn_clip
+        assert after.iloc[0].cn_mean == pytest.approx(20.0, rel=0.1)
+        assert (after.start == before.start).all() and (after.end == before.end).all()
+
+    def test_copy_number_from_the_call_bins_only(self):
+        rng = np.random.default_rng(12)
+        cn = noisy_cn(20000, rng)
+        cn[8000:8300] = noisy_cn(300, rng, level=1.0)  # 30 kb deletion
+        _, after = self.calls(cn)
+        assert after.iloc[0].cn_mean == pytest.approx(1.0, abs=0.05)
+
+    def test_call_without_callable_bins_keeps_its_mean(self):
+        calls = pd.DataFrame(
+            {
+                "chrom": ["chr1"],
+                "start": [1000],
+                "end": [1500],
+                "direction": ["DUP"],
+                "baseline": [2.0],
+                "cn_mean": [3.0],
+            }
+        )
+        bins = pd.DataFrame(
+            {"chrom": ["chr1"] * 3, "start": [1000, 1100, 1200], "callable": [False] * 3, "cn_raw": [9.0] * 3}
+        )
+        assert dc.call_copy_number(calls, bins).cn_mean.iloc[0] == 3.0
+
+    def test_mean_on_the_wrong_side_keeps_the_segment_mean(self):
+        # a DEL whose bins average above the baseline (two huge outlier bins) keeps its segment mean
+        calls = pd.DataFrame(
+            {
+                "chrom": ["chr1"],
+                "start": [1000],
+                "end": [1500],
+                "direction": ["DEL"],
+                "baseline": [2.0],
+                "cn_mean": [1.0],
+            }
+        )
+        bins = pd.DataFrame(
+            {
+                "chrom": ["chr1"] * 5,
+                "start": range(1000, 1500, 100),
+                "callable": [True] * 5,
+                "cn_raw": [1.0, 1.0, 1.0, 30.0, 30.0],
+            }
+        )
+        assert dc.call_copy_number(calls, bins).cn_mean.iloc[0] == 1.0
+        dup = calls.assign(direction="DUP", cn_mean=3.0)
+        assert dc.call_copy_number(dup, bins.assign(cn_raw=[1.5] * 5)).cn_mean.iloc[0] == 3.0
+
+
 class TestOutput:
     def test_no_call_gives_a_vcf_without_records(self, tmp_path, monkeypatch):
         rng = np.random.default_rng(3)
