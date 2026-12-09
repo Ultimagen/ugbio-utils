@@ -9,6 +9,7 @@ Duplicate marking and performance & duplex reports for the **ReadFuserAlignSort*
 | `mark_duplex_consensus` | *after* the consensus is sorted | Write `dx=1` on the consensus reads of CS families whose `po` shows both orientations (F1R2 and F2R1). |
 | `pair_consensus_reads` | *after* `read_fuser`, before alignment | Re-pair the two strand-consensus reads of each pair (shared name, R1/R2 flags) so UA 4.x aligns them as a pair. |
 | `consensus_report` | *after* the pipeline | Per-sample HTML report of alignment, duplication, coverage and duplex family metrics. |
+| `consensus_qc` | *after* the pipeline | Read-level QC of the consensus vs its raw reads on a few regions: representations, error rates, mate / duplex disagreement, hmer quality calibration. |
 
 ## mark_duplicates_mi
 
@@ -268,6 +269,37 @@ Outputs (alongside `--output`):
 - `<output>_per_sample.csv` — full per-sample metrics table (provenance).
 - `<output>_manifest.csv` — resolved input paths (provenance).
 
+## consensus_qc
+
+Read-level QC of the consensus on a set of regions (e.g. the panel targets of one
+chromosome). It reads the consensus CRAM and the raw reads with `CS` families
+(`mark_duplicates_mi` output) and writes an interactive HTML report plus a JSON
+summary (`<out>.json`):
+
+1. representations of a molecule (F1R2/F2R1 × forward/reverse) in the raw reads and the consensus;
+2. mismatch / indel rates of the consensus and of a sample of the raw reads, by family size and position;
+3. disagreement between the mates of a consensus pair;
+4. disagreement between the duplex consensus reads;
+5. consensus errors that are not supported by the raw reads of the family, with examples;
+6. hmer quality calibration: reported hmer quality (min base quality over the hmer) vs the
+   measured indel error rate, by family size, raw reads vs consensus.
+
+Germline variants are masked with `--known-sites` and recurrent events. For a sample
+with a truth set (e.g. HG002), section 6 counts only hmers inside `--hcr` and `--targets`
+and more than `--truth-pad` bases from a `--truth-vcf` variant, and every indel there is
+an error. Inputs may be local paths or `s3://` URIs (streamed with presigned URLs).
+If kaleido is installed the figures also get static SVG copies.
+
+```bash
+consensus_qc --consensus x.consensus.dx.cram --raw x.dups.umi.bam --reference ref.fasta \
+    --regions panel.bed --contigs chr20 --raw-sample 0.05 \
+    --truth-vcf HG002.chr20.vcf.gz --hcr HG002.hcr.bed --targets panel.bed \
+    --out x.consensus_qc.html
+```
+
+`--regions` takes `chr:start-end` strings and / or BED files (overlapping intervals are
+merged); `--contigs` restricts the BED intervals to some contigs.
+
 ## Modules
 
 | Module | Role |
@@ -280,6 +312,7 @@ Outputs (alongside `--output`):
 | `pair_consensus_reads.py` | Pairs the strand-consensus reads of a pair into unaligned R1/R2 records for UA. |
 | `unpair_rename_by_strand.py` | Unpairs reads, appends the strand digit to QNAME/`MI`, optionally writes the pair orientation tag. |
 | `set_consensus_strand.py` | Sets the consensus reads' reverse flag from the `nf`/`nr` majority. |
+| `consensus_qc.py` | Read-level consensus QC report (`consensus_qc`): representations, error rates, disagreements, hmer calibration. |
 | `consensus_report.py` | CLI orchestration: read local inputs, compute metrics, write the HTML report + CSVs. |
 
 ## Requirements

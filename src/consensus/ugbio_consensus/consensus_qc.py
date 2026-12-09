@@ -1,0 +1,1675 @@
+"""Consensus QC: an interactive HTML report on the output of the DuplicatesConsensus pipeline.
+
+Inputs (local paths or s3:// URIs; s3 objects are streamed with presigned URLs):
+  --consensus  aligned consensus CRAM/BAM (consensus_cram/*.consensus.dx.cram)
+  --raw        raw reads with UMI groups (mark_duplicates_mi_bam/*.dups.umi.bam)
+  --reference  reference FASTA
+  --regions    one or more regions (chr:start-end) to analyse
+
+A molecule is the set of reads with the same CS tag. Its strand is the po tag (F1R2 / F2R1)
+and the orientation of a read is forward / reverse on the reference. A molecule has four
+possible representations: F1R2-F, F1R2-R, F2R1-F, F2R1-R. A simplex molecule (one strand)
+should give two consensus reads (the mates), and a duplex molecule four.
+
+Sections of the report:
+  1. representations of a molecule seen in the raw reads and in the consensus
+  2. mismatch / indel rates of the consensus reads (and of the raw reads) vs the reference
+  3. disagreement between the mates of a consensus pair
+  4. disagreement between the duplex consensus reads (same orientation, opposite strands)
+  5. consensus mismatches / indels that are not in the raw reads of the family
+
+  6. hmer quality calibration: reported quality vs measured indel rate, by family size, raw vs consensus
+
+Germline variants are masked: positions in --known-sites, and events that are seen in at
+least --min-molecules molecules and in at least --min-vaf of the molecules covering them.
+Section 6 can use a truth set instead (e.g. GIAB for HG002): with --truth-vcf, only positions inside
+--hcr (and --targets) and farther than --truth-pad bases from a truth variant are counted, and every
+other indel is an error. Recurrent errors are then not masked away.
+
+If kaleido (and Chrome: `plotly_get_chrome`) is installed, every figure also gets a static SVG copy, so the
+report renders in viewers that block scripts; otherwise the figures are interactive only.
+
+Example:
+  consensus_qc --consensus s3://.../x.consensus.dx.cram --raw s3://.../x.dups.umi.bam \\
+      --reference Homo_sapiens_assembly38.fasta --regions chr20:45000000-47000000 \\
+      --known-sites dbsnp.vcf.gz --out x.consensus_qc.html
+"""
+
+# ruff: noqa: C901, PLR0912, PLR0915, PLR2004
+import argparse
+import collections
+import datetime
+import html
+import json
+import sys
+import zlib
+
+import boto3
+import botocore.exceptions
+import numpy as np
+import pandas as pd
+import plotly.graph_objects as go
+import plotly.io as pio
+import plotly.offline
+import pysam
+from plotly.subplots import make_subplots
+
+SLOTS = ["F1R2-F", "F1R2-R", "F2R1-F", "F2R1-R"]
+POS_BIN = 10
+N_POS_BINS = 60
+N = ord("N")
+
+
+# ---------------------------------------------------------------- input
+
+
+def _s3_split(uri):
+    bucket, _, key = uri[len("s3://") :].partition("/")
+    return bucket, key
+
+
+def presign(uri):
+    bucket, key = _s3_split(uri)
+    return boto3.client("s3").generate_presigned_url(
+        "get_object", Params={"Bucket": bucket, "Key": key}, ExpiresIn=86400
+    )
+
+
+def s3_exists(uri):
+    bucket, key = _s3_split(uri)
+    try:
+        boto3.client("s3").head_object(Bucket=bucket, Key=key)
+    except botocore.exceptions.ClientError:
+        return False
+    return True
+
+
+def open_alignments(path, index, reference):
+    if index is None:
+        candidates = [path + ".crai"] if path.endswith(".cram") else [path + ".bai", path + ".csi"]
+        index = next((c for c in candidates if (s3_exists(c) if c.startswith("s3://") else True)), None)
+    if path.startswith("s3://"):
+        path = presign(path)
+        index = presign(index) if index else None
+    return pysam.AlignmentFile(path, index_filename=index, reference_filename=reference)
+
+
+def parse_region(text):
+    contig, rng = text.split(":")
+    start, end = (int(x.replace(",", "")) for x in rng.split("-"))
+    return contig, start - 1, end
+
+
+def known_positions(path, contig, start, end):
+    """0-based positions covered by known variants (REF span, plus the anchor before)."""
+    out = set()
+    if not path:
+        return out
+    with pysam.VariantFile(path) as vcf:
+        for rec in vcf.fetch(contig, max(0, start), end):
+            for p in range(rec.start - 1, rec.start + len(rec.ref) + 1):
+                out.add(p)
+    return out
+
+
+def read_bed(path):
+    """{contig: sorted, merged (overlapping or adjacent) 0-based half-open intervals} of a BED file (may be gzipped)."""
+    d = collections.defaultdict(list)
+    with pysam.BGZFile(path) if path.endswith(".gz") else open(path, "rb") as f:
+        for line in f.read().decode().splitlines():
+            if not line.strip() or line.startswith(("#", "track", "browser")):
+                continue
+            c, s, e = line.split()[:3]
+            d[c].append((int(s), int(e)))
+    merged = {}
+    for c, ivs in d.items():
+        out = []
+        for s, e in sorted(ivs):
+            if out and s <= out[-1][1]:
+                out[-1][1] = max(out[-1][1], e)
+            else:
+                out.append([s, e])
+        merged[c] = [tuple(x) for x in out]
+    return merged
+
+
+def expand_regions(regions, contigs=None):
+    """chr:start-end strings, with BED files expanded into their merged intervals (1-based, inclusive).
+    BED intervals are restricted to [contigs] if given."""
+    out = []
+    for r in regions:
+        if r.endswith((".bed", ".bed.gz")):
+            for c, ivs in read_bed(r).items():
+                if contigs is None or c in contigs:
+                    out.extend(f"{c}:{s + 1}-{e}" for s, e in ivs)
+        else:
+            out.append(r)
+    return out
+
+
+_BED_CACHE = {}
+
+
+def bed_intervals(path, contig):
+    """Intervals of [contig] in a BED file (read once per file)."""
+    if path not in _BED_CACHE:
+        _BED_CACHE[path] = read_bed(path)
+    return _BED_CACHE[path].get(contig, [])
+
+
+def clean_mask(args, contig, ref0, length):
+    """Positions counted for the calibration (section 6): inside --hcr and --targets, and not within
+    --truth-pad of a --truth-vcf variant. All True without these options."""
+    m = np.ones(length, bool)
+    for path in (args.hcr, args.targets):
+        if path:
+            keep = np.zeros(length, bool)
+            for s, e in bed_intervals(path, contig):
+                keep[max(s - ref0, 0) : max(e - ref0, 0)] = True
+            m &= keep
+    if args.truth_vcf:
+        with pysam.VariantFile(args.truth_vcf) as vcf:
+            for rec in vcf.fetch(contig, ref0, ref0 + length):
+                m[max(rec.start - args.truth_pad - ref0, 0) : max(rec.stop + args.truth_pad - ref0, 0)] = False
+    return m
+
+
+# ---------------------------------------------------------------- reads
+
+
+class Read:
+    __slots__ = (
+        "name",
+        "rev",
+        "start",
+        "end",
+        "blocks",
+        "seq",
+        "qual",
+        "mism",
+        "ins",
+        "dels",
+        "aligned",
+        "clip5",
+        "clip3",
+        "lclip",
+        "rclip",
+        "length",
+        "cs",
+        "po",
+        "nf",
+        "nr",
+        "rn",
+        "dup",
+        "read1",
+    )
+
+    def five_prime(self, qpos):
+        return self.length - 1 - qpos if self.rev else qpos
+
+    @property
+    def slot(self):
+        return f"{self.po}-{'R' if self.rev else 'F'}"
+
+    @property
+    def fam(self):
+        return (self.nf or 0) + (self.nr or 0)
+
+    def events(self):
+        """(key, refpos, qpos) for every mismatch / insertion / deletion."""
+        for p, alt, q in self.mism:
+            yield ("X", p, alt), p, q
+        for p, s, q in self.ins:
+            yield ("I", p, s), p, q
+        for p, ln, q in self.dels:
+            yield ("D", p, ln), p, q
+
+    def bases_in(self, lo, hi):
+        pos, base = [], []
+        for r, q, ln in self.blocks:
+            a, b = max(r, lo), min(r + ln, hi)
+            if a < b:
+                pos.append(np.arange(a, b))
+                base.append(self.seq[q + a - r : q + b - r])
+        if not pos:
+            return np.empty(0, int), np.empty(0, np.uint8)
+        return np.concatenate(pos), np.concatenate(base)
+
+    def base_at(self, p):
+        for r, q, ln in self.blocks:
+            if r <= p < r + ln:
+                return self.seq[q + p - r]
+        return None
+
+    def clipped_base_at(self, p):
+        """Soft-clipped base projected on reference position [p] (assuming no indels)."""
+        if self.start - self.lclip <= p < self.start:
+            return self.seq[self.lclip - (self.start - p)]
+        if self.end <= p < self.end + self.rclip:
+            return self.seq[self.length - self.rclip + p - self.end]
+        return None
+
+
+def parse_read(aln, ref0, ref):
+    if aln.query_sequence is None or aln.cigartuples is None:
+        return None
+    if aln.reference_start < ref0 or aln.reference_end > ref0 + len(ref):
+        return None
+    rd = Read()
+    rd.name = aln.query_name
+    rd.rev = aln.is_reverse
+    rd.read1 = aln.is_read1
+    rd.dup = aln.is_duplicate
+    rd.start, rd.end = aln.reference_start, aln.reference_end
+    seq = np.frombuffer(aln.query_sequence.encode(), np.uint8)
+    rd.seq = seq
+    qual = aln.query_qualities
+    rd.qual = np.asarray(qual, np.uint8) if qual is not None else np.full(len(seq), 30, np.uint8)
+    rd.length = len(seq)
+    rd.blocks, rd.mism, rd.ins, rd.dels = [], [], [], []
+    rd.aligned = 0
+    lclip = rclip = 0
+    r, q = aln.reference_start, 0
+    cig = aln.cigartuples
+    for i, (op, ln) in enumerate(cig):
+        if op in (0, 7, 8):
+            a = seq[q : q + ln]
+            b = ref[r - ref0 : r - ref0 + ln]
+            for k in np.nonzero((a != b) & (a != N) & (b != N))[0]:
+                rd.mism.append((r + int(k), chr(a[k]), q + int(k)))
+            rd.blocks.append((r, q, ln))
+            rd.aligned += ln
+            r += ln
+            q += ln
+        elif op == 1:
+            rd.ins.append((r, aln.query_sequence[q : q + ln], q))
+            q += ln
+        elif op == 2:
+            rd.dels.append((r, ln, q))
+            r += ln
+        elif op == 3:
+            r += ln
+        elif op == 4:
+            if i == 0:
+                lclip = ln
+            else:
+                rclip = ln
+            q += ln
+    rd.lclip, rd.rclip = lclip, rclip
+    rd.clip5, rd.clip3 = (rclip, lclip) if rd.rev else (lclip, rclip)
+    tags = dict(aln.get_tags())
+    rd.cs = tags.get("CS")
+    rd.po = tags.get("po")
+    rd.nf = tags.get("nf")
+    rd.nr = tags.get("nr")
+    rn = tags.get("rn")
+    rd.rn = rn.split(",") if rn else []
+    return rd
+
+
+# ---------------------------------------------------------------- statistics
+
+
+def fam_bin(n):
+    for hi, label in ((2, "2"), (4, "3-4"), (9, "5-9"), (19, "10-19")):
+        if n <= hi:
+            return label
+    return "20+"
+
+
+FAM_BINS = ["2", "3-4", "5-9", "10-19", "20+"]
+CALIB_FAM_BINS = ["1"] + FAM_BINS
+FAM_COLORS = ["#7f7f7f", "#1f77b4", "#ff7f0e", "#2ca02c", "#d62728", "#9467bd"]
+
+
+def calib_fam_bin(n):
+    return "1" if n <= 1 else fam_bin(n)
+
+
+class HmerCalibration:
+    """Hmers and indel errors by family size and reported hmer quality (min base quality over the hmer).
+    Only hmers inside the aligned part of the read (not touching a clip / read end) are counted, and only
+    where the reference span of the hmer and its two flanking positions is clean."""
+
+    def __init__(self):
+        self.hmers = collections.defaultdict(lambda: np.zeros(100, np.int64))
+        self.errors = collections.defaultdict(lambda: np.zeros(100, np.int64))
+
+    def add(self, rd, events, fam, clean, ref0, ref):
+        seq, qual = rd.seq, rd.qual
+        n = len(seq)
+        lo, hi = rd.lclip, rd.length - rd.rclip
+        if hi - lo < 3:
+            return
+        starts = np.r_[0, np.flatnonzero(seq[1:] != seq[:-1]) + 1]
+        hid = np.repeat(np.arange(len(starts)), np.diff(np.r_[starts, n]))
+        hq = np.minimum(np.minimum.reduceat(qual, starts), 99)
+        # reference position of each read base; inserted / clipped bases take the previous aligned position
+        rpos = np.full(n, -1, np.int64)
+        for r, q, ln in rd.blocks:
+            rpos[q : q + ln] = np.arange(r, r + ln)
+        rpos[:lo] = rd.start
+        rpos = np.maximum.accumulate(rpos)
+        last = np.r_[starts[1:], n] - 1
+
+        def ok(p0, p1):
+            a, b = p0 - ref0, p1 - ref0 + 1
+            return a >= 0 and b <= len(clean) and bool(clean[a:b].all())
+
+        h_all, e_all = self.hmers[fam], self.errors[fam]
+        for h in range(hid[lo] + 1, hid[hi - 1]):
+            if ok(rpos[starts[h]] - 1, rpos[last[h]] + 1):
+                h_all[hq[h]] += 1
+        for (kind, p, val), _, q in events:
+            if kind == "I" and lo < q < hi - 1 and ok(p - 1, p):
+                e_all[hq[hid[q]]] += 1
+            elif kind == "D" and lo < q < hi and ok(p - 1, p + val):
+                b = ref[p - ref0]
+                if seq[q - 1] == b:
+                    h = hid[q - 1]
+                elif seq[q] == b:
+                    h = hid[q]
+                else:
+                    h = hid[q - 1] if hq[hid[q - 1]] <= hq[hid[q]] else hid[q]
+                e_all[hq[h]] += 1
+
+
+class ErrorProfile:
+    """Error counts of a group of reads, by distance from the 5' end and by base quality."""
+
+    def __init__(self):
+        self.aligned = np.zeros(N_POS_BINS, np.int64)
+        self.mism = np.zeros(N_POS_BINS, np.int64)
+        self.ins = np.zeros(N_POS_BINS, np.int64)
+        self.dels = np.zeros(N_POS_BINS, np.int64)
+        self.qual_all = np.zeros(100, np.int64)
+        self.qual_err = np.zeros(100, np.int64)
+
+    def add(self, rd, kept):
+        idx = np.concatenate([np.arange(q, q + ln) for _, q, ln in rd.blocks]) if rd.blocks else np.empty(0, int)
+        five = (rd.length - 1 - idx) if rd.rev else idx
+        self.aligned += np.bincount(np.minimum(five // POS_BIN, N_POS_BINS - 1), minlength=N_POS_BINS)
+        self.qual_all += np.bincount(np.minimum(rd.qual[idx], 99), minlength=100)
+        for (kind, _, _), _, q in kept:
+            b = min(rd.five_prime(q) // POS_BIN, N_POS_BINS - 1)
+            if kind == "X":
+                self.mism[b] += 1
+                self.qual_err[min(rd.qual[q], 99)] += 1
+            elif kind == "I":
+                self.ins[b] += 1
+            else:
+                self.dels[b] += 1
+
+
+def compare_reads(a, b, shrink=5, window=3):
+    """Disagreement between two reads of the same sequence, over their overlap."""
+    lo, hi = max(a.start, b.start) + shrink, min(a.end, b.end) - shrink
+    if hi <= lo:
+        return None
+    pa, ba = a.bases_in(lo, hi)
+    pb, bb = b.bases_in(lo, hi)
+    common, ia, ib = np.intersect1d(pa, pb, return_indices=True)
+    x, y = ba[ia], bb[ib]
+    diff = np.nonzero((x != y) & (x != N) & (y != N))[0]
+    out = {"compared": len(common), "mism": len(diff), "indel": 0, "events": []}
+    for k in diff:
+        out["events"].append(("X", int(common[k]), f"{chr(x[k])}/{chr(y[k])}"))
+
+    def indels(r):
+        ev = [("I", p, len(s), s) for p, s, _ in r.ins if lo <= p < hi]
+        ev += [("D", p, ln, "") for p, ln, _ in r.dels if lo <= p < hi]
+        return ev
+
+    ea, eb = indels(a), indels(b)
+    used = set()
+    for e in ea:
+        match = next(
+            (
+                j
+                for j, f in enumerate(eb)
+                if j not in used and f[0] == e[0] and f[2] == e[2] and abs(f[1] - e[1]) <= window
+            ),
+            None,
+        )
+        if match is None:
+            out["indel"] += 1
+            out["events"].append((e[0], e[1], f"first read only, length {e[2]}"))
+        else:
+            used.add(match)
+    for j, f in enumerate(eb):
+        if j not in used:
+            out["indel"] += 1
+            out["events"].append((f[0], f[1], f"second read only, length {f[2]}"))
+    return out
+
+
+def raw_support(event, rd, window=5):
+    """Does raw read [rd] cover / carry the consensus [event]?"""
+    (kind, pos, val) = event
+    if kind == "X":
+        base = rd.base_at(pos)
+        if base is None:
+            base = rd.clipped_base_at(pos)
+        if base is None:
+            return False, False
+        return True, chr(base) == val
+    if not (rd.start + 1 <= pos < rd.end - 1):
+        return False, False
+    if kind == "I":
+        return True, any(len(s) == len(val) and abs(p - pos) <= window for p, s, _ in rd.ins)
+    return True, any(ln == val and abs(p - pos) <= window for p, ln, _ in rd.dels)
+
+
+# ---------------------------------------------------------------- analysis
+
+
+class Analysis:
+    def __init__(self, args):
+        self.args = args
+        self.mol_rows = []  # one row per molecule (section 1)
+        self.read_rows = []  # one row per read (section 2)
+        self.profiles = collections.defaultdict(ErrorProfile)
+        self.spectrum = collections.Counter()
+        self.masked = collections.Counter()
+        self.mate_rows = []  # section 3
+        self.duplex_rows = []  # section 4
+        self.disc_examples = {"mate": [], "duplex": []}
+        self.event_rows = []  # section 5
+        self.examples = collections.defaultdict(list)
+        self.pairing = collections.Counter()
+        self.passed_through = 0  # reads in the consensus CRAM without rn (not consensus reads)
+        self.calib = {"consensus": HmerCalibration(), "raw": HmerCalibration()}  # section 6
+
+    def run_region(self, cons_file, raw_file, fasta, region):
+        a = self.args
+        contig, start, end = parse_region(region)
+        w0, w1 = max(0, start - a.margin), end + a.margin
+        ref0 = max(0, w0 - 2000)
+        ref = np.frombuffer(fasta.fetch(contig, ref0, w1 + 2000).upper().encode(), np.uint8)
+        known = known_positions(a.known_sites, contig, w0, w1)
+        print(f"[{region}] {len(known)} known-variant positions", file=sys.stderr)
+
+        # consensus reads
+        cons = []
+        for aln in cons_file.fetch(contig, w0, w1):
+            if aln.is_secondary or aln.is_supplementary or aln.is_unmapped:
+                continue
+            rd = parse_read(aln, ref0, ref)
+            if rd is None or not rd.cs:
+                continue
+            if not rd.rn:
+                # raw read passed through into the consensus CRAM (e.g. a duplex singleton): not a consensus
+                if start <= rd.start < end:
+                    self.passed_through += 1
+                continue
+            cons.append(rd)
+        print(
+            f"[{region}] {len(cons)} consensus reads, {self.passed_through} passed-through raw reads so far",
+            file=sys.stderr,
+        )
+
+        # germline mask: events seen in many molecules
+        ev_mols = collections.defaultdict(set)
+        cov = np.zeros(w1 - ref0 + 4000, np.int32)
+        span = {}
+        for rd in cons:
+            for key, _, _ in rd.events():
+                ev_mols[key].add(rd.cs)
+            s = span.get(rd.cs)
+            span[rd.cs] = (min(s[0], rd.start), max(s[1], rd.end)) if s else (rd.start, rd.end)
+        for s, e in span.values():
+            cov[s - ref0] += 1
+            cov[e - ref0] -= 1
+        cov = np.cumsum(cov)
+        recurrent = {
+            k
+            for k, m in ev_mols.items()
+            if len(m) >= a.min_molecules and len(m) >= a.min_vaf * max(1, cov[k[1] - ref0])
+        }
+
+        def kept_events(rd):
+            kept = []
+            for ev in rd.events():
+                if ev[1] in known:
+                    self.masked["known site"] += 1
+                elif ev[0] in recurrent:
+                    self.masked["recurrent"] += 1
+                else:
+                    kept.append(ev)
+            return kept
+
+        # raw reads that are needed to check consensus events
+        need = set()
+        cons_kept = []
+        for rd in cons:
+            kept = kept_events(rd)
+            cons_kept.append(kept)
+            if kept:
+                for n in rd.rn:
+                    need.add((n[:-1], n.endswith("1")))
+
+        # raw reads
+        mols = collections.defaultdict(
+            lambda: {"tmpl": collections.defaultdict(set), "slots": collections.Counter(), "start": 1 << 40}
+        )
+        raw_by_key = {}
+        raw_sample = []
+        thr = int(a.raw_sample * 1000)
+        for aln in raw_file.fetch(contig, w0, w1):
+            if aln.is_secondary or aln.is_supplementary or aln.is_unmapped:
+                continue
+            if not aln.has_tag("CS"):
+                continue
+            cs, po = aln.get_tag("CS"), aln.get_tag("po") if aln.has_tag("po") else "?"
+            m = mols[cs]
+            m["tmpl"][po].add(aln.query_name)
+            m["slots"][f"{po}-{'R' if aln.is_reverse else 'F'}"] += 1
+            m["start"] = min(m["start"], aln.reference_start)
+            key = (aln.query_name, aln.is_reverse)
+            sampled = zlib.crc32(aln.query_name.encode()) % 1000 < thr
+            if key in need or sampled:
+                rd = parse_read(aln, ref0, ref)
+                if rd is None:
+                    continue
+                if key in need:
+                    raw_by_key[key] = rd
+                if sampled:
+                    raw_sample.append(rd)
+        print(
+            f"[{region}] {len(mols)} molecules, {len(raw_sample)} sampled raw reads, "
+            f"{len(raw_by_key)}/{len(need)} raw reads of families with events",
+            file=sys.stderr,
+        )
+
+        # molecules that belong to this region
+        cons_by_mol = collections.defaultdict(list)
+        for rd, kept in zip(cons, cons_kept, strict=True):
+            cons_by_mol[rd.cs].append((rd, kept))
+        for cs, lst in cons_by_mol.items():
+            m = mols.get(cs)
+            st = min(r.start for r, _ in lst)
+            if m is None:
+                mols[cs]["start"] = st
+            else:
+                m["start"] = min(m["start"], st)
+        core = {cs for cs, m in mols.items() if start <= m["start"] < end}
+
+        # 1. representations
+        for cs in core:
+            m = mols[cs]
+            n1, n2 = len(m["tmpl"].get("F1R2", ())), len(m["tmpl"].get("F2R1", ()))
+            reads = cons_by_mol.get(cs, [])
+            slots = collections.Counter(r.slot for r, _ in reads)
+            names = {}
+            for r, _ in reads:
+                names.setdefault(r.po, []).append(r.name)
+            for nm in names.values():
+                if len(nm) == 2:
+                    self.pairing["same name" if nm[0] == nm[1] else "different names"] += 1
+            self.mol_rows.append(
+                {
+                    "templates_F1R2": n1,
+                    "templates_F2R1": n2,
+                    "raw_slots": sum(1 for s in SLOTS if m["slots"].get(s)),
+                    "cons_reads": len(reads),
+                    "cons_slots": sum(1 for s in SLOTS if slots.get(s)),
+                    "cons_F1R2": sum(v for k, v in slots.items() if k.startswith("F1R2")),
+                    "cons_F2R1": sum(v for k, v in slots.items() if k.startswith("F2R1")),
+                    "pattern": " ".join(f"{s}x{slots[s]}" if slots[s] > 1 else s for s in SLOTS if slots.get(s))
+                    or "(none)",
+                }
+            )
+
+        # 2. error rates
+        def add_read(source, rd, kept, cls):
+            self.read_rows.append(
+                {
+                    "source": source,
+                    "class": cls,
+                    "orientation": "R" if rd.rev else "F",
+                    "strand": rd.po,
+                    "family": fam_bin(rd.fam) if source == "consensus" else "raw",
+                    "length": rd.length,
+                    "aligned": rd.aligned,
+                    "clip5": rd.clip5,
+                    "clip3": rd.clip3,
+                    "mism": sum(1 for e in kept if e[0][0] == "X"),
+                    "ins": sum(1 for e in kept if e[0][0] == "I"),
+                    "dels": sum(1 for e in kept if e[0][0] == "D"),
+                    "ins_bases": sum(len(e[0][2]) for e in kept if e[0][0] == "I"),
+                    "del_bases": sum(e[0][2] for e in kept if e[0][0] == "D"),
+                }
+            )
+            self.profiles[(source, "R" if rd.rev else "F")].add(rd, kept)
+            if source == "consensus":
+                for (kind, p, alt), _, _ in kept:
+                    if kind == "X":
+                        rb, ab = chr(ref[p - ref0]), alt
+                        if rd.rev:
+                            rb, ab = rb.translate(COMP), ab.translate(COMP)
+                        self.spectrum[f"{rb}>{ab}"] += 1
+
+        mol_class = {}
+        for cs in core:
+            pos_ = {r.po for r, _ in cons_by_mol.get(cs, [])}
+            mol_class[cs] = "duplex" if len(pos_) == 2 else "simplex"
+        # 6. hmer calibration: with a truth set every event in a clean position is an error
+        clean = clean_mask(a, contig, ref0, len(ref))
+        truth = bool(a.truth_vcf)
+        for cs in core:
+            for rd, kept in cons_by_mol.get(cs, []):
+                add_read("consensus", rd, kept, mol_class[cs])
+                self.calib["consensus"].add(
+                    rd, list(rd.events()) if truth else kept, calib_fam_bin(rd.fam), clean, ref0, ref
+                )
+        for rd in raw_sample:
+            if rd.cs in core:
+                kept = kept_events(rd)
+                add_read("raw", rd, kept, "raw")
+                fam = len(set().union(*mols[rd.cs]["tmpl"].values()))
+                self.calib["raw"].add(rd, list(rd.events()) if truth else kept, calib_fam_bin(fam), clean, ref0, ref)
+
+        # 3. mates, 4. duplex
+        for cs in core:
+            groups = collections.defaultdict(list)
+            for rd, _ in cons_by_mol.get(cs, []):
+                groups[rd.slot].append(rd)
+            for po in ("F1R2", "F2R1"):
+                f, r = groups.get(po + "-F", []), groups.get(po + "-R", [])
+                if len(f) == 1 and len(r) == 1:
+                    self._compare(
+                        "mate", f[0], r[0], mol_class[cs], contig, {"family": fam_bin(min(f[0].fam, r[0].fam))}
+                    )
+            for o in ("F", "R"):
+                x, y = groups.get("F1R2-" + o, []), groups.get("F2R1-" + o, [])
+                if len(x) == 1 and len(y) == 1:
+                    self._compare(
+                        "duplex",
+                        x[0],
+                        y[0],
+                        "duplex",
+                        contig,
+                        {"orientation": o, "family": fam_bin(min(x[0].fam, y[0].fam))},
+                    )
+        pairs = collections.defaultdict(dict)
+        for rd in raw_sample:
+            if rd.cs in core:
+                pairs[rd.name]["R" if rd.rev else "F"] = rd
+        for p in pairs.values():
+            if len(p) == 2:
+                self._compare("mate", p["F"], p["R"], "raw", contig, {"family": "raw"})
+
+        # 5. consensus events that are not in the raw reads
+        for cs in core:
+            for rd, kept in cons_by_mol.get(cs, []):
+                for ev, p, q in kept:
+                    srcs = [raw_by_key.get((n[:-1], n.endswith("1"))) for n in rd.rn]
+                    found = [s for s in srcs if s is not None]
+                    cover = support = 0
+                    for s in found:
+                        c, sup = raw_support(ev, s)
+                        cover += c
+                        support += sup
+                    if not found:
+                        cat = "raw reads not found"
+                    elif cover == 0:
+                        cat = "not covered by raw reads"
+                    elif support == 0:
+                        cat = "in no raw read"
+                    elif support * 2 < cover:
+                        cat = "in a minority of raw reads"
+                    else:
+                        cat = "in half or more of raw reads"
+                    edge = min(rd.five_prime(q), rd.length - 1 - rd.five_prime(q))
+                    row = {
+                        "type": {"X": "mismatch", "I": "insertion", "D": "deletion"}[ev[0]],
+                        "category": cat,
+                        "class": mol_class[cs],
+                        "orientation": "R" if rd.rev else "F",
+                        "family": fam_bin(rd.fam),
+                        "five_prime": rd.five_prime(q),
+                        "three_prime": rd.length - 1 - rd.five_prime(q),
+                        "edge": edge,
+                        "sources": len(rd.rn),
+                        "covering": cover,
+                        "supporting": support,
+                        "locus": f"{contig}:{p + 1}",
+                        "read": rd.name,
+                    }
+                    self.event_rows.append(row)
+                    if len(self.examples[cat]) < 2000:
+                        self.examples[cat].append((row, ev, rd, found, contig, ref0, ref))
+
+    def _compare(self, kind, a, b, cls, contig, extra):
+        res = compare_reads(a, b)
+        if res is None:
+            row = {"class": cls, "overlap": False, "compared": 0, "mism": 0, "indel": 0}
+        else:
+            row = {
+                "class": cls,
+                "overlap": True,
+                "compared": res["compared"],
+                "mism": res["mism"],
+                "indel": res["indel"],
+            }
+            if cls != "raw" and len(self.disc_examples[kind]) < 200:
+                for e in res["events"]:
+                    self.disc_examples[kind].append(
+                        {
+                            "locus": f"{contig}:{e[1] + 1}",
+                            "type": e[0],
+                            "detail": e[2],
+                            "first read": f"{a.name} {a.slot}",
+                            "second read": f"{b.name} {b.slot}",
+                            "family": extra.get("family"),
+                        }
+                    )
+        row.update(extra)
+        (self.mate_rows if kind == "mate" else self.duplex_rows).append(row)
+
+
+COMP = str.maketrans("ACGTN", "TGCAN")
+
+
+# ---------------------------------------------------------------- report
+
+
+def rate_table(df, by):
+    g = df.groupby(by, observed=True).agg(
+        reads=("aligned", "size"),
+        aligned=("aligned", "sum"),
+        mism=("mism", "sum"),
+        ins=("ins", "sum"),
+        dels=("dels", "sum"),
+        ins_bases=("ins_bases", "sum"),
+        del_bases=("del_bases", "sum"),
+        clip5=("clip5", "sum"),
+        clip3=("clip3", "sum"),
+        length=("length", "sum"),
+        reads_clip3=("clip3", lambda x: int((x > 0).sum())),
+    )
+    out = pd.DataFrame(index=g.index)
+    out["reads"] = g["reads"]
+    out["aligned bases"] = g["aligned"]
+    out["mismatch / Mb"] = 1e6 * g["mism"] / g["aligned"]
+    out["insertion / Mb"] = 1e6 * g["ins"] / g["aligned"]
+    out["deletion / Mb"] = 1e6 * g["dels"] / g["aligned"]
+    out["indel / Mb"] = 1e6 * (g["ins"] + g["dels"]) / g["aligned"]
+    out["mismatch %"] = 100 * g["mism"] / g["aligned"]
+    out["indel %"] = 100 * (g["ins"] + g["dels"]) / g["aligned"]
+    out["5' soft-clip %"] = 100 * g["clip5"] / g["length"]
+    out["3' soft-clip %"] = 100 * g["clip3"] / g["length"]
+    out["reads with 3' clip %"] = 100 * g["reads_clip3"] / g["reads"]
+    return out.reset_index()
+
+
+def disc_table(rows, by):
+    pairs = pd.DataFrame(rows)
+    if pairs.empty:
+        return pairs
+    g = pairs.groupby(by, observed=True).agg(
+        pairs=("overlap", "size"),
+        overlapping=("overlap", "sum"),
+        compared=("compared", "sum"),
+        mism=("mism", "sum"),
+        indel=("indel", "sum"),
+    )
+    g["overlapping %"] = 100 * g["overlapping"] / g["pairs"]
+    g["compared bases"] = g["compared"]
+    g["mismatch / Mb"] = 1e6 * g["mism"] / g["compared"]
+    g["indel / Mb"] = 1e6 * g["indel"] / g["compared"]
+    g["mismatch %"] = 100 * g["mism"] / g["compared"]
+    g["indel %"] = 100 * g["indel"] / g["compared"]
+    return g[
+        ["pairs", "overlapping %", "compared bases", "mismatch / Mb", "indel / Mb", "mismatch %", "indel %"]
+    ].reset_index()
+
+
+def table_html(table, fmt=None, *, index=False):
+    fmt = fmt or {}
+    tab = table.copy()
+    for c in tab.columns:
+        if c in fmt:
+            tab[c] = tab[c].map(fmt[c])
+        elif pd.api.types.is_float_dtype(tab[c]):
+            tab[c] = tab[c].map(lambda v: "" if pd.isna(v) else f"{v:,.4g}" if abs(v) < 1000 else f"{v:,.0f}")
+        elif pd.api.types.is_integer_dtype(tab[c]):
+            tab[c] = tab[c].map(lambda v: f"{v:,}")
+    return tab.to_html(index=index, classes="tbl", border=0, escape=True)
+
+
+_STATIC_FIGURES = {"enabled": True}
+
+
+def fig_html(fig):
+    fig.update_layout(template="plotly_white", margin={"l": 60, "r": 20, "t": 50, "b": 50})
+    interactive = pio.to_html(fig, full_html=False, include_plotlyjs=False)
+    if not _STATIC_FIGURES["enabled"]:
+        return interactive
+    # Static SVG for viewers that block scripts (e.g. the VS Code HTML preview); needs kaleido + Chrome.
+    try:
+        svg = fig.to_image(format="svg", width=fig.layout.width or 1000, height=fig.layout.height or 450).decode()
+        svg = svg[svg.find("<svg") :]
+    except Exception as e:
+        _STATIC_FIGURES["enabled"] = False
+        msg = str(e).strip().splitlines()[0]
+        print(f"warning: static figure export failed ({msg}); figures are interactive-only", file=sys.stderr)
+        return interactive
+    return f'<div class="fig-static">{svg}</div><div class="fig-js">{interactive}</div>'
+
+
+def render_example(row, ev, rd, raws, contig, ref0, ref, flank=20):
+    """Multiple alignment of the consensus read and its raw reads around [ev]."""
+    kind, pos, val = ev
+    lo, hi = pos - flank, pos + flank + 1
+    hl = set(range(pos, pos + (val if kind == "D" else 1)))
+    raws = sorted(raws, key=lambda x: (x.rev, x.start))[:40]
+    reads = [rd] + raws
+    ins_len = collections.Counter()
+    for r in reads:
+        for p, sq, _ in r.ins:
+            if lo < p < hi:
+                ins_len[p] = max(ins_len[p], len(sq))
+
+    def cells(r):
+        dels = {p for d, ln, _ in r.dels for p in range(d, d + ln)}
+        ins = {p: sq for p, sq, _ in r.ins}
+        out = []
+        for p in range(lo, hi):
+            if ins_len[p]:
+                sq = ins.get(p, "")
+                inside = r.start < p < r.end
+                for k in range(ins_len[p]):
+                    if k < len(sq):
+                        cls = "ins hl" if (kind == "I" and p == pos) else "ins"
+                        out.append(f'<span class="{cls}">{sq[k].lower()}</span>')
+                    else:
+                        out.append("*" if inside else " ")
+            rb = chr(ref[p - ref0])
+            b = r.base_at(p)
+            cls, ch, title = [], " ", ""
+            if b is not None:
+                ch = "." if chr(b) == rb else chr(b)
+                if ch != ".":
+                    cls.append("mm")
+                for br, bq, ln in r.blocks:
+                    if br <= p < br + ln:
+                        title = f"Q{r.qual[bq + p - br]}"
+            elif p in dels:
+                ch, cls = "-", ["del"]
+            else:
+                c = r.clipped_base_at(p)
+                if c is not None:
+                    ch, cls, title = chr(c).lower(), ["clip"], "soft-clipped"
+            if p in hl:
+                cls.append("hl")
+            out.append(f'<span class="{" ".join(cls)}" title="{title}">{ch}</span>' if cls or title else ch)
+        return "".join(out)
+
+    refrow = []
+    for p in range(lo, hi):
+        refrow.append("*" * ins_len[p])
+        b = chr(ref[p - ref0])
+        refrow.append(f'<span class="hl">{b}</span>' if p in hl else b)
+    desc = {"X": f"mismatch {chr(ref[pos - ref0])}>{val}", "I": f"insertion of {val}", "D": f"deletion of {val} bases"}[
+        kind
+    ]
+    lines = [
+        f'<div class="ex"><div class="exh"><b>{contig}:{pos + 1}</b> {html.escape(desc)} &mdash; '
+        f"consensus read {html.escape(rd.name)} ({rd.slot}, nf={rd.nf}, nr={rd.nr}), "
+        f"{row['five_prime']} bases from the 5' end, {row['three_prime']} from the 3' end; "
+        f"{row['covering']} of {row['sources']} raw reads cover it, {row['supporting']} carry it</div><pre>"
+    ]
+    w = 34
+    lines.append(f"{'reference':<{w}}{''.join(refrow)}")
+    lines.append(f"{('consensus ' + rd.slot):<{w}}{cells(rd)}")
+    for r in raws:
+        lab = f"{r.name} {'R' if r.rev else 'F'}{' dup' if r.dup else ''}"
+        lines.append(f"{html.escape(lab[: w - 1]):<{w}}{cells(r)}")
+    lines.append("</pre></div>")
+    return "\n".join(lines)
+
+
+CSS = """
+:root{color-scheme:light}
+html,body{background:#fff}
+html.js .fig-static,html:not(.js) .fig-js{display:none}
+.fig-static svg{max-width:100%;height:auto}
+body{font-family:-apple-system,Segoe UI,Helvetica,Arial,sans-serif;margin:0;color:#222}
+header{background:#1f3b57;color:#fff;padding:14px 24px}
+header h1{margin:0;font-size:22px} header div{font-size:13px;opacity:.85;margin-top:4px}
+nav{position:sticky;top:0;background:#eef2f6;padding:8px 24px;z-index:10;border-bottom:1px solid #ccd}
+nav a{margin-right:18px;color:#1f3b57;text-decoration:none;font-weight:600}
+main{padding:0 24px 40px} section{margin-top:28px}
+h2{border-bottom:2px solid #1f3b57;padding-bottom:4px} h3{margin-bottom:6px}
+.note{background:#f6f8fa;border-left:4px solid #8aa;padding:8px 12px;font-size:14px;max-width:1100px}
+.kpis{display:flex;flex-wrap:wrap;gap:12px;margin:12px 0}
+.kpi{background:#f6f8fa;border:1px solid #dde;border-radius:6px;padding:10px 14px;min-width:170px}
+.kpi b{display:block;font-size:22px;color:#1f3b57} .kpi span{font-size:12px;color:#555}
+table.tbl{border-collapse:collapse;font-size:13px;margin:8px 0}
+table.tbl th{background:#eef2f6;padding:4px 8px;text-align:right}
+table.tbl td{padding:3px 8px;text-align:right;border-bottom:1px solid #eee}
+table.tbl tr:hover td{background:#fafbd8}
+.ex{margin:14px 0;border:1px solid #dde;border-radius:6px}
+.exh{background:#f6f8fa;padding:6px 10px;font-size:13px}
+.ex pre{margin:0;padding:8px 10px;font-size:12px;line-height:1.25;overflow-x:auto}
+.mm{color:#c00;font-weight:bold} .del{color:#06c} .ins{color:#a0f;font-weight:bold} .clip{color:#aaa}
+.hl{background:#ffe58a}
+details{margin:8px 0} summary{cursor:pointer;color:#1f3b57;font-weight:600}
+"""
+
+
+def kpi(value, label):
+    return f'<div class="kpi"><b>{value}</b><span>{html.escape(label)}</span></div>'
+
+
+def build_report(an, args, out):
+    parts = []
+    mol = pd.DataFrame(an.mol_rows)
+    reads = pd.DataFrame(an.read_rows)
+    events = pd.DataFrame(an.event_rows)
+
+    # -------- 1. representations
+    # Molecule classes come from the consensus output (as in sections 2-4): duplex = consensus reads on
+    # both strands, simplex = on one strand. The raw input explains why a molecule ends up in a class.
+    def cons_class(r):
+        n = (r.cons_F1R2 > 0) + (r.cons_F2R1 > 0)
+        return ["no consensus", "simplex", "duplex"][n]
+
+    def strand_input(n):
+        return "absent" if n == 0 else "1 pair" if n == 1 else "2+ pairs"
+
+    def raw_input(r):
+        a, b = sorted(
+            [strand_input(r.templates_F1R2), strand_input(r.templates_F2R1)], key=["2+ pairs", "1 pair", "absent"].index
+        )
+        if a == "absent":
+            return "no raw reads found"
+        if b == "absent":
+            return f"one strand: {a}"
+        return f"both strands: {a} + {b}"
+
+    corder = ["duplex", "simplex", "no consensus"]
+    rorder = [
+        "both strands: 2+ pairs + 2+ pairs",
+        "both strands: 2+ pairs + 1 pair",
+        "both strands: 1 pair + 1 pair",
+        "one strand: 2+ pairs",
+        "one strand: 1 pair",
+        "no raw reads found",
+    ]
+    mol["consensus class"] = pd.Categorical(mol.apply(cons_class, axis=1), corder)
+    mol["raw input"] = pd.Categorical(mol.apply(raw_input, axis=1), rorder)
+    mol["consensus pattern"] = mol["pattern"].str.replace(r"x\d+", "", regex=True)
+    withc = mol[mol["consensus class"] != "no consensus"]
+    simplex = mol[mol["consensus class"] == "simplex"]
+    duplex = mol[mol["consensus class"] == "duplex"]
+
+    def pct_of(d, m):
+        return f"{100 * m.sum() / max(1, len(d)):.1f}%"
+
+    s = [
+        '<section id="s1"><h2>1. Representations of a molecule</h2>',
+        '<div class="note"><b>Terms.</b> A <b>molecule</b> is one original DNA fragment (CS tag). It has two '
+        "<b>strands</b> (po tag F1R2 / F2R1), and each strand is sequenced as <b>raw read pairs</b> (one pair = one "
+        "qname = two raw reads, R1 and R2; PCR copies give several pairs per strand). The consensus tool collapses "
+        "the raw read pairs of a strand into one <b>consensus pair</b>: a forward and a reverse consensus read. So "
+        "a molecule has four possible <b>representations</b> (F1R2 or F2R1 &times; forward or reverse read).<br>"
+        "<b>Classes</b> (from the consensus output, as in sections 2-4): <b>duplex</b> = consensus reads on both "
+        "strands, expected 4 representations; <b>simplex</b> = consensus reads on one strand only, expected 2. "
+        "Each representation is counted once, even if several consensus reads have it. A strand "
+        "needs 2+ raw read pairs to give a consensus pair; a strand with a single raw read pair is passed through "
+        "unchanged. Some pipeline versions put such passed-through raw reads into the consensus CRAM (e.g. "
+        "duplex singletons); they have no rn tag and are left out of all sections of this report.</div>",
+        '<div class="kpis">',
+        kpi(f"{len(withc):,}", "molecules with consensus reads"),
+        kpi(f"{100 * len(duplex) / max(1, len(withc)):.1f}%", "of them duplex"),
+        kpi(pct_of(simplex, simplex.cons_slots == 2), "simplex molecules with both representations"),
+        kpi(pct_of(duplex, duplex.cons_slots == 4), "duplex molecules with all 4 representations"),
+        kpi(
+            f"{100 * an.pairing['same name'] / max(1, sum(an.pairing.values())):.1f}%",
+            "consensus pairs whose mates have the same name",
+        ),
+        kpi(f"{an.passed_through:,}", "passed-through raw reads in the consensus CRAM (excluded)"),
+        "</div>",
+    ]
+    tab = pd.crosstab(withc["consensus class"], withc["cons_slots"]).loc[["duplex", "simplex"]]
+    tab = tab.reindex(columns=[1, 2, 3, 4], fill_value=0)
+    tab.columns = [f"{c} representation{'s' if c > 1 else ''}" for c in tab.columns]
+    pct = tab.div(tab.sum(axis=1), axis=0) * 100
+    fig = go.Figure()
+    for c in pct.columns:
+        fig.add_bar(
+            name=c,
+            y=list(pct.index),
+            x=pct[c],
+            orientation="h",
+            text=[f"{v:.1f}%" if v >= 3 else "" for v in pct[c]],
+            textposition="inside",
+            customdata=tab[c],
+            hovertemplate="%{y}<br>" + c + ": %{x:.2f}% (%{customdata:,})<extra></extra>",
+        )
+    fig.update_layout(
+        barmode="stack",
+        title="Representations per molecule (expected: duplex 4, simplex 2)",
+        xaxis_title="% of molecules",
+        height=280,
+        yaxis={"autorange": "reversed"},
+    )
+    s.append(fig_html(fig))
+    t = tab.copy()
+    t.insert(0, "molecules", tab.sum(axis=1))
+    t.insert(1, "expected", [4, 2])
+    s.append("<h3>Molecules by number of representations</h3>" + table_html(t.rename_axis("class").reset_index()))
+    pat = (
+        withc.groupby(["consensus class", "consensus pattern"], observed=True).size().rename("molecules").reset_index()
+    )
+    pat["% of class"] = 100 * pat.molecules / pat.groupby("consensus class", observed=True).molecules.transform("sum")
+    pat = (
+        pat.sort_values(["consensus class", "molecules"], ascending=[True, False])
+        .groupby("consensus class", observed=True)
+        .head(6)
+    )
+    s.append(
+        "<details><summary>Most common representation patterns per class (strand-orientation)"
+        "</summary>" + table_html(pat) + "</details>"
+    )
+
+    # why: raw input vs consensus class
+    s.append(
+        "<h3>Why a molecule is simplex, duplex or has no consensus: raw input vs consensus class</h3>"
+        '<div class="note">Raw read pairs per strand in the raw BAM (mark_duplicates_mi_bam). For example '
+        '"both strands: 2+ pairs + 1 pair" is a molecule seen on both strands, but one strand has a single raw '
+        "read pair, so it can only become simplex. Molecules with a single raw read pair in total are the "
+        "singletons. <b>No consensus</b> although a strand has 2+ raw read pairs means the consensus tool split "
+        "the pairs into single-pair clusters (flow-space distance to the original read above "
+        "--error-rate-threshold, 0.2 by default), so all of them were passed through. <b>No raw reads found</b>: "
+        "the raw reads of the consensus molecule are not aligned within the analysed window.</div>"
+    )
+    why = pd.crosstab(mol["raw input"], mol["consensus class"]).reindex(columns=corder, fill_value=0)
+    why.columns.name = None
+    whyp = why.div(why.sum(axis=1), axis=0) * 100
+    w = why.copy()
+    w.insert(0, "molecules", why.sum(axis=1))
+    for c in corder:
+        w[f"{c} %"] = whyp[c]
+    s.append(table_html(w.reset_index()))
+    fig = go.Figure()
+    colors = {"duplex": "#00cc96", "simplex": "#636efa", "no consensus": "#bbbbbb"}
+    for c in corder:
+        fig.add_bar(
+            name=c,
+            y=list(whyp.index),
+            x=whyp[c],
+            orientation="h",
+            marker_color=colors[c],
+            text=[f"{v:.1f}%" if v >= 3 else "" for v in whyp[c]],
+            textposition="inside",
+            customdata=why[c],
+            hovertemplate="%{y}<br>" + c + ": %{x:.2f}% (%{customdata:,})<extra></extra>",
+        )
+    fig.update_layout(
+        barmode="stack",
+        title="Consensus class by raw input",
+        xaxis_title="% of molecules",
+        height=380,
+        yaxis={"autorange": "reversed"},
+    )
+    s.append(fig_html(fig))
+
+    # per strand
+    def nrep(st):
+        return mol["consensus pattern"].str.split().map(lambda v: sum(1 for x in v if x.startswith(st)))
+
+    strands = pd.concat(
+        [
+            pd.DataFrame({"pairs": mol.templates_F1R2, "orientations": nrep("F1R2")}),
+            pd.DataFrame({"pairs": mol.templates_F2R1, "orientations": nrep("F2R1")}),
+        ]
+    )
+    strands = strands[strands.pairs > 0]
+    strands["pairs"] = strands.pairs.clip(upper=10)
+    st = pd.crosstab(strands.pairs, strands.orientations).reindex(columns=[0, 1, 2], fill_value=0)
+    stp = st.div(st.sum(axis=1), axis=0) * 100
+    fig = go.Figure(
+        go.Heatmap(
+            z=stp.values,
+            x=[str(c) for c in stp.columns],
+            y=[f"{i}{'+' if i == 10 else ''}" for i in stp.index],
+            colorscale="Blues",
+            text=[[f"{v:.1f}%" for v in row] for row in stp.to_numpy()],
+            texttemplate="%{text}",
+            customdata=st.values,
+            hovertemplate="raw read pairs %{y}, orientations %{x}: %{z:.2f}% (%{customdata:,})<extra></extra>",
+        )
+    )
+    fig.update_layout(
+        title="Per strand: raw read pairs vs representations (expected: 1 pair → 0, 2+ pairs → 2)",
+        xaxis_title="representations (F / R) of the strand",
+        yaxis_title="raw read pairs on the strand",
+        height=460,
+        width=700,
+    )
+    s.append(fig_html(fig))
+    s.append("</section>")
+    parts.append("\n".join(s))
+
+    # -------- 2. error rates
+    cons = reads[reads.source == "consensus"]
+    allr = rate_table(reads, ["source"])
+    s = [
+        '<section id="s2"><h2>2. Mismatch and indel rates vs the reference</h2>',
+        f'<div class="note">Soft-clipped bases are not counted as errors; their rate is reported separately '
+        f"(the aligner clips errors near read ends). Germline variants are masked: "
+        f"{an.masked['known site']:,} events at known sites"
+        f"{' (' + html.escape(args.known_sites) + ')' if args.known_sites else ''} "
+        f"and {an.masked['recurrent']:,} events seen in {args.min_molecules}+ molecules and in "
+        f"{100 * args.min_vaf:.0f}%+ of the molecules covering them. Raw reads: a {100 * args.raw_sample:.1f}% "
+        "sample of read pairs.</div>",
+    ]
+    c = allr[allr.source == "consensus"].iloc[0]
+    rr = allr[allr.source == "raw"]
+    s.append(
+        '<div class="kpis">'
+        + kpi(f"{c['mismatch / Mb']:,.0f}", "consensus mismatches / Mb")
+        + kpi(f"{c['indel / Mb']:,.0f}", "consensus indels / Mb")
+        + (
+            kpi(f"{rr.iloc[0]['mismatch / Mb']:,.0f}", "raw mismatches / Mb")
+            + kpi(f"{rr.iloc[0]['indel / Mb']:,.0f}", "raw indels / Mb")
+            if len(rr)
+            else ""
+        )
+        + kpi("{:.2f}%".format(c["3' soft-clip %"]), "consensus bases soft-clipped at the 3' end")
+        + "</div>"
+    )
+    s.append(table_html(allr))
+    s.append("<h3>By molecule class and read orientation</h3>" + table_html(rate_table(cons, ["class", "orientation"])))
+    fam = rate_table(cons, ["family"])
+    fam["family"] = pd.Categorical(fam["family"], FAM_BINS)
+    fam = fam.sort_values("family")
+    s.append("<h3>By family size (raw reads in the consensus read)</h3>" + table_html(fam))
+    fig = make_subplots(rows=1, cols=2, subplot_titles=("mismatches / Mb", "indels / Mb"))
+    for cls, color in (("simplex", "#636efa"), ("duplex", "#00cc96")):
+        t = rate_table(cons[cons["class"] == cls], ["family"])
+        t["family"] = pd.Categorical(t["family"], FAM_BINS)
+        t = t.sort_values("family")
+        fig.add_scatter(
+            x=t.family.astype(str),
+            y=t["mismatch / Mb"],
+            name=cls,
+            mode="lines+markers",
+            row=1,
+            col=1,
+            legendgroup=cls,
+            line_color=color,
+        )
+        fig.add_scatter(
+            x=t.family.astype(str),
+            y=t["indel / Mb"],
+            name=cls,
+            mode="lines+markers",
+            row=1,
+            col=2,
+            legendgroup=cls,
+            showlegend=False,
+            line_color=color,
+        )
+    fig.update_xaxes(title="raw reads in the consensus read")
+    fig.update_layout(title="Error rate by family size", height=400)
+    s.append(fig_html(fig))
+
+    fig = make_subplots(rows=1, cols=3, subplot_titles=("mismatches / Mb", "insertions / Mb", "deletions / Mb"))
+    x = np.arange(N_POS_BINS) * POS_BIN
+    colors = {
+        ("consensus", "F"): "#1f77b4",
+        ("consensus", "R"): "#d62728",
+        ("raw", "F"): "#9ecae1",
+        ("raw", "R"): "#fcae91",
+    }
+    for key, prof in sorted(an.profiles.items()):
+        ok = prof.aligned > 200
+        for col, arr in enumerate((prof.mism, prof.ins, prof.dels), 1):
+            fig.add_scatter(
+                x=x[ok],
+                y=1e6 * arr[ok] / prof.aligned[ok],
+                name=f"{key[0]} {key[1]}",
+                line={"color": colors.get(key)},
+                legendgroup=str(key),
+                showlegend=col == 1,
+                row=1,
+                col=col,
+            )
+    fig.update_xaxes(title="distance from the 5' end (bases)")
+    fig.update_yaxes(type="log")
+    fig.update_layout(title="Error rate along the read (5' → 3')", height=420)
+    s.append(fig_html(fig))
+
+    prof = an.profiles.get(("consensus", "F"))
+    if prof is not None:
+        qa = sum(an.profiles[k].qual_all for k in an.profiles if k[0] == "consensus")
+        qe = sum(an.profiles[k].qual_err for k in an.profiles if k[0] == "consensus")
+        ok = qa > 1000
+        q = np.arange(100)[ok]
+        emp = qe[ok] / qa[ok]
+        fig = go.Figure()
+        fig.add_scatter(
+            x=q,
+            y=[-10 * np.log10(v) if v > 0 else None for v in emp],
+            mode="markers",
+            marker={"size": np.clip(np.log10(qa[ok]) * 3, 3, 20)},
+            name="empirical",
+            customdata=np.stack([qa[ok], qe[ok]], axis=1),
+            hovertemplate="Q%{x}: %{customdata[1]:,} mismatches / %{customdata[0]:,} bases<extra></extra>",
+        )
+        fig.add_scatter(x=[0, 70], y=[0, 70], mode="lines", line={"dash": "dash", "color": "#999"}, name="y = x")
+        fig.update_layout(
+            title="Consensus base quality vs empirical mismatch quality",
+            xaxis_title="reported quality",
+            yaxis_title="empirical mismatch phred",
+            height=420,
+            width=650,
+        )
+        s.append(fig_html(fig))
+        s.append(
+            '<div class="note">Ultima base qualities describe the probability of the homopolymer length, '
+            "not of a substitution, so this plot is only indicative.</div>"
+        )
+    if an.spectrum:
+        sp = pd.Series(an.spectrum).sort_index()
+        fig = go.Figure(go.Bar(x=sp.index, y=sp.values))
+        fig.update_layout(title="Consensus substitutions (read orientation)", height=350, width=650)
+        s.append(fig_html(fig))
+    s.append("</section>")
+    parts.append("\n".join(s))
+
+    # -------- 3. mates
+    s = [
+        '<section id="s3"><h2>3. Disagreement between mates</h2>',
+        '<div class="note">The forward and reverse consensus reads of a strand family (or a raw read pair) '
+        "read the same sequence where they overlap. Disagreements are counted over the overlap, without its "
+        "5 outermost bases; indels match if they have the same type and length within 3 bases.</div>",
+    ]
+    mt = disc_table(an.mate_rows, ["class"])
+    s.append(table_html(mt))
+    mf = disc_table([r for r in an.mate_rows if r["class"] != "raw"], ["family"])
+    if not mf.empty:
+        mf["family"] = pd.Categorical(mf["family"], FAM_BINS)
+        s.append("<h3>Consensus mates by family size (smaller of the two)</h3>" + table_html(mf.sort_values("family")))
+    if an.disc_examples["mate"]:
+        s.append(
+            "<details><summary>Examples of disagreements between consensus mates</summary>"
+            + table_html(pd.DataFrame(an.disc_examples["mate"][:100]))
+            + "</details>"
+        )
+    s.append("</section>")
+    parts.append("\n".join(s))
+
+    # -------- 4. duplex
+    s = [
+        '<section id="s4"><h2>4. Disagreement between duplex reads</h2>',
+        '<div class="note">Consensus reads with the same orientation on the reference from the two strands of '
+        "a duplex molecule (F1R2-F vs F2R1-F, and F1R2-R vs F2R1-R). They come from independent original "
+        "strands, so disagreements are errors of one of the strand families (or a strand-specific "
+        "damage).</div>",
+    ]
+    s.append(table_html(disc_table(an.duplex_rows, ["orientation"])))
+    by_fam = disc_table(an.duplex_rows, ["family"])
+    if not by_fam.empty:
+        by_fam["family"] = pd.Categorical(by_fam["family"], FAM_BINS)
+        s.append("<h3>By family size (smaller of the two)</h3>" + table_html(by_fam.sort_values("family")))
+    if an.disc_examples["duplex"]:
+        s.append(
+            "<details><summary>Examples of disagreements between duplex reads</summary>"
+            + table_html(pd.DataFrame(an.disc_examples["duplex"][:100]))
+            + "</details>"
+        )
+    s.append("</section>")
+    parts.append("\n".join(s))
+
+    # -------- 5. events not in the raw reads
+    s = [
+        '<section id="s5"><h2>5. Consensus errors that are not in the raw reads</h2>',
+        '<div class="note">Every (non-germline) mismatch and indel of a consensus read is checked against the '
+        "raw reads listed in its rn tag. A raw read carries an indel if it has an indel of the same type and "
+        "length within 5 bases.</div>",
+    ]
+    if not events.empty:
+        cats = [
+            "in half or more of raw reads",
+            "in a minority of raw reads",
+            "in no raw read",
+            "not covered by raw reads",
+            "raw reads not found",
+        ]
+        ct = pd.crosstab(events["type"], pd.Categorical(events["category"], cats), dropna=False)
+        ct["total"] = ct.sum(axis=1)
+        s.append(table_html(ct.reset_index()))
+        nr = events[events.category == "in no raw read"]
+        s.append(
+            '<div class="kpis">'
+            + kpi(f"{len(nr):,}", "consensus errors in no raw read")
+            + kpi(f"{100 * len(nr) / len(events):.1f}%", "of all consensus errors")
+            + kpi(f"{1e6 * len(nr) / max(1, cons.aligned.sum()):.1f}", "per Mb of consensus")
+            + kpi(
+                f"{100 * (nr.three_prime < 10).mean():.0f}%" if len(nr) else "-",
+                "of them within 10 bases of the 3' end",
+            )
+            + "</div>"
+        )
+        fig = go.Figure()
+        for cat in ("in no raw read", "in a minority of raw reads", "in half or more of raw reads"):
+            sub = events[events.category == cat]
+            fig.add_histogram(
+                x=sub.three_prime.clip(upper=200), name=cat, xbins={"start": 0, "end": 201, "size": 5}, opacity=0.75
+            )
+        fig.update_layout(
+            barmode="overlay",
+            title="Distance of consensus errors from the 3' end",
+            xaxis_title="bases from the 3' end (200+ = 200)",
+            yaxis_title="events",
+            height=380,
+        )
+        s.append(fig_html(fig))
+        by = nr.groupby(["type", "orientation", "class"]).size().rename("events").reset_index()
+        s.append(
+            "<details><summary>Errors in no raw read, by type, orientation and class</summary>"
+            + table_html(by)
+            + "</details>"
+        )
+        exs = an.examples["in no raw read"]
+        s.append(
+            f"<h3>Examples ({min(len(exs), args.max_examples)} of {len(nr):,})</h3>"
+            '<div class="note">Columns are reference positions; <span class="mm">X</span> = mismatch, '
+            '<span class="del">-</span> = deletion, <span class="ins">acg</span> = inserted bases (* = gap), '
+            '<span class="clip">acg</span> = soft-clipped bases; the event is highlighted, hover a base for '
+            "its quality. Raw reads: F = forward, R = reverse.</div>"
+        )
+        ex = select_examples(exs, args.max_examples)
+        for e in ex:
+            s.append(render_example(*e))
+    s.append("</section>")
+    parts.append("\n".join(s))
+
+    # -------- 6. hmer calibration
+    ctab, ccurve, chist = calib_tables(an)
+    if args.truth_vcf:
+        mask_note = (
+            f"Only hmers whose reference span (plus one base on each side) is inside "
+            f"{'the targets and ' if args.targets else ''}"
+            f"{'the truth high-confidence regions and ' if args.hcr else ''}"
+            f"more than {args.truth_pad} bases from a truth variant are counted, and every indel there is an "
+            "error (recurrent errors are not masked)."
+        )
+    else:
+        mask_note = (
+            "Germline indels are masked as in section 2 (known sites and recurrent events), which also "
+            "masks recurrent errors; pass --truth-vcf / --hcr / --targets for a truth-based measurement."
+        )
+    s = [
+        '<section id="s6"><h2>6. Hmer quality calibration</h2>',
+        '<div class="note">Ultima base qualities describe the hmer length. The reported quality of an hmer is the '
+        "minimum base quality over the hmer (&asymp; the probability of the most likely wrong length); an error is "
+        "an insertion (charged to the hmer of the inserted base) or a deletion (charged to the neighbouring hmer of "
+        "the deleted base). Measured quality = &minus;10&middot;log10(errors / hmers). Family = raw reads in the "
+        "molecule for raw reads, raw reads fused into the read (nf+nr) for consensus reads. Raw reads are the "
+        f"{100 * args.raw_sample:g}% sample. {mask_note}</div>",
+    ]
+    if not ctab.empty:
+        s.append(
+            table_html(
+                ctab,
+                fmt={
+                    "hmers": lambda v: f"{v:,}",
+                    "errors": lambda v: f"{v:,}",
+                    "reported Q": lambda v: f"{v:.1f}",
+                    "measured Q": lambda v: "" if pd.isna(v) else f"{v:.1f}",
+                },
+            )
+        )
+        fig = go.Figure()
+        for src, dash in (("raw", "dot"), ("consensus", "solid")):
+            t = ctab[ctab.source == src]
+            fig.add_scatter(
+                x=t.family,
+                y=t["measured Q"],
+                name=f"{src} measured",
+                mode="lines+markers",
+                line={"dash": dash, "color": "#c0392b"},
+            )
+            fig.add_scatter(
+                x=t.family,
+                y=t["reported Q"],
+                name=f"{src} reported",
+                mode="lines+markers",
+                line={"dash": dash, "color": "#2c7fb8"},
+            )
+        fig.update_layout(
+            title="Hmer accuracy by family size",
+            xaxis_title="family size",
+            yaxis_title="phred quality",
+            height=420,
+            width=700,
+            xaxis={"categoryorder": "array", "categoryarray": CALIB_FAM_BINS},
+        )
+        s.append(fig_html(fig))
+        srcs = [x for x in ("raw", "consensus") if (ccurve.source == x).any()]
+        # x is not linked between rows: linking both x (columns) and y (rows) breaks plotly autorange
+        fig = make_subplots(
+            rows=2,
+            cols=len(srcs),
+            subplot_titles=srcs,
+            shared_yaxes="rows",
+            row_heights=[0.3, 0.7],
+            vertical_spacing=0.05,
+            horizontal_spacing=0.04,
+        )
+        top = max(10, int(ccurve["reported Q"].max()) + 5) if len(ccurve) else 60
+        shown = set()
+        for col, src in enumerate(srcs, 1):
+            fig.update_xaxes(title_text="reported hmer quality", range=[0, top], row=2, col=col)
+            fig.update_xaxes(range=[0, top], showticklabels=False, row=1, col=col)
+            fig.add_scatter(
+                x=[0, top],
+                y=[0, top],
+                mode="lines",
+                line={"color": "#aaa", "dash": "dash"},
+                showlegend=False,
+                hoverinfo="skip",
+                row=2,
+                col=col,
+            )
+            for i, fb in enumerate(CALIB_FAM_BINS):
+                hh = chist[(chist.source == src) & (chist.family == fb)] if len(chist) else chist
+                if len(hh):
+                    fig.add_scatter(
+                        x=hh.lo.tolist() + [hh.hi.iloc[-1]],
+                        y=(100 * hh.fraction).tolist() + [100 * hh.fraction.iloc[-1]],
+                        mode="lines",
+                        line_shape="hv",
+                        line={"color": FAM_COLORS[i], "width": 1.5},
+                        legendgroup=fb,
+                        showlegend=False,
+                        customdata=hh.hmers.tolist() + [hh.hmers.iloc[-1]],
+                        hovertemplate="Q%{x}+: %{y:.1f}% (%{customdata:,} hmers)<extra>family " + fb + "</extra>",
+                        row=1,
+                        col=col,
+                    )
+                t = ccurve[(ccurve.source == src) & (ccurve.family == fb)]
+                if t.empty:
+                    continue
+                fig.add_scatter(
+                    x=t["reported Q"],
+                    y=t["measured Q"],
+                    mode="lines+markers",
+                    name=f"family {fb}",
+                    legendgroup=fb,
+                    showlegend=fb not in shown,
+                    line={"color": FAM_COLORS[i]},
+                    customdata=t[["hmers", "errors"]].values,
+                    hovertemplate="reported Q%{x:.1f}: %{customdata[1]:,} errors / "
+                    "%{customdata[0]:,} hmers<extra>family " + fb + "</extra>",
+                    row=2,
+                    col=col,
+                )
+                shown.add(fb)
+        fig.update_yaxes(title_text="% of hmers", row=1, col=1)
+        fig.update_yaxes(title_text="measured hmer quality", row=2, col=1)
+        fig.update_layout(
+            title="Reported vs measured hmer quality (bins with at least 1,000 hmers and 1 error); "
+            "top: distribution of reported quality",
+            height=600,
+            width=450 * len(srcs) + 150,
+        )
+        s.append(fig_html(fig))
+        s.append("<details><summary>Calibration bins</summary>" + table_html(ccurve) + "</details>")
+    s.append("</section>")
+    parts.append("\n".join(s))
+
+    regs = ", ".join(args.regions[:5]) + (f" ... ({len(args.regions)} regions)" if len(args.regions) > 5 else "")
+    head = (
+        f"<header><h1>Consensus QC &mdash; {html.escape(args.sample or '')}</h1>"
+        f"<div>regions: {html.escape(regs)} &nbsp;|&nbsp; consensus: "
+        f"{html.escape(args.consensus)}<br>raw: {html.escape(args.raw)} &nbsp;|&nbsp; generated "
+        f"{datetime.datetime.now():%Y-%m-%d %H:%M}</div></header>"
+        '<nav><a href="#s1">1. Representations</a><a href="#s2">2. Error rates</a><a href="#s3">3. Mates</a>'
+        '<a href="#s4">4. Duplex</a><a href="#s5">5. Errors not in raw reads</a>'
+        '<a href="#s6">6. Hmer calibration</a></nav>'
+    )
+    doc = (
+        f"<!DOCTYPE html><html><head><meta charset='utf-8'><title>Consensus QC {html.escape(args.sample or '')}"
+        f"</title><style>{CSS}</style><script>document.documentElement.classList.add('js')</script>"
+        f"<script>{plotly.offline.get_plotlyjs()}</script></head><body>{head}<main>"
+        + "\n".join(parts)
+        + "</main></body></html>"
+    )
+    with open(out, "w") as f:
+        f.write(doc)
+
+    summary = {
+        "molecules": len(mol),
+        "passed_through_raw_reads": an.passed_through,
+        "simplex_with_2_representations_pct": float(100 * (simplex.cons_slots == 2).mean()) if len(simplex) else None,
+        "duplex_with_4_representations_pct": float(100 * (duplex.cons_slots == 4).mean()) if len(duplex) else None,
+        "error_rates": allr.to_dict(orient="records"),
+        "mates": disc_table(an.mate_rows, ["class"]).to_dict(orient="records"),
+        "duplex": disc_table(an.duplex_rows, ["orientation"]).to_dict(orient="records"),
+        "events": events.groupby(["type", "category"]).size().rename("n").reset_index().to_dict(orient="records")
+        if not events.empty
+        else [],
+        "hmer_calibration": ctab.to_dict(orient="records"),
+        "hmer_calibration_bins": ccurve.to_dict(orient="records"),
+    }
+    with open(out.rsplit(".", 1)[0] + ".json", "w") as f:
+        json.dump(summary, f, indent=1, default=str)
+
+
+def phred(p):
+    return -10 * np.log10(p) if p > 0 else np.nan
+
+
+def calib_tables(an, min_hmers=1000):
+    """Per source x family: hmers, errors, reported / measured quality; and the binned calibration curve
+    (reported quality bins of 3, from Q10; only bins with >= min_hmers hmers and >= 1 error)."""
+    rows, curve, hist = [], [], []
+    q = np.arange(100)
+    edges = [0, 10] + list(range(13, 100, 3)) + [100]
+    for src in ("raw", "consensus"):
+        cal = an.calib[src]
+        for fb in CALIB_FAM_BINS:
+            h, e = cal.hmers.get(fb), cal.errors.get(fb, np.zeros(100, np.int64))
+            if h is None or h.sum() == 0:
+                continue
+            rows.append(
+                {
+                    "source": src,
+                    "family": fb,
+                    "hmers": int(h.sum()),
+                    "errors": int(e.sum()),
+                    "reported Q": phred((h * 10 ** (-q / 10)).sum() / h.sum()),
+                    "measured Q": phred(e.sum() / h.sum()),
+                }
+            )
+            nz = np.flatnonzero(h)
+            for a in range(0, nz[-1] + 1, 3):
+                hist.append(
+                    {
+                        "source": src,
+                        "family": fb,
+                        "lo": a,
+                        "hi": a + 3,
+                        "hmers": int(h[a : a + 3].sum()),
+                        "fraction": h[a : a + 3].sum() / h.sum(),
+                    }
+                )
+            for a, b in zip(edges[:-1], edges[1:], strict=True):
+                hh, ee = h[a:b], e[a:b]
+                if hh.sum() >= min_hmers and ee.sum() > 0:
+                    curve.append(
+                        {
+                            "source": src,
+                            "family": fb,
+                            "Q bin": f"{a}-{b - 1}",
+                            "reported Q": phred((hh * 10 ** (-q[a:b] / 10)).sum() / hh.sum()),
+                            "measured Q": phred(ee.sum() / hh.sum()),
+                            "hmers": int(hh.sum()),
+                            "errors": int(ee.sum()),
+                        }
+                    )
+    cols = ["source", "family", "Q bin", "reported Q", "measured Q", "hmers", "errors"]
+    return pd.DataFrame(rows), pd.DataFrame(curve, columns=cols), pd.DataFrame(hist)
+
+
+def select_examples(examples, n):
+    by_type = collections.defaultdict(list)
+    for e in examples:
+        by_type[e[0]["type"]].append(e)
+    for v in by_type.values():
+        v.sort(key=lambda e: (-e[0]["covering"], e[0]["locus"]))
+    out = []
+    while len(out) < n and any(by_type.values()):
+        for t in ("mismatch", "insertion", "deletion"):
+            if by_type.get(t) and len(out) < n:
+                out.append(by_type[t].pop(0))
+    return out
+
+
+def main():
+    p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    p.add_argument("--consensus", required=True)
+    p.add_argument("--consensus-index")
+    p.add_argument("--raw", required=True)
+    p.add_argument("--raw-index")
+    p.add_argument("--reference", required=True)
+    p.add_argument("--regions", nargs="+", required=True, help="regions (chr:start-end) and / or BED files")
+    p.add_argument("--contigs", nargs="+", help="use only the intervals of these contigs from BED --regions")
+    p.add_argument("--known-sites", help="bgzipped, indexed VCF of known variants to mask")
+    p.add_argument("--truth-vcf", help="indexed truth VCF of the sample (e.g. GIAB HG002), for section 6")
+    p.add_argument("--hcr", help="BED of the truth high-confidence regions, for section 6")
+    p.add_argument("--targets", help="BED of the panel targets, for section 6")
+    p.add_argument("--truth-pad", type=int, default=10, help="bases excluded around each truth variant")
+    p.add_argument("--min-molecules", type=int, default=2)
+    p.add_argument("--min-vaf", type=float, default=0.2)
+    p.add_argument("--raw-sample", type=float, default=0.05, help="fraction of raw read pairs for the baseline")
+    p.add_argument("--margin", type=int, default=2000)
+    p.add_argument("--max-examples", type=int, default=40)
+    p.add_argument("--sample")
+    p.add_argument("--out", required=True)
+    args = p.parse_args()
+    args.regions = expand_regions(args.regions, set(args.contigs) if args.contigs else None)
+    if not args.regions:
+        p.error("no regions to analyse (check --regions / --contigs)")
+
+    cons = open_alignments(args.consensus, args.consensus_index, args.reference)
+    raw = open_alignments(args.raw, args.raw_index, args.reference)
+    if not args.sample:
+        args.sample = args.consensus.rsplit("/", 1)[-1].split(".")[0]
+    fasta = pysam.FastaFile(args.reference)
+    an = Analysis(args)
+    for region in args.regions:
+        an.run_region(cons, raw, fasta, region)
+    build_report(an, args, args.out)
+    print(f"wrote {args.out}", file=sys.stderr)
+
+
+if __name__ == "__main__":
+    main()
