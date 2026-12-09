@@ -13,16 +13,15 @@ should give two consensus reads (the mates), and a duplex molecule four.
 
 Sections of the report:
   1. representations of a molecule seen in the raw reads and in the consensus
-  2. mismatch / indel rates of the consensus reads (and of the raw reads) vs the reference
+  2. mismatch / indel rates of the consensus reads (and of the raw reads) vs the reference, and the hmer
+     quality calibration: reported quality vs measured indel rate, by family size, raw vs consensus
   3. disagreement between the mates of a consensus pair
   4. disagreement between the duplex consensus reads (same orientation, opposite strands)
   5. consensus mismatches / indels that are not in the raw reads of the family
 
-  6. hmer quality calibration: reported quality vs measured indel rate, by family size, raw vs consensus
-
 Germline variants are masked: positions in --known-sites, and events that are seen in at
 least --min-molecules molecules and in at least --min-vaf of the molecules covering them.
-Section 6 can use a truth set instead (e.g. GIAB for HG002): with --truth-vcf, only positions inside
+The calibration can use a truth set instead (e.g. GIAB for HG002): with --truth-vcf, only positions inside
 --hcr (and --targets) and farther than --truth-pad bases from a truth variant are counted, and every
 other indel is an error. Recurrent errors are then not masked away.
 
@@ -158,7 +157,7 @@ def bed_intervals(path, contig):
 
 
 def clean_mask(args, contig, ref0, length):
-    """Positions counted for the calibration (section 6): inside --hcr and --targets, and not within
+    """Positions counted for the calibration (section 2): inside --hcr and --targets, and not within
     --truth-pad of a --truth-vcf variant. All True without these options."""
     m = np.ones(length, bool)
     for path in (args.hcr, args.targets):
@@ -318,12 +317,16 @@ def fam_bin(n):
 
 
 FAM_BINS = ["2", "3-4", "5-9", "10-19", "20+"]
-CALIB_FAM_BINS = ["1"] + FAM_BINS
-FAM_COLORS = ["#7f7f7f", "#1f77b4", "#ff7f0e", "#2ca02c", "#d62728", "#9467bd"]
+CALIB_FAM_BINS = ["1", "2-3", "4-6", "7-12", "13+"]
+CALIB_FAM_COLORS = ["#fee08b", "#fdae61", "#f46d43", "#d73027", "#a50026"]
+CALIB_Q_EDGES = [0, 10, 20, 25, 30, 35, 38, 40, 45, 55, 61, 100]
 
 
 def calib_fam_bin(n):
-    return "1" if n <= 1 else fam_bin(n)
+    for hi, label in ((1, "1"), (3, "2-3"), (6, "4-6"), (12, "7-12")):
+        if n <= hi:
+            return label
+    return "13+"
 
 
 class HmerCalibration:
@@ -478,7 +481,7 @@ class Analysis:
         self.examples = collections.defaultdict(list)
         self.pairing = collections.Counter()
         self.passed_through = 0  # reads in the consensus CRAM without rn (not consensus reads)
-        self.calib = {"consensus": HmerCalibration(), "raw": HmerCalibration()}  # section 6
+        self.calib = {"consensus": HmerCalibration(), "raw": HmerCalibration()}  # section 2
 
     def run_region(self, cons_file, raw_file, fasta, region):
         a = self.args
@@ -653,7 +656,7 @@ class Analysis:
         for cs in core:
             pos_ = {r.po for r, _ in cons_by_mol.get(cs, [])}
             mol_class[cs] = "duplex" if len(pos_) == 2 else "simplex"
-        # 6. hmer calibration: with a truth set every event in a clean position is an error
+        # hmer calibration (section 2): with a truth set every event in a clean position is an error
         clean = clean_mask(a, contig, ref0, len(ref))
         truth = bool(a.truth_vcf)
         for cs in core:
@@ -1244,36 +1247,7 @@ def build_report(an, args, out):
     fig.update_layout(title="Error rate along the read (5' → 3')", height=420)
     s.append(fig_html(fig))
 
-    prof = an.profiles.get(("consensus", "F"))
-    if prof is not None:
-        qa = sum(an.profiles[k].qual_all for k in an.profiles if k[0] == "consensus")
-        qe = sum(an.profiles[k].qual_err for k in an.profiles if k[0] == "consensus")
-        ok = qa > 1000
-        q = np.arange(100)[ok]
-        emp = qe[ok] / qa[ok]
-        fig = go.Figure()
-        fig.add_scatter(
-            x=q,
-            y=[-10 * np.log10(v) if v > 0 else None for v in emp],
-            mode="markers",
-            marker={"size": np.clip(np.log10(qa[ok]) * 3, 3, 20)},
-            name="empirical",
-            customdata=np.stack([qa[ok], qe[ok]], axis=1),
-            hovertemplate="Q%{x}: %{customdata[1]:,} mismatches / %{customdata[0]:,} bases<extra></extra>",
-        )
-        fig.add_scatter(x=[0, 70], y=[0, 70], mode="lines", line={"dash": "dash", "color": "#999"}, name="y = x")
-        fig.update_layout(
-            title="Consensus base quality vs empirical mismatch quality",
-            xaxis_title="reported quality",
-            yaxis_title="empirical mismatch phred",
-            height=420,
-            width=650,
-        )
-        s.append(fig_html(fig))
-        s.append(
-            '<div class="note">Ultima base qualities describe the probability of the homopolymer length, '
-            "not of a substitution, so this plot is only indicative.</div>"
-        )
+    s.append(calibration_html(an, args))
     if an.spectrum:
         sp = pd.Series(an.spectrum).sort_index()
         fig = go.Figure(go.Bar(x=sp.index, y=sp.values))
@@ -1390,141 +1364,6 @@ def build_report(an, args, out):
     s.append("</section>")
     parts.append("\n".join(s))
 
-    # -------- 6. hmer calibration
-    ctab, ccurve, chist = calib_tables(an)
-    if args.truth_vcf:
-        mask_note = (
-            f"Only hmers whose reference span (plus one base on each side) is inside "
-            f"{'the targets and ' if args.targets else ''}"
-            f"{'the truth high-confidence regions and ' if args.hcr else ''}"
-            f"more than {args.truth_pad} bases from a truth variant are counted, and every indel there is an "
-            "error (recurrent errors are not masked)."
-        )
-    else:
-        mask_note = (
-            "Germline indels are masked as in section 2 (known sites and recurrent events), which also "
-            "masks recurrent errors; pass --truth-vcf / --hcr / --targets for a truth-based measurement."
-        )
-    s = [
-        '<section id="s6"><h2>6. Hmer quality calibration</h2>',
-        '<div class="note">Ultima base qualities describe the hmer length. The reported quality of an hmer is the '
-        "minimum base quality over the hmer (&asymp; the probability of the most likely wrong length); an error is "
-        "an insertion (charged to the hmer of the inserted base) or a deletion (charged to the neighbouring hmer of "
-        "the deleted base). Measured quality = &minus;10&middot;log10(errors / hmers). Family = raw reads in the "
-        "molecule for raw reads, raw reads fused into the read (nf+nr) for consensus reads. Raw reads are the "
-        f"{100 * args.raw_sample:g}% sample. {mask_note}</div>",
-    ]
-    if not ctab.empty:
-        s.append(
-            table_html(
-                ctab,
-                fmt={
-                    "hmers": lambda v: f"{v:,}",
-                    "errors": lambda v: f"{v:,}",
-                    "reported Q": lambda v: f"{v:.1f}",
-                    "measured Q": lambda v: "" if pd.isna(v) else f"{v:.1f}",
-                },
-            )
-        )
-        fig = go.Figure()
-        for src, dash in (("raw", "dot"), ("consensus", "solid")):
-            t = ctab[ctab.source == src]
-            fig.add_scatter(
-                x=t.family,
-                y=t["measured Q"],
-                name=f"{src} measured",
-                mode="lines+markers",
-                line={"dash": dash, "color": "#c0392b"},
-            )
-            fig.add_scatter(
-                x=t.family,
-                y=t["reported Q"],
-                name=f"{src} reported",
-                mode="lines+markers",
-                line={"dash": dash, "color": "#2c7fb8"},
-            )
-        fig.update_layout(
-            title="Hmer accuracy by family size",
-            xaxis_title="family size",
-            yaxis_title="phred quality",
-            height=420,
-            width=700,
-            xaxis={"categoryorder": "array", "categoryarray": CALIB_FAM_BINS},
-        )
-        s.append(fig_html(fig))
-        srcs = [x for x in ("raw", "consensus") if (ccurve.source == x).any()]
-        # x is not linked between rows: linking both x (columns) and y (rows) breaks plotly autorange
-        fig = make_subplots(
-            rows=2,
-            cols=len(srcs),
-            subplot_titles=srcs,
-            shared_yaxes="rows",
-            row_heights=[0.3, 0.7],
-            vertical_spacing=0.05,
-            horizontal_spacing=0.04,
-        )
-        top = max(10, int(ccurve["reported Q"].max()) + 5) if len(ccurve) else 60
-        shown = set()
-        for col, src in enumerate(srcs, 1):
-            fig.update_xaxes(title_text="reported hmer quality", range=[0, top], row=2, col=col)
-            fig.update_xaxes(range=[0, top], showticklabels=False, row=1, col=col)
-            fig.add_scatter(
-                x=[0, top],
-                y=[0, top],
-                mode="lines",
-                line={"color": "#aaa", "dash": "dash"},
-                showlegend=False,
-                hoverinfo="skip",
-                row=2,
-                col=col,
-            )
-            for i, fb in enumerate(CALIB_FAM_BINS):
-                hh = chist[(chist.source == src) & (chist.family == fb)] if len(chist) else chist
-                if len(hh):
-                    fig.add_scatter(
-                        x=hh.lo.tolist() + [hh.hi.iloc[-1]],
-                        y=(100 * hh.fraction).tolist() + [100 * hh.fraction.iloc[-1]],
-                        mode="lines",
-                        line_shape="hv",
-                        line={"color": FAM_COLORS[i], "width": 1.5},
-                        legendgroup=fb,
-                        showlegend=False,
-                        customdata=hh.hmers.tolist() + [hh.hmers.iloc[-1]],
-                        hovertemplate="Q%{x}+: %{y:.1f}% (%{customdata:,} hmers)<extra>family " + fb + "</extra>",
-                        row=1,
-                        col=col,
-                    )
-                t = ccurve[(ccurve.source == src) & (ccurve.family == fb)]
-                if t.empty:
-                    continue
-                fig.add_scatter(
-                    x=t["reported Q"],
-                    y=t["measured Q"],
-                    mode="lines+markers",
-                    name=f"family {fb}",
-                    legendgroup=fb,
-                    showlegend=fb not in shown,
-                    line={"color": FAM_COLORS[i]},
-                    customdata=t[["hmers", "errors"]].values,
-                    hovertemplate="reported Q%{x:.1f}: %{customdata[1]:,} errors / "
-                    "%{customdata[0]:,} hmers<extra>family " + fb + "</extra>",
-                    row=2,
-                    col=col,
-                )
-                shown.add(fb)
-        fig.update_yaxes(title_text="% of hmers", row=1, col=1)
-        fig.update_yaxes(title_text="measured hmer quality", row=2, col=1)
-        fig.update_layout(
-            title="Reported vs measured hmer quality (bins with at least 1,000 hmers and 1 error); "
-            "top: distribution of reported quality",
-            height=600,
-            width=450 * len(srcs) + 150,
-        )
-        s.append(fig_html(fig))
-        s.append("<details><summary>Calibration bins</summary>" + table_html(ccurve) + "</details>")
-    s.append("</section>")
-    parts.append("\n".join(s))
-
     regs = ", ".join(args.regions[:5]) + (f" ... ({len(args.regions)} regions)" if len(args.regions) > 5 else "")
     head = (
         f"<header><h1>Consensus QC &mdash; {html.escape(args.sample or '')}</h1>"
@@ -1532,8 +1371,7 @@ def build_report(an, args, out):
         f"{html.escape(args.consensus)}<br>raw: {html.escape(args.raw)} &nbsp;|&nbsp; generated "
         f"{datetime.datetime.now():%Y-%m-%d %H:%M}</div></header>"
         '<nav><a href="#s1">1. Representations</a><a href="#s2">2. Error rates</a><a href="#s3">3. Mates</a>'
-        '<a href="#s4">4. Duplex</a><a href="#s5">5. Errors not in raw reads</a>'
-        '<a href="#s6">6. Hmer calibration</a></nav>'
+        '<a href="#s4">4. Duplex</a><a href="#s5">5. Errors not in raw reads</a></nav>'
     )
     doc = (
         f"<!DOCTYPE html><html><head><meta charset='utf-8'><title>Consensus QC {html.escape(args.sample or '')}"
@@ -1545,6 +1383,7 @@ def build_report(an, args, out):
     with open(out, "w") as f:
         f.write(doc)
 
+    ctab, ccurve, _ = calib_tables(an)
     summary = {
         "molecules": len(mol),
         "passed_through_raw_reads": an.passed_through,
@@ -1567,12 +1406,140 @@ def phred(p):
     return -10 * np.log10(p) if p > 0 else np.nan
 
 
-def calib_tables(an, min_hmers=1000):
-    """Per source x family: hmers, errors, reported / measured quality; and the binned calibration curve
-    (reported quality bins of 3, from Q10; only bins with >= min_hmers hmers and >= 1 error)."""
+def calibration_html(an, args):
+    """Section 2 figure: reported vs measured hmer quality by family size, raw reads | consensus, with the
+    distribution of the reported quality on top."""
+    ctab, ccurve, chist = calib_tables(an)
+    if ctab.empty:
+        return ""
+    if args.truth_vcf:
+        mask_note = (
+            f"Only hmers whose reference span (plus one base on each side) is inside "
+            f"{'the targets and ' if args.targets else ''}"
+            f"{'the truth high-confidence regions and ' if args.hcr else ''}"
+            f"more than {args.truth_pad} bases from a truth variant are counted, and every indel there is an "
+            "error (recurrent errors are not masked)."
+        )
+    else:
+        mask_note = (
+            "Germline indels are masked as above (known sites and recurrent events), which also masks "
+            "recurrent errors; pass --truth-vcf / --hcr / --targets for a truth-based measurement."
+        )
+    srcs = [x for x in ("raw", "consensus") if (ctab.source == x).any()]
+    titles = {"raw": "raw reads", "consensus": "consensus"}
+    fig = make_subplots(
+        rows=2,
+        cols=len(srcs),
+        subplot_titles=[titles[x] for x in srcs],
+        row_heights=[0.25, 0.75],
+        vertical_spacing=0.04,
+        horizontal_spacing=0.05,
+    )
+    shown = set()
+    for col, src in enumerate(srcs, 1):
+        for i, fb in enumerate(CALIB_FAM_BINS):
+            color = CALIB_FAM_COLORS[i]
+            hh = chist[(chist.source == src) & (chist.family == fb)]
+            if hh.empty or hh.hmers.sum() < 1000:
+                continue
+            fig.add_scatter(
+                x=hh.lo.tolist() + [hh.hi.iloc[-1]],
+                y=(100 * hh.fraction).tolist() + [100 * hh.fraction.iloc[-1]],
+                mode="lines",
+                line_shape="hv",
+                line={"color": color, "width": 1.5},
+                legendgroup=fb,
+                showlegend=False,
+                customdata=hh.hmers.tolist() + [hh.hmers.iloc[-1]],
+                hovertemplate="Q%{x}+: %{y:.1f}% of hmers (%{customdata:,})<extra>family " + fb + "</extra>",
+                row=1,
+                col=col,
+            )
+            t = ccurve[(ccurve.source == src) & (ccurve.family == fb)]
+            if t.empty:
+                continue
+            fig.add_scatter(
+                x=t["reported Q"],
+                y=t["measured Q"],
+                mode="lines+markers",
+                name=f"family {fb}",
+                legendgroup=fb,
+                showlegend=fb not in shown,
+                line={"color": color},
+                marker={
+                    "size": 5 + 30 * np.sqrt(t.share),
+                    "color": color,
+                    "symbol": ["circle-open" if e == 0 else "circle" for e in t.errors],
+                    "line": {"color": color, "width": 2},
+                },
+                text=[
+                    f"{100 * r.share:.1f}% of hmers, {r.errors:,} indels / {r.hmers:,}"
+                    + (" (no errors: lower bound)" if r.errors == 0 else "")
+                    for r in t.itertuples()
+                ],
+                hovertemplate="reported Q%{x:.1f} &rarr; measured Q%{y:.1f}<br>%{text}<extra>family " + fb + "</extra>",
+                row=2,
+                col=col,
+            )
+            shown.add(fb)
+        fig.add_scatter(
+            x=[0, 62],
+            y=[0, 62],
+            mode="lines",
+            line={"dash": "dot", "color": "gray"},
+            showlegend=False,
+            hoverinfo="skip",
+            row=2,
+            col=col,
+        )
+        fig.update_xaxes(range=[0, 62], title_text="reported Q (min over hmer)", row=2, col=col)
+        fig.update_xaxes(range=[0, 62], showticklabels=False, row=1, col=col)
+        fig.update_yaxes(range=[0, 100], row=1, col=col)
+        fig.update_yaxes(range=[0, 55], row=2, col=col)
+    fig.update_yaxes(title_text="% of hmers", row=1, col=1)
+    fig.update_yaxes(title_text="measured Q (indel errors per hmer)", row=2, col=1)
+    fig.update_layout(
+        title="Hmer indel calibration by family size (marker size = share of hmers; open = no errors, lower bound)",
+        title_font_size=13,
+        template="plotly_white",
+        width=500 * len(srcs),
+        height=800,
+    )
+    note = (
+        '<div class="note">Ultima base qualities describe the hmer length. The reported quality of an hmer is the '
+        "minimum base quality over the hmer; an error is an insertion (charged to the hmer of the inserted base) or "
+        "a deletion (charged to the neighbouring hmer of the deleted base). Measured Q = "
+        "&minus;10&middot;log10(max(errors, 0.5) / hmers) in reported-Q bins "
+        f"{', '.join(f'{a}-{b - 1}' for a, b in zip(CALIB_Q_EDGES[:-1], CALIB_Q_EDGES[1:], strict=True))}; "
+        "a bin is shown if it has at least 1,000 hmers and 0.5% of the family's hmers. Family = raw reads in the "
+        "molecule for raw reads, raw reads fused into the read (nf+nr) for consensus reads. Raw reads are the "
+        f"{100 * args.raw_sample:g}% sample. {mask_note}</div>"
+    )
+    fmt = {
+        "hmers": lambda v: f"{v:,}",
+        "errors": lambda v: f"{v:,}",
+        "reported Q": lambda v: f"{v:.1f}",
+        "measured Q": lambda v: "" if pd.isna(v) else f"{v:.1f}",
+        "share": lambda v: f"{100 * v:.1f}%",
+    }
+    return (
+        note
+        + fig_html(fig)
+        + "<details><summary>Hmer calibration by family</summary>"
+        + table_html(ctab, fmt=fmt)
+        + "</details><details><summary>Calibration bins</summary>"
+        + table_html(ccurve, fmt=fmt)
+        + "</details>"
+    )
+
+
+def calib_tables(an, min_hmers=1000, min_share=0.005):
+    """Per source x family: hmers, errors, reported / measured quality; the binned calibration curve
+    (CALIB_Q_EDGES bins with >= min_hmers hmers and >= min_share of the family's hmers; a bin without
+    errors is measured as 0.5 errors, a lower bound); and the 3-Q histogram of the reported quality."""
     rows, curve, hist = [], [], []
     q = np.arange(100)
-    edges = [0, 10] + list(range(13, 100, 3)) + [100]
+    edges = CALIB_Q_EDGES
     for src in ("raw", "consensus"):
         cal = an.calib[src]
         for fb in CALIB_FAM_BINS:
@@ -1603,19 +1570,20 @@ def calib_tables(an, min_hmers=1000):
                 )
             for a, b in zip(edges[:-1], edges[1:], strict=True):
                 hh, ee = h[a:b], e[a:b]
-                if hh.sum() >= min_hmers and ee.sum() > 0:
+                if hh.sum() >= min_hmers and hh.sum() >= min_share * h.sum():
                     curve.append(
                         {
                             "source": src,
                             "family": fb,
                             "Q bin": f"{a}-{b - 1}",
-                            "reported Q": phred((hh * 10 ** (-q[a:b] / 10)).sum() / hh.sum()),
-                            "measured Q": phred(ee.sum() / hh.sum()),
+                            "reported Q": float((q[a:b] * hh).sum() / hh.sum()),
+                            "measured Q": phred(max(ee.sum(), 0.5) / hh.sum()),
                             "hmers": int(hh.sum()),
                             "errors": int(ee.sum()),
+                            "share": hh.sum() / h.sum(),
                         }
                     )
-    cols = ["source", "family", "Q bin", "reported Q", "measured Q", "hmers", "errors"]
+    cols = ["source", "family", "Q bin", "reported Q", "measured Q", "hmers", "errors", "share"]
     return pd.DataFrame(rows), pd.DataFrame(curve, columns=cols), pd.DataFrame(hist)
 
 
@@ -1643,9 +1611,9 @@ def main():
     p.add_argument("--regions", nargs="+", required=True, help="regions (chr:start-end) and / or BED files")
     p.add_argument("--contigs", nargs="+", help="use only the intervals of these contigs from BED --regions")
     p.add_argument("--known-sites", help="bgzipped, indexed VCF of known variants to mask")
-    p.add_argument("--truth-vcf", help="indexed truth VCF of the sample (e.g. GIAB HG002), for section 6")
-    p.add_argument("--hcr", help="BED of the truth high-confidence regions, for section 6")
-    p.add_argument("--targets", help="BED of the panel targets, for section 6")
+    p.add_argument("--truth-vcf", help="indexed truth VCF of the sample (e.g. GIAB HG002), for the calibration")
+    p.add_argument("--hcr", help="BED of the truth high-confidence regions, for the calibration")
+    p.add_argument("--targets", help="BED of the panel targets, for the calibration")
     p.add_argument("--truth-pad", type=int, default=10, help="bases excluded around each truth variant")
     p.add_argument("--min-molecules", type=int, default=2)
     p.add_argument("--min-vaf", type=float, default=0.2)

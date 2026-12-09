@@ -277,15 +277,15 @@ chromosome). It reads the consensus CRAM and the raw reads with `CS` families
 summary (`<out>.json`):
 
 1. representations of a molecule (F1R2/F2R1 × forward/reverse) in the raw reads and the consensus;
-2. mismatch / indel rates of the consensus and of a sample of the raw reads, by family size and position;
+2. mismatch / indel rates of the consensus and of a sample of the raw reads, by family size and position,
+   and the hmer quality calibration: reported hmer quality (min base quality over the hmer) vs the
+   measured indel error rate, by family size, raw reads vs consensus;
 3. disagreement between the mates of a consensus pair;
 4. disagreement between the duplex consensus reads;
-5. consensus errors that are not supported by the raw reads of the family, with examples;
-6. hmer quality calibration: reported hmer quality (min base quality over the hmer) vs the
-   measured indel error rate, by family size, raw reads vs consensus.
+5. consensus errors that are not supported by the raw reads of the family, with examples.
 
 Germline variants are masked with `--known-sites` and recurrent events. For a sample
-with a truth set (e.g. HG002), section 6 counts only hmers inside `--hcr` and `--targets`
+with a truth set (e.g. HG002), the calibration counts only hmers inside `--hcr` and `--targets`
 and more than `--truth-pad` bases from a `--truth-vcf` variant, and every indel there is
 an error. Inputs may be local paths or `s3://` URIs (streamed with presigned URLs).
 If kaleido is installed the figures also get static SVG copies.
