@@ -446,6 +446,9 @@ def make_support_cigar(blocks: list[tuple[int, int]], bs: Breakend) -> str:  # n
 
 # direct read support fields read downstream (GRIPSS, link_breakpoints.R); there is no direct read evidence
 ZERO_READ_SUPPORT = ("SR", "IC", "RP", "BSC")
+# breakpoint support copied from the stronger breakend to its mate (CallBuilder.share_mate_support)
+MATE_SHARED_INFO = ("ASSR", "ASRP", "VF")
+MATE_SHARED_FORMAT = ("QUAL", "ASSR", "ASRP", "VF")
 
 
 class CallBuilder:
@@ -601,6 +604,30 @@ class CallBuilder:
             np_ = (nominal, untemplated, homo, exact)
         ann.bs, ann.untemplated, ann.homology, exact = np_
         ann.imprecise = not exact
+
+    def share_mate_support(self, annotations: list[Annotation]) -> int:
+        """Give the weaker breakend of each breakpoint the assembly support of its mate; returns the number raised.
+
+        A breakpoint is one event, but its assemblies are often anchored on one side only. GRIDSS covers the other
+        side with split reads; with assembly-only support that side would get QUAL 0 and fail, and GRIPSS drops the
+        whole breakpoint. Both breakends of an event are owned by the same shard, so their mates are in the list.
+        """
+        by_id = {a.call.id: a for a in annotations if a.call.is_breakpoint}
+        raised = 0
+        for ann in by_id.values():
+            mate = by_id.get(ann.call.mate_id)
+            if mate is None or mate.qual <= ann.qual:
+                continue
+            ann.qual = mate.qual
+            for key in MATE_SHARED_INFO:
+                ann.info[key] = mate.info[key]
+            for f, mf in zip(ann.fmt, mate.fmt, strict=True):
+                for key in MATE_SHARED_FORMAT:
+                    f[key] = mf[key]
+            ann.filters.clear()
+            self._filters(ann, ann.call)
+            raised += 1
+        return raised
 
     def _filters(self, ann: Annotation, call: Call) -> None:
         """GRIDSS filters reachable with the Ultima configuration (calling unassembled calls, no bias filters)."""
@@ -958,10 +985,12 @@ def run(args: argparse.Namespace) -> None:  # noqa: C901, PLR0912, PLR0915
         if isinstance(ann.bs, Breakpoint) and not ann.imprecise:
             lh, rh = inexact_homology(ref, ann.bs, ann.untemplated, config)
             ann.info["IHOMPOS"] = [-lh, rh] if ann.bs.local.direction == FWD else [-rh, lh]
-        annotate_allele_fraction(ann, rp_threshold)
         annotations.append(ann)
     for scan in scans:
         scan.close()
+    logger.info("%d breakends raised to the support of their mate", builder.share_mate_support(annotations))
+    for ann in annotations:
+        annotate_allele_fraction(ann, rp_threshold)
 
     annotations.sort(
         key=lambda a: (
