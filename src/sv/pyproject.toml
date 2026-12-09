@@ -19,6 +19,8 @@ text = "Apache-2.0"
 run_tests = "pytest:main"
 sv_collect_metrics = "ugbio_sv.collect_metrics:main"
 sv_annotate = "ugbio_sv.annotate:main"
+sv_convert = "ugbio_sv.convert:main"
+sv_link = "ugbio_sv.link:main"
 
 [tool.uv.sources]
 ugbio_core = { workspace = true }

@@ -18,6 +18,8 @@ BASSR/BASRP) and its fragment count (VF/BVF). The sample reads are not evidence;
 |---|---|
 | `sv_annotate` | Annotate candidate calls with assembly support, reference coverage, homology, allele fraction and GRIDSS filters |
 | `sv_collect_metrics` | Collect the library metrics `sv_annotate` needs (insert size, read length) and the chimeric/discordant rates of the QC gate, as JSON |
+| `sv_link` | Link breakends into events and apply the final germline filters (Python port of GRIDSS `link_breakpoints.R`) |
+| `sv_convert` | Convert a linked (germline) or GRIPSS (somatic) VCF to DEL/INS/DUP/BND records (Python port of `convert_vcf_format.R`) |
 
 ## Installation
 
@@ -49,6 +51,16 @@ sv_annotate \
 - `--processes N` splits the genome into chunks and annotates them in parallel. The output is identical to a
   single-process run.
 - `--regions` annotates one shard only. A shard owns the events whose lowest breakend starts inside it.
+
+```bash
+sv_link --input sample.ann.vcf.gz --fulloutput sample_linked.vcf --ref Homo_sapiens_assembly38.fasta --min_qual 300
+sv_convert --input_vcf sample_linked.vcf.bgz --output_vcf sample.vcf --reference Homo_sapiens_assembly38.fasta
+```
+
+`sv_link` and `sv_convert` take the arguments of the R scripts and write the same `<output>.bgz` + `.tbi`. Their
+output is identical to the R output (records and header), including the known R quirks, which are kept on purpose
+and marked "R quirk" in the code (for example, chrX/chrY are written as `chr23` in the ALT of joined single
+breakends). They need no R or Bioconductor and run in seconds to a few minutes on a WGS sample.
 
 ## Output fields
 
