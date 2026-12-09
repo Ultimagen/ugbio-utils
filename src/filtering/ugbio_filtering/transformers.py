@@ -84,6 +84,71 @@ def gt_encode(x):
     return 0
 
 
+HMER_INDEL_BIAS_COLUMNS = ["x_hib_down", "x_hib_up", "x_ic"]
+HMER_INDEL_BIAS_FEATURES = [
+    "hib_ref_toward_alt",
+    "hib_ref_away_alt",
+    "hib_alt_toward_ref",
+    "hib_alt_away_ref",
+    "hib_ref_toward_alt_frac",
+    "hib_alt_toward_ref_frac",
+]
+FRAC_MISSING = -1.0
+
+
+def _allele_pair(x) -> tuple[float, float]:
+    """(REF, ALT) values of a Number=R field of a biallelic row, NaN when missing"""
+    if isinstance(x, tuple | list) and len(x) >= 2:  # noqa PLR2004
+        return tuple(np.nan if v is None else float(v) for v in x[:2])
+    return (np.nan, np.nan)
+
+
+def select_hmer_indel_bias_columns(df: pd.DataFrame) -> list[str]:
+    """Column selector for the hmer indel bias transform (tolerates callsets without X_HIB_DOWN/UP)"""
+    return [c for c in HMER_INDEL_BIAS_COLUMNS if c in df.columns]
+
+
+def hmer_indel_bias_features(df: pd.DataFrame) -> pd.DataFrame:
+    """Hmer indel bias features from the GATK HmerIndelBias annotation (X_HIB_DOWN / X_HIB_UP, Number=R).
+
+    For each allele, X_HIB_DOWN / X_HIB_UP count the informative reads supporting it whose hmer call
+    leans to a shorter / longer hmer than the allele implies. Re-expressed relative to the other allele:
+    *toward* = the reads look like the other allele (REF reads lean up for an insertion, down for a deletion),
+    *away* = they lean to a third length. The training/filtering pipeline does not accept nulls, so where the
+    annotation is absent (non-hmer indels, old callsets) the counts are 0, and fractions without leaning reads
+    are FRAC_MISSING (-1).
+
+    Parameters
+    ----------
+    df : pd.DataFrame
+        Dataframe with columns x_hib_down, x_hib_up (tuples of (REF, ALT) after the multiallelic split)
+        and x_ic. Missing columns give missing-value features.
+
+    Returns
+    -------
+    pd.DataFrame
+        Columns HMER_INDEL_BIAS_FEATURES
+    """
+    nan_col = pd.Series([np.nan] * len(df), index=df.index)
+    down = np.array([_allele_pair(x) for x in df.get("x_hib_down", nan_col)], dtype=float).reshape(-1, 2)
+    up = np.array([_allele_pair(x) for x in df.get("x_hib_up", nan_col)], dtype=float).reshape(-1, 2)
+    ins = np.array([(x[0] if isinstance(x, tuple) else x) == "ins" for x in df.get("x_ic", nan_col)], dtype=bool)
+    down = np.nan_to_num(down, nan=0.0)
+    up = np.nan_to_num(up, nan=0.0)
+    ref_toward = np.where(ins, up[:, 0], down[:, 0])
+    ref_away = np.where(ins, down[:, 0], up[:, 0])
+    alt_toward = np.where(ins, down[:, 1], up[:, 1])
+    alt_away = np.where(ins, up[:, 1], down[:, 1])
+    with np.errstate(divide="ignore", invalid="ignore"):
+        ref_frac = np.where(ref_toward + ref_away > 0, ref_toward / (ref_toward + ref_away), FRAC_MISSING)
+        alt_frac = np.where(alt_toward + alt_away > 0, alt_toward / (alt_toward + alt_away), FRAC_MISSING)
+    return pd.DataFrame(
+        np.column_stack([ref_toward, ref_away, alt_toward, alt_away, ref_frac, alt_frac]),
+        index=df.index,
+        columns=HMER_INDEL_BIAS_FEATURES,
+    )
+
+
 INS_DEL_ENCODE = {"ins": -1, "del": 1, "NA": 0}
 
 
@@ -405,9 +470,15 @@ def modify_features_based_on_vcf_type(  # noqa C901
                 ("mq0c", tuple_encode_doublet_df_transformer, "mq0c"),
                 ("scl", tuple_encode_doublet_df_transformer, "scl"),
                 ("scr", tuple_encode_doublet_df_transformer, "scr"),
+                (
+                    "x_hib",
+                    preprocessing.FunctionTransformer(hmer_indel_bias_features),
+                    select_hmer_indel_bias_columns,
+                ),
             ]
         )
-        features = [x[0] for x in transform_list]
+        # x_hib is computed from several columns: list the input columns instead of the transform name
+        features = [x[0] for x in transform_list if x[0] != "x_hib"] + ["x_hib_down", "x_hib_up"]
     elif vtype == VcfType.JOINT:
         pass
     elif vtype == VcfType.CNV:
