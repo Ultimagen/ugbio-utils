@@ -50,14 +50,13 @@ def test_r_round(x, expected):
     assert link.r_round(x, 5) == expected
 
 
-def test_contig_codes_quirk():
-    """R quirk: gsub("\\\\D", "", seqnames) merges factor levels; chrX, chrY and chrM share code 23."""
-    contigs = [f"chr{i}" for i in range(1, 23)] + ["chrX", "chrY", "chrM", "chr1_KI270706v1_random", "chrUn_x"]
-    codes = link.contig_codes(contigs)
-    assert codes["chr9"] == "9"
-    assert codes["chr22"] == "22"
-    assert codes["chrX"] == codes["chrY"] == codes["chrM"] == codes["chrUn_x"] == "23"
-    assert codes["chr1_KI270706v1_random"] == "24"
+def test_joined_single_breakends_name_the_contig():
+    """Fixed R quirk: R writes chr23 for chrX, chrY and chrM in the joined ALT; the contig name is written."""
+    recs = [_rec(f"chrX {p} {i} A A. 500 PASS SVTYPE=BND") for p, i in ((1000, "a"), (1040, "b"))]
+    header = Header.from_lines([*HEADER.lines, '##INFO=<ID=EVENT,Number=1,Type=String,Description="x">'], "#CHROM")
+    link.Linker(header, recs, None)._join_linked_breakends(recs, {"a": "bebeins1", "b": "bebeins1"})  # noqa: SLF001
+    assert [r.alt for r in recs] == ["A.NNNNNNNNNNA.[chrX:1040[", "]chrX:1000]A.NNNNNNNNNNA."]
+    assert [(r.info["MATEID"], r.info["EVENT"]) for r in recs] == [("b", "bebeins1"), ("a", "bebeins1")]
 
 
 def test_edit_distance_and_cigar_width():

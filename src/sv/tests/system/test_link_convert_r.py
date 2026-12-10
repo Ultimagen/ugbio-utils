@@ -34,6 +34,15 @@ def reference(tmp_path):
     return ref
 
 
+def _fix_joined_alt(record: str) -> str:
+    """R golden -> sv_link output: the joined ALT of two linked single breakends names the contig (fixed R quirk:
+    R writes chr23 for chrX and chrY)."""
+    cols = record.split("\t")
+    if "NNNNNNNNNN" in cols[4]:
+        cols[4] = re.sub(r"([\[\]])chr\d+:", lambda m: f"{m.group(1)}{cols[0]}:", cols[4])
+    return "\t".join(cols)
+
+
 def test_sv_link_matches_r(tmp_path, reference):
     out = tmp_path / "linked.vcf"
     link.main(
@@ -51,7 +60,8 @@ def test_sv_link_matches_r(tmp_path, reference):
     header, records = _lines(Path(f"{out}.bgz"))
     r_header, r_records = _lines(RES / "r_linked.vcf.gz")
     assert len(records) == len(r_records) == 841
-    assert records == r_records
+    assert records == [_fix_joined_alt(r) for r in r_records]
+    assert sum(r != _fix_joined_alt(r) for r in r_records) > 0
     assert header == r_header
     assert Path(f"{out}.bgz.tbi").exists()
 
@@ -64,7 +74,7 @@ def test_sv_link_fixture_covers_link_types_and_quirks():
         for lb in m.group(1).split(",") if m else []:
             kinds.add("asm" if "/" in lb else re.sub(r"\d+$", "", lb))
     assert kinds == {"asm", "bebeins", "bpbeins", "dsb", "eqv"}
-    # joined single breakends; chrX and chrY are written as "chr23" (R factor-code quirk, see contig_codes)
+    # joined single breakends; R writes chrX and chrY as "chr23" (fixed in sv_link, see _fix_joined_alt)
     joined = [r.split("\t") for r in r_records if "NNNNNNNNNN" in r.split("\t")[4]]
     assert {r[0] for r in joined} == {"chr21", "chrX", "chrY"}
     assert all("chr23:" in r[4] for r in joined if r[0] in ("chrX", "chrY"))

@@ -13,9 +13,12 @@ Port of ``link_breakpoints.R --fulloutput`` and the parts of libgridss.R it runs
    summed QUAL and the union of their filters.
 
 The output is the R output (see ``vcf_text``). Known R quirks are reproduced on purpose and marked "R quirk";
-fixing them changes the output and is a separate decision. Transitive linking is not ported: with the arguments
-link_breakpoints.R uses, a path can only start at an imprecise breakpoint and only pass through precise ones, and
-its first hop must be both, so ``transitive_breakpoints`` always returns no calls.
+fixing them changes the output and is a separate decision. Fixed so far: the joined ALT of two linked single
+breakends names the contig (R writes chr23 for chrX, chrY and chrM).
+
+Transitive linking is not ported: with the arguments link_breakpoints.R uses, a path can only start at an imprecise
+breakpoint and only pass through precise ones, and its first hop must be both, so ``transitive_breakpoints`` always
+returns no calls.
 """
 
 from __future__ import annotations
@@ -119,21 +122,6 @@ def r_round(x: float, digits: int) -> float:
     xd, xu = i10 / pow10, math.ceil(x10) / pow10
     du, dd = xu - x, x - xd
     return sign * (xu if du < dd or (du == dd and i10 % 2 == 1) else xd)
-
-
-def contig_codes(contigs: list[str]) -> dict[str, str]:
-    """R quirk: ``as.numeric(gsub("\\\\D", "", seqnames(vcf)))`` gives factor codes, not chromosome numbers.
-
-    ``gsub`` on the seqnames factor rewrites its levels (the header contigs) and merges equal ones in order of first
-    appearance, so chr1..chr22 keep their number, chrX, chrY and chrM all become 23 (level ""), and e.g.
-    chr1_KI270706v1_random becomes a new level.
-    """
-    levels: dict[str, int] = {}
-    codes = {}
-    for contig in contigs:
-        key = re.sub(r"\D", "", contig)
-        codes[contig] = str(levels.setdefault(key, len(levels) + 1))
-    return codes
 
 
 def cigar_reference_width(cigar: str | None) -> int | None:
@@ -566,29 +554,24 @@ class Linker:
 
     def _join_linked_breakends(self, records: list[Record], local: dict[str, str]) -> None:
         """A pair of single breakends linked together becomes one breakpoint."""
-        if self.reference is None:
-            raise ValueError("--ref is required")  # R reads seqinfo(refgenome) here
-        with_chr = self.reference.references[0].startswith("chr")
         linked = [rec for rec in records if rec.mate_id is None and local.get(rec.id, "") != ""]
         first = [local[rec.id].split(",", 1)[0] for rec in linked]
-        codes = contig_codes(self.header.contigs)
-        chrom_num = [codes.get(rec.chrom, "") for rec in linked]
         alts = [rec.alt for rec in linked]
         mate: list[str | None] = [None] * len(linked)
         groups: dict[str, list[int]] = defaultdict(list)
         for k, lb in enumerate(first):
             groups[lb].append(k)
-        prefix = "chr" if with_chr else ""
         for idx in groups.values():
             if len(idx) != 2:  # noqa: PLR2004
                 continue
             a, b = idx
             mate[a], mate[b] = linked[b].id, linked[a].id
-            if chrom_num[a] == "" or chrom_num[a] != chrom_num[b]:
-                raise ValueError(f"linked breakends {linked[a].id} and {linked[b].id}: R stopifnot(chr) fails here")
-            ca, cb = chrom_num[a], chrom_num[b]
-            alts[a] = f"{linked[a].alt}{INS_JOIN}{linked[b].alt}[{prefix}{cb}:{linked[b].pos}["
-            alts[b] = f"]{prefix}{ca}:{linked[a].pos}]{linked[a].alt}{INS_JOIN}{linked[b].alt}"
+            if linked[a].chrom != linked[b].chrom:
+                raise ValueError(f"linked breakends {linked[a].id} and {linked[b].id} are on different chromosomes")
+            # The R script writes a number made from the contig name here (chrX, chrY and chrM all become chr23);
+            # the contig name is written instead (approved by Maya, 2026-12-10).
+            alts[a] = f"{linked[a].alt}{INS_JOIN}{linked[b].alt}[{linked[b].chrom}:{linked[b].pos}["
+            alts[b] = f"]{linked[a].chrom}:{linked[a].pos}]{linked[a].alt}{INS_JOIN}{linked[b].alt}"
         for k, rec in enumerate(linked):
             rec.alt = alts[k]
             if mate[k] is None:

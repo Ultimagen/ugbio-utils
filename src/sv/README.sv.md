@@ -59,8 +59,8 @@ sv_convert --input_vcf sample_linked.vcf.bgz --output_vcf sample.vcf --reference
 
 `sv_link` and `sv_convert` take the arguments of the R scripts and write the same `<output>.bgz` + `.tbi`. Their
 output is identical to the R output (records and header), including the known R quirks, which are kept on purpose
-and marked "R quirk" in the code (for example, chrX/chrY are written as `chr23` in the ALT of joined single
-breakends). They need no R or Bioconductor and run in seconds to a few minutes on a WGS sample.
+and marked "R quirk" in the code. One quirk is fixed: in the ALT of two joined single breakends `sv_link` writes the
+contig name, where R writes a number made from it (`chr23` for chrX, chrY and chrM). They need no R or Bioconductor and run in seconds to a few minutes on a WGS sample.
 
 ## Output fields
 
