@@ -121,7 +121,16 @@ class FlowBasedAlignmentFile(pysam.AlignmentFile):
         FlowBasedIteratorColumn
             Iterator of FlowBasedPileupColumn objects
         """
+        # ignore_overlaps=False: pysam's overlap resolution rewrites QUAL of one of two overlapping mates
+        # in place, which would break decoding of the sparse tp:Z tag (it depends on the original QUAL).
         pup = super().pileup(
-            contig, start, end, truncate=True, min_base_quality=0, flag_filter=3844, min_mapping_quality=mq
+            contig,
+            start,
+            end,
+            truncate=True,
+            min_base_quality=0,
+            flag_filter=3844,
+            min_mapping_quality=mq,
+            ignore_overlaps=False,
         )
         return FlowBasedIteratorColumn(pup)

@@ -129,14 +129,17 @@ def generate_key_from_sequence(
 def decode_tp_tag(sam_record: pysam.AlignedSegment) -> np.ndarray:
     """Decode the tp tag of a record to a dense per-base int array (values -1, 0, +1).
 
-    Supports the old format (tp:B:c, one value per base) and the new sparse format
-    (tp:Z holding only '+'/'-', zeros implied for bases whose QUAL equals the ``mq``
-    declared on the read's @RG header line; absent tag means all zeros).
+    Supports the old format (tp:B:c, one value per base, no mq needed) and the sparse format
+    (tp:Z). In the sparse format every base whose QUAL (phred) is below ``mq`` - an integer
+    declared on the @HD header line (``@HD ... mq:31``) - consumes the next tp character:
+    '+' -> +1, '-' -> -1, '0' (NaN) -> 0. Bases with QUAL >= mq are 0 and consume no character.
+    An absent tp tag means all zeros (the @HD mq is still required).
 
     Raises
     ------
     ValueError
-        If the sparse tp is malformed, has a length mismatch with the QUAL, or mq is missing.
+        If the sparse tp has a wrong number of characters (too short or leftover), contains a
+        character other than '+', '-', '0', or the file has no (valid) @HD mq.
     """
     tp = sam_record.get_tag("tp") if sam_record.has_tag("tp") else None
     if tp is not None and not isinstance(tp, str):
@@ -144,39 +147,36 @@ def decode_tp_tag(sam_record: pysam.AlignedSegment) -> np.ndarray:
 
     quals = sam_record.query_qualities
     n = len(quals) if quals is not None else 0
-    mq = _get_read_group_mq(sam_record)
+    mq = _get_header_mq(sam_record)
     if mq is None:
-        raise ValueError(f"{sam_record.query_name}: sparse/missing tp requires @RG mq, which was not found")
-    if len(mq) != 1:
-        raise ValueError(f"{sam_record.query_name}: invalid @RG mq '{mq}'")
-    mq_val = ord(mq) - 33
+        raise ValueError(f"{sam_record.query_name}: sparse/missing tp requires @HD mq, which was not found")
     tp = tp or ""
-    bad = set(tp) - {"+", "-"}
+    bad = set(tp) - {"+", "-", "0"}
     if bad:
         raise ValueError(f"{sam_record.query_name}: invalid characters in tp: {sorted(bad)}")
     dense = np.zeros(n, dtype=int)
-    if n == 0:
-        non_max = np.zeros(0, dtype=bool)
-    else:
-        non_max = np.asarray(quals, dtype=int) != mq_val
-    if int(non_max.sum()) != len(tp):
+    below = np.asarray(quals, dtype=int) < mq if n else np.zeros(0, dtype=bool)
+    if int(below.sum()) != len(tp):
         raise ValueError(
-            f"{sam_record.query_name}: tp length {len(tp)} != number of bases with QUAL != mq ({int(non_max.sum())})"
+            f"{sam_record.query_name}: tp length {len(tp)} != number of bases with QUAL < mq={mq} ({int(below.sum())})"
         )
     if len(tp):
-        dense[non_max] = np.where(np.frombuffer(tp.encode("ascii"), dtype=np.uint8) == ord("+"), 1, -1)
+        chars = np.frombuffer(tp.encode("ascii"), dtype=np.uint8)
+        dense[below] = np.where(chars == ord("+"), 1, np.where(chars == ord("-"), -1, 0))
     return dense
 
 
-def _get_read_group_mq(sam_record: pysam.AlignedSegment) -> str | None:
-    """Return the mq value of the @RG line of the record's read group, or None"""
-    if not sam_record.has_tag("RG") or sam_record.header is None:
+def _get_header_mq(sam_record: pysam.AlignedSegment) -> int | None:
+    """Return the integer mq value of the @HD header line (file level), or None if absent"""
+    if sam_record.header is None:
         return None
-    rgid = sam_record.get_tag("RG")
-    for rg in sam_record.header.to_dict().get("RG", []):
-        if rg.get("ID") == rgid:
-            return rg.get("mq")
-    return None
+    mq = sam_record.header.to_dict().get("HD", {}).get("mq")
+    if mq is None:
+        return None
+    try:
+        return int(mq)
+    except (TypeError, ValueError) as err:
+        raise ValueError(f"{sam_record.query_name}: invalid @HD mq '{mq}'") from err
 
 
 class SupportedFormats(Enum):
