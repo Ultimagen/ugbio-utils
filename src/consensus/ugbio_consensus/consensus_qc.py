@@ -548,9 +548,7 @@ class Analysis:
                     need.add((n[:-1], n.endswith("1")))
 
         # raw reads
-        mols = collections.defaultdict(
-            lambda: {"tmpl": collections.defaultdict(set), "slots": collections.Counter(), "start": 1 << 40, "end": 0}
-        )
+        mols = collections.defaultdict(lambda: {"slots": collections.Counter(), "start": 1 << 40, "end": 0})
         raw_by_key = {}
         raw_sample = []
         thr = int(a.raw_sample * 1000)
@@ -561,7 +559,6 @@ class Analysis:
                 continue
             cs, po = aln.get_tag("CS"), aln.get_tag("po") if aln.has_tag("po") else "?"
             m = mols[cs]
-            m["tmpl"][po].add(aln.query_name)
             m["slots"][f"{po}-{'R' if aln.is_reverse else 'F'}"] += 1
             m["start"] = min(m["start"], aln.reference_start)
             m["end"] = max(m["end"], aln.reference_end)
@@ -609,7 +606,8 @@ class Analysis:
         # 1. representations
         for cs in core:
             m = mols[cs]
-            n1, n2 = len(m["tmpl"].get("F1R2", ())), len(m["tmpl"].get("F2R1", ()))
+            # raw reads per strand, in the orientation with the most reads (what one consensus read can fuse)
+            n1, n2 = (max(m["slots"].get(f"{st}-F", 0), m["slots"].get(f"{st}-R", 0)) for st in ("F1R2", "F2R1"))
             reads = cons_by_mol.get(cs, [])
             slots = collections.Counter(r.slot for r, _ in reads)
             names = {}
@@ -621,8 +619,8 @@ class Analysis:
             self.mol_rows.append(
                 {
                     "family": self.mol_fam[cs],
-                    "templates_F1R2": n1,
-                    "templates_F2R1": n2,
+                    "raw_reads_F1R2": n1,
+                    "raw_reads_F2R1": n2,
                     "raw_slots": sum(1 for s in SLOTS if m["slots"].get(s)),
                     "cons_reads": len(reads),
                     "cons_slots": sum(1 for s in SLOTS if slots.get(s)),
@@ -862,7 +860,7 @@ def disc_table(rows, by):
                 "indel Q",
             ]
         ]
-        .rename(columns={"mism": "mismatches", "indel": "indels"})
+        .rename(columns={"pairs": "read pairs compared", "mism": "mismatches", "indel": "indels"})
         .reset_index()
     )
 
@@ -1034,11 +1032,11 @@ def qc_sections(an, args, numbers=QC_NUMBERS):  # noqa: C901, PLR0915
         return ["no consensus", "simplex", "duplex"][n]
 
     def strand_input(n):
-        return "absent" if n == 0 else "1 pair" if n == 1 else "2+ pairs"
+        return "absent" if n == 0 else "1 read" if n == 1 else "2+ reads"
 
     def raw_input(r):
         a, b = sorted(
-            [strand_input(r.templates_F1R2), strand_input(r.templates_F2R1)], key=["2+ pairs", "1 pair", "absent"].index
+            [strand_input(r.raw_reads_F1R2), strand_input(r.raw_reads_F2R1)], key=["2+ reads", "1 read", "absent"].index
         )
         if a == "absent":
             return "no raw reads found"
@@ -1048,11 +1046,11 @@ def qc_sections(an, args, numbers=QC_NUMBERS):  # noqa: C901, PLR0915
 
     corder = ["duplex", "simplex", "no consensus"]
     rorder = [
-        "both strands: 2+ pairs + 2+ pairs",
-        "both strands: 2+ pairs + 1 pair",
-        "both strands: 1 pair + 1 pair",
-        "one strand: 2+ pairs",
-        "one strand: 1 pair",
+        "both strands: 2+ reads + 2+ reads",
+        "both strands: 2+ reads + 1 read",
+        "both strands: 1 read + 1 read",
+        "one strand: 2+ reads",
+        "one strand: 1 read",
         "no raw reads found",
     ]
     mol["consensus class"] = pd.Categorical(mol.apply(cons_class, axis=1), corder)
@@ -1067,18 +1065,21 @@ def qc_sections(an, args, numbers=QC_NUMBERS):  # noqa: C901, PLR0915
 
     s = [
         f'<section id="s{n1}"><h2>{n1}. Representations of a molecule</h2>',
-        '<div class="note"><b>Terms.</b> A <b>molecule</b> is one original DNA fragment (CS tag). It has two '
-        "<b>strands</b> (po tag F1R2 / F2R1), and each strand is sequenced as <b>raw read pairs</b> (one pair = one "
-        "qname = two raw reads, R1 and R2; PCR copies give several pairs per strand). The consensus tool collapses "
-        "the raw read pairs of a strand into one <b>consensus pair</b>: a forward and a reverse consensus read. So "
+        '<div class="note"><b>Counting unit: reads.</b> Every count in this report is in reads, raw or consensus '
+        "(a read pair = 2 reads, R1 and R2); pairs are named only where two reads are compared.<br>"
+        "<b>Terms.</b> A <b>molecule</b> is one original DNA fragment (CS tag). It has two "
+        "<b>strands</b> (po tag F1R2 / F2R1); each strand is sequenced as raw read pairs, i.e. forward and reverse "
+        "raw reads (PCR copies give several of each). The consensus tool fuses the forward raw reads of a strand "
+        "into a forward consensus read and the reverse ones into a reverse consensus read. So "
         "a molecule has four possible <b>representations</b> (F1R2 or F2R1 &times; forward or reverse read).<br>"
         f"<b>Classes</b> (from the consensus output, as in sections {n2}-{n4}): <b>duplex</b> = consensus reads "
         "on both "
         "strands, expected 4 representations; <b>simplex</b> = consensus reads on one strand only, expected 2. "
-        "Each representation is counted once, even if several consensus reads have it. A strand "
-        "needs 2+ raw read pairs to give a consensus pair; a strand with a single raw read pair is passed through "
-        "unchanged. Some pipeline versions put such passed-through raw reads into the consensus CRAM (e.g. "
-        "duplex singletons); they have no rn tag and are left out of all sections of this report.<br>"
+        "Each representation is counted once, even if several consensus reads have it. A consensus read needs "
+        "2+ raw reads of the strand in its orientation; a lone raw read (e.g. both reads of a strand with a single "
+        "raw pair) is passed through unchanged. The tool writes passed-through reads to the singletons BAM, not "
+        "the consensus CRAM; some pipeline versions add some of them back (e.g. duplex singletons). They have no "
+        "rn tag and are left out of all sections of this report.<br>"
         "<b>Family size</b> = raw reads of the molecule: the sum of nf + nr over all its consensus reads (+1 per "
         "passed-through read), used for every by-family breakdown, for raw and consensus reads alike. Bins: "
         + ", ".join(FAM_BINS)
@@ -1093,7 +1094,7 @@ def qc_sections(an, args, numbers=QC_NUMBERS):  # noqa: C901, PLR0915
             f"{100 * an.pairing['same name'] / max(1, sum(an.pairing.values())):.1f}%",
             "consensus pairs whose mates have the same name",
         ),
-        kpi(f"{an.passed_through:,}", "passed-through raw reads in the consensus CRAM (excluded)"),
+        kpi(f"{an.passed_through:,}", "passed-through raw reads inside the consensus CRAM (excluded)"),
         "</div>",
     ]
     tab = pd.crosstab(withc["consensus class"], withc["cons_slots"]).loc[["duplex", "simplex"]]
@@ -1141,11 +1142,13 @@ def qc_sections(an, args, numbers=QC_NUMBERS):  # noqa: C901, PLR0915
     # why: raw input vs consensus class
     s.append(
         "<h3>Why a molecule is simplex, duplex or has no consensus: raw input vs consensus class</h3>"
-        '<div class="note">Raw read pairs per strand in the raw BAM (mark_duplicates_mi_bam). For example '
-        '"both strands: 2+ pairs + 1 pair" is a molecule seen on both strands, but one strand has a single raw '
-        "read pair, so it can only become simplex. Molecules with a single raw read pair in total are the "
-        "singletons. <b>No consensus</b> although a strand has 2+ raw read pairs means the consensus tool split "
-        "the pairs into single-pair clusters (flow-space distance to the original read above "
+        '<div class="note">Raw reads per strand in the raw BAM (mark_duplicates_mi_bam), in the strand\'s '
+        "orientation (forward or reverse) with the most reads: <b>1 read</b> = nothing to fuse (e.g. a strand "
+        "with one raw pair: 1 forward + 1 reverse read), <b>2+ reads</b> = a consensus read is possible. For "
+        'example "both strands: 2+ reads + 1 read" is a molecule seen on both strands, but one strand cannot be '
+        "fused, so it can only become simplex. Molecules with 1 read per strand orientation everywhere are the "
+        "singletons. <b>No consensus</b> although a strand has 2+ reads means the consensus tool split "
+        "them into single-read clusters (flow-space distance to the original read above "
         "--error-rate-threshold, 0.2 by default), so all of them were passed through. <b>No raw reads found</b>: "
         "the raw reads of the consensus molecule are not aligned within the analysed window.</div>"
     )
@@ -1186,13 +1189,13 @@ def qc_sections(an, args, numbers=QC_NUMBERS):  # noqa: C901, PLR0915
 
     strands = pd.concat(
         [
-            pd.DataFrame({"pairs": mol.templates_F1R2, "orientations": nrep("F1R2")}),
-            pd.DataFrame({"pairs": mol.templates_F2R1, "orientations": nrep("F2R1")}),
+            pd.DataFrame({"reads": mol.raw_reads_F1R2, "orientations": nrep("F1R2")}),
+            pd.DataFrame({"reads": mol.raw_reads_F2R1, "orientations": nrep("F2R1")}),
         ]
     )
-    strands = strands[strands.pairs > 0]
-    strands["pairs"] = strands.pairs.clip(upper=10)
-    st = pd.crosstab(strands.pairs, strands.orientations).reindex(columns=[0, 1, 2], fill_value=0)
+    strands = strands[strands.reads > 0]
+    strands["reads"] = strands.reads.clip(upper=10)
+    st = pd.crosstab(strands.reads, strands.orientations).reindex(columns=[0, 1, 2], fill_value=0)
     stp = st.div(st.sum(axis=1), axis=0) * 100
     fig = go.Figure(
         go.Heatmap(
@@ -1203,13 +1206,13 @@ def qc_sections(an, args, numbers=QC_NUMBERS):  # noqa: C901, PLR0915
             text=[[f"{v:.1f}%" for v in row] for row in stp.to_numpy()],
             texttemplate="%{text}",
             customdata=st.values,
-            hovertemplate="raw read pairs %{y}, orientations %{x}: %{z:.2f}% (%{customdata:,})<extra></extra>",
+            hovertemplate="raw reads %{y}, orientations %{x}: %{z:.2f}% (%{customdata:,})<extra></extra>",
         )
     )
     fig.update_layout(
-        title="Per strand: raw read pairs vs representations (expected: 1 pair → 0, 2+ pairs → 2)",
+        title="Per strand: raw reads vs representations (expected: 1 read → 0, 2+ reads → 1-2)",
         xaxis_title="representations (F / R) of the strand",
-        yaxis_title="raw read pairs on the strand",
+        yaxis_title="raw reads (orientation with the most)",
         height=460,
         width=700,
     )
@@ -1230,7 +1233,7 @@ def qc_sections(an, args, numbers=QC_NUMBERS):  # noqa: C901, PLR0915
         f"{' (' + html.escape(args.known_sites) + ')' if args.known_sites else ''} "
         f"and {an.masked['recurrent']:,} events seen in {args.min_molecules}+ molecules and in "
         f"{100 * args.min_vaf:.0f}%+ of the molecules covering them. Raw reads: a {100 * args.raw_sample:.1f}% "
-        "sample of read pairs.</div>",
+        "sample of the raw reads (both reads of a pair together).</div>",
     ]
     c = allr[allr.source == "consensus"].iloc[0]
     rr = allr[allr.source == "raw"]

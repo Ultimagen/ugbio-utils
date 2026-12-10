@@ -189,7 +189,7 @@ tag (a read without `CS` is its own molecule) and classifies each molecule:
 |----------|-----------|
 | **duplex** | consensus reads on both strands (a read with `nf > 0` and `nr > 0`, or `dx:i:1`) |
 | **simplex** | all its consensus reads are from one strand |
-| **passed_through** | only raw reads passed through without a consensus (no `rn` tag) |
+| **passed_through** | only raw reads passed through without a consensus (no `rn` tag); the tool writes these to the singletons BAM, so only the ones the pipeline adds back (e.g. duplex singletons) are in the consensus CRAM |
 
 **Family size** = raw reads of the molecule = the sum of `nf + nr` over all its
 consensus reads, +1 per passed-through read. A molecule is counted once, when any
@@ -237,11 +237,16 @@ All inputs are **local files** — the report does no S3/DB access.
 
 Report layout:
 
+All counts are in **reads** (raw or consensus; a read pair = 2 reads), never pairs, except
+where the two reads of a pair are compared (mates section: "read pairs compared").
+
 1. **Run summary** — per scanned sample: analysis regions (Mbp scanned), duplex rate
-   (duplex / all molecules), average family size of simplex and duplex molecules, total raw
+   (duplex / molecules in the consensus CRAM), average family size of simplex and duplex molecules, total raw
    reads (the consensus tool's input from its log: with `mark_duplicates_mi_targets_bed` only the
-   reads on the padded targets reach the tool), consensus reads (sorter, consensus CRAM), duplex
-   and simplex depth (mean molecules per base), % reads aligned; then the simplex vs duplex
+   reads on the padded targets reach the tool), raw reads passed through unfused (the tool's
+   `unhandled` counter; written to the singletons BAM, not the consensus CRAM), consensus reads
+   (sorter, consensus CRAM), duplex and simplex depth (mean molecules per base), % consensus reads
+   aligned; then the simplex vs duplex
    family-size and molecule-depth (binned to ~40 bars) histograms.
 2. -5. (with `--raw`) representations, error rates, mates, duplex.
 6. **Per-sample metrics and consensus tool performance** tables, with the metric sources
@@ -306,7 +311,9 @@ chromosome). It reads the consensus CRAM and the raw reads with `CS` families
 (`mark_duplicates_mi` output) and writes an interactive HTML report plus a JSON
 summary (`<out>.json`):
 
-1. representations of a molecule (F1R2/F2R1 × forward/reverse) in the raw reads and the consensus;
+1. representations of a molecule (F1R2/F2R1 × forward/reverse) in the raw reads and the consensus,
+   by raw reads per strand (in its orientation with the most reads: 1 read = nothing to fuse, 2+ reads =
+   a consensus read is possible);
 2. mismatch / indel rates (% and Phred Q) of the consensus and of a sample of the raw reads, by family size and position,
    and the hmer quality calibration: reported hmer quality (min base quality over the hmer) vs the
    measured indel error rate, by family size, raw reads vs consensus;

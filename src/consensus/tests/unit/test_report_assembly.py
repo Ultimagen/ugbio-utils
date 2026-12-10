@@ -106,6 +106,7 @@ def test_run_summary_kpis_and_histograms(metrics_df):
             "consensus_total_reads": 1234567,
             "PF_Barcode_reads": 45678,
             "PCT_PF_Reads_aligned": 99.5,
+            "consensus_unhandled": 2345,
             "duplex_scan_bp": 2_500_000,
         }
     )
@@ -113,7 +114,7 @@ def test_run_summary_kpis_and_histograms(metrics_df):
         "S1": {"family_size": {dup: {4: 10, 6: 15}, sim: {2: 70}}, "depth": {dup: {0: 5, 3: 95}, sim: {8: 100}}}
     }
     page = consensus_report._run_summary_html(one)
-    for value in ("2.5", "25.0%", "13.0", "6.0", "1,234,567", "45,678", "3.2x", "8.0x", "99.50%"):
+    for value in ("2.5", "25.0%", "13.0", "6.0", "1,234,567", "2,345", "45,678", "3.2x", "8.0x", "99.50%"):
         assert f"<b>{value}</b>" in page
     assert "Family size (raw reads of the molecule)" in page
     assert "Molecule depth over the scanned regions" in page

@@ -130,8 +130,13 @@ _METRIC_LABELS = {
     "PF_Barcode_reads": "PF_Barcode_reads (sorter: all reads of the file)",
     "Mismatch_Rate": "Mismatch_Rate (sorter, %: all reads, no germline mask)",
     "Indel_Rate": "Indel_Rate (sorter, %: all reads, no germline mask)",
-    "consensus_duplex_consensus": "duplex_consensus (always 0: consensus is per strand, see dx)",
-    "consensus_single_strand_consensus": "single_strand_consensus (per-strand consensus reads)",
+    # consensus tool table (its rows drop the consensus_ prefix)
+    "duplex_consensus": "duplex_consensus (always 0: consensus is per strand, see dx)",
+    "single_strand_consensus": "single_strand_consensus (per-strand consensus reads)",
+    "total_reads": "total_reads (raw reads into the tool)",
+    "dup_set_members": "dup_set_members (raw reads fused into consensus reads)",
+    "unhandled": "unhandled (raw reads passed through unfused, to the singletons BAM)",
+    "passed_through_n_molecules": "passed_through_n_molecules (in the consensus CRAM)",
     "duplex_scan_reads": "duplex_scan_reads (reads read by the scan)",
     "duplex_scan_bp": "duplex_scan_bp (scanned region size)",
 }
@@ -622,7 +627,8 @@ def _build_table_html(df: pd.DataFrame, title: str) -> str:
 def _sources_note(error_section: int | None) -> str:
     masked = f"the masked rates of section {error_section}" if error_section else "germline-masked rates"
     return (
-        "<div class='note'><b>Sources.</b> Sorter metrics (PF_Barcode_reads, Mismatch_Rate, Indel_Rate, "
+        "<div class='note'><b>Counting unit: reads</b> (raw or consensus; a read pair = 2 reads). "
+        "<b>Sources.</b> Sorter metrics (PF_Barcode_reads, Mismatch_Rate, Indel_Rate, "
         "PCT_duplicates, coverage) cover <b>every read of the file</b>, all contigs, without a germline mask - so "
         f"their error rates are higher than {masked}. The duplex columns come from a scan of the consensus CRAM over "
         "the scanned regions (duplex_scan_bp): reads are grouped into <b>molecules</b> by their <code>CS</code> tag; "
@@ -630,7 +636,9 @@ def _sources_note(error_section: int | None) -> str:
         "consensus reads on both strands (a read with both <code>nf:i</code> and <code>nr:i</code> &gt; 0, or marked "
         "<code>dx:i:1</code>), <b>simplex</b> when all its consensus reads are from one strand, "
         "<b>passed_through</b> when it has only raw reads passed through without a consensus (no <code>rn</code> "
-        "tag). <b>Family size</b> = raw reads of the molecule = the sum of <code>nf + nr</code> over all its "
+        "tag; the tool writes passed-through reads to the singletons BAM, so these are only the ones the pipeline "
+        "adds back, e.g. duplex singletons; the consensus-tool <i>unhandled</i> counter has them all). "
+        "<b>Family size</b> = raw reads of the molecule = the sum of <code>nf + nr</code> over all its "
         "consensus reads (+1 per passed-through read); <i>_n_reads</i> counts all reads of the counted molecules, "
         "<i>_coverage</i> their aligned bases inside the regions per region base, and <i>_mean_depth</i> / "
         "<i>_median_depth</i> the number of molecules covering a region base (a molecule counts once per base, "
@@ -667,15 +675,18 @@ def _run_summary_html(df: pd.DataFrame) -> str:
             consensus_qc.kpi(region_mb, "analysis regions (Mbp)"),
             consensus_qc.kpi(
                 f"{100 * r[f'{dup}_n_molecules'] / molecules:.1f}%" if molecules else "-",
-                "duplex rate (duplex / all molecules)",
+                "duplex rate (duplex / molecules in the consensus CRAM)",
             ),
             consensus_qc.kpi(_num(r.get(f"{sim}_avg_family_size"), ".1f"), "average family size - simplex"),
             consensus_qc.kpi(_num(r.get(f"{dup}_avg_family_size"), ".1f"), "average family size - duplex"),
             consensus_qc.kpi(_num(total_reads, ",.0f"), reads_label),
+            consensus_qc.kpi(
+                _num(r.get("consensus_unhandled"), ",.0f"), "raw reads passed through unfused (to the singletons BAM)"
+            ),
             consensus_qc.kpi(_num(r.get("PF_Barcode_reads"), ",.0f"), "consensus reads (consensus CRAM)"),
             consensus_qc.kpi(_num(r.get(f"{dup}_mean_depth"), ",.1f") + "x", "duplex depth (molecules per base)"),
             consensus_qc.kpi(_num(r.get(f"{sim}_mean_depth"), ",.1f") + "x", "simplex depth (molecules per base)"),
-            consensus_qc.kpi(_num(aligned, ".2f") + "%", "reads aligned"),
+            consensus_qc.kpi(_num(aligned, ".2f") + "%", "consensus reads aligned"),
         ]
         block = []
         if len(scanned) > 1:
@@ -709,10 +720,14 @@ def _run_summary_html(df: pd.DataFrame) -> str:
     if not blocks:
         return '<div class="note">No sample has a consensus CRAM: no duplex scan to summarise.</div>'
     note = (
-        '<div class="note">Molecules are grouped by their <code>CS</code> tag over the scanned regions; '
-        "<b>family size</b> = raw reads of the molecule (sum of <code>nf + nr</code> over its consensus reads); "
-        "<b>depth</b> = molecules of the class covering a region base, each molecule counted once per base. "
-        "All molecules = duplex + simplex + passed-through (raw reads without a consensus).</div>"
+        '<div class="note"><b>Counting unit: reads</b> (raw or consensus; a read pair = 2 reads, R1 and R2). '
+        "<b>Total raw reads</b> = reads into the consensus tool (whole run) = raw reads fused into consensus reads "
+        "+ raw reads passed through unfused; the tool writes the passed-through reads to the singletons BAM, not "
+        "the consensus CRAM. The other values come from the consensus CRAM: molecules are grouped by their "
+        "<code>CS</code> tag over the analysis regions; "
+        "<b>family size</b> = raw reads of the molecule (sum of <code>nf + nr</code> over its consensus reads; a "
+        "simplex molecule has 2 consensus reads, forward and reverse, a duplex one 4); "
+        "<b>depth</b> = molecules of the class covering a region base, each molecule counted once per base.</div>"
     )
     return note + "\n".join(blocks)
 
