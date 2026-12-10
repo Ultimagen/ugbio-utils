@@ -1344,22 +1344,25 @@ def get_active_signatures(
 
 def write_filtered_signature_vcf(
     input_vcf: str,
-    loci: pd.Index,
+    df_signature_records: pd.DataFrame,
     output_vcf: str,
     filters_description: str | None = None,
 ) -> int:
     """
-    Write the records of a signature VCF whose (chrom, pos) are in ``loci`` to a bgzipped, indexed VCF.
+    Write the records of a signature VCF that are present in ``df_signature_records`` to a bgzipped, indexed VCF.
 
     The original header and records are preserved, so the output is the input signature restricted
-    to the loci that passed the in-memory MRD signature filters.
+    to the records that passed the in-memory MRD signature filters. Records are matched on
+    (chrom, pos, ref, alt) so that a filtered-out record sharing a position with a retained one is not restored.
 
     Parameters
     ----------
     input_vcf : str
-        Signature VCF that was given to the MRD analysis.
-    loci : pd.Index
-        (chrom, pos) MultiIndex of loci to keep (pos is 1-based, as read by ``read_signature``).
+        Signature VCF that was given to the MRD analysis. If it was an uncompressed ``.vcf`` that
+        ``read_signature`` compressed (and removed) while indexing, the ``.vcf.gz`` is used instead.
+    df_signature_records : pd.DataFrame
+        Retained signature records, indexed by (chrom, pos) with ``ref`` and ``alt`` columns, as produced
+        by ``read_signature`` (pos is 1-based, alt is the first ALT allele).
     output_vcf : str
         Output path, should end with ``.vcf.gz``; a tabix index is created next to it.
     filters_description : str, optional
@@ -1370,7 +1373,18 @@ def write_filtered_signature_vcf(
     int
         Number of records written.
     """
-    keep = set(zip(loci.get_level_values("chrom").astype(str), loci.get_level_values("pos").astype(int), strict=True))
+    if not os.path.isfile(input_vcf) and os.path.isfile(input_vcf + ".gz"):
+        input_vcf = input_vcf + ".gz"
+    df_keys = df_signature_records.reset_index()
+    keep = set(
+        zip(
+            df_keys["chrom"].astype(str),
+            df_keys["pos"].astype(int),
+            df_keys["ref"].astype(str),
+            df_keys["alt"].astype(str),
+            strict=True,
+        )
+    )
     n_written = 0
     with pysam.VariantFile(input_vcf) as vcf_in:
         header = vcf_in.header.copy()
@@ -1378,7 +1392,7 @@ def write_filtered_signature_vcf(
             header.add_meta("ugbio_mrd_signature_filters", filters_description)
         with pysam.VariantFile(output_vcf, "wz", header=header) as vcf_out:
             for rec in vcf_in:
-                if (rec.chrom, rec.pos) in keep:
+                if rec.alts and (rec.chrom, rec.pos, rec.ref, rec.alts[0]) in keep:
                     vcf_out.write(rec)
                     n_written += 1
     pysam.tabix_index(output_vcf, preset="vcf", force=True)

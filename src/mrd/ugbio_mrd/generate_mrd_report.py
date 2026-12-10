@@ -681,7 +681,7 @@ def generate_mrd_report(mrd_report_inputs: MrdReportInputs) -> tuple[Path, Path]
         )
         n_final = mrd.write_filtered_signature_vcf(
             mrd_report_inputs.matched_signature_vcf,
-            df_final_matched.index.unique(),
+            df_final_matched,
             str(final_matched_vcf),
             filters_description=final_signature_filters,
         )
