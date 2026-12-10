@@ -75,7 +75,6 @@ from pathlib import Path
 import numpy as np
 import pandas as pd
 import plotly.graph_objects as go
-import plotly.io as pio
 import pysam
 from ugbio_core.bed_utils import BedUtils
 from ugbio_core.logger import logger
@@ -110,14 +109,18 @@ DEFAULT_DUPLEX_CHROM = "chr20"
 # file is cheap and the report should count every consensus read.
 DUPLEX_CHROM_ALL = "all"
 
+# Record / DataFrame-attrs key of the per-sample histograms (kept out of the flat table).
+_HISTOGRAMS_KEY = "histograms"
+
 _CATEGORY_LABEL = {
     duplex_metrics.DUPLEX: "Duplex",
     duplex_metrics.SIMPLEX: "Simplex",
     duplex_metrics.PASSED_THROUGH: "Passed-through raw reads",
 }
+# Same colors as the read-level QC sections.
 _CATEGORY_COLOR = {
-    duplex_metrics.DUPLEX: "#2c7fb8",
-    duplex_metrics.SIMPLEX: "#f03b20",
+    duplex_metrics.DUPLEX: "#00cc96",
+    duplex_metrics.SIMPLEX: "#636efa",
     duplex_metrics.PASSED_THROUGH: "#bdbdbd",
 }
 
@@ -289,7 +292,8 @@ def analyze_sample(  # noqa: PLR0913
     Returns
     -------
     dict
-        Flat metric record for the sample (QC + duplex + coverage).
+        Flat metric record for the sample (QC + duplex + coverage). A scanned sample also has
+        ``_HISTOGRAMS_KEY``: its family-size and molecule-depth histograms per category.
     """
     logger.info("Analyzing sample %s", sample.name)
     record: dict = {"sample": sample.name}
@@ -334,9 +338,12 @@ def analyze_sample(  # noqa: PLR0913
             record[f"{category}_avg_family_size"] = per_cat.loc[category, "avg_family_size"]
             record[f"{category}_median_family_size"] = per_cat.loc[category, "median_family_size"]
             record[f"{category}_coverage"] = per_cat.loc[category, "coverage"]
+            record[f"{category}_mean_depth"] = per_cat.loc[category, "mean_depth"]
+            record[f"{category}_median_depth"] = per_cat.loc[category, "median_depth"]
             record[f"{category}_n_reads"] = per_cat.loc[category, "n_reads"]
         record["duplex_scan_reads"] = fam["n_reads_scanned"]
         record["duplex_scan_bp"] = fam["total_interval_bp"]
+        record[_HISTOGRAMS_KEY] = {"family_size": fam["family_size_hist"], "depth": fam["depth_hist"]}
     else:
         logger.info("Sample %s has no CRAM; skipping the duplex family scan", sample.name)
         for category in duplex_metrics.CATEGORIES:
@@ -344,6 +351,8 @@ def analyze_sample(  # noqa: PLR0913
             record[f"{category}_avg_family_size"] = None
             record[f"{category}_median_family_size"] = None
             record[f"{category}_coverage"] = None
+            record[f"{category}_mean_depth"] = None
+            record[f"{category}_median_depth"] = None
             record[f"{category}_n_reads"] = None
         record["duplex_scan_reads"] = None
         record["duplex_scan_bp"] = None
@@ -390,7 +399,8 @@ def build_metrics_table(  # noqa: PLR0913
     Returns
     -------
     pd.DataFrame
-        One row per sample, in the order the samples were given.
+        One row per sample, in the order the samples were given. ``df.attrs[_HISTOGRAMS_KEY]``
+        holds the family-size and molecule-depth histograms of the scanned samples.
     """
     scan_all = duplex_chrom == DUPLEX_CHROM_ALL
     targets_sorted, target_size = (None, None)
@@ -430,9 +440,12 @@ def build_metrics_table(  # noqa: PLR0913
         )
         for s in samples
     ]
+    histograms = {r["sample"]: r.pop(_HISTOGRAMS_KEY) for r in records if _HISTOGRAMS_KEY in r}
     # Keep the caller's sample order: for the input / singletons / consensus comparison
     # that order is the reading order of the table, which sorting by name would scramble.
-    return pd.DataFrame(records).reset_index(drop=True)
+    metrics = pd.DataFrame(records).reset_index(drop=True)
+    metrics.attrs[_HISTOGRAMS_KEY] = histograms
+    return metrics
 
 
 def summarize(df: pd.DataFrame) -> pd.Series:
@@ -465,96 +478,48 @@ def summarize(df: pd.DataFrame) -> pd.Series:
 # --------------------------------------------------------------------------- #
 # HTML report assembly
 # --------------------------------------------------------------------------- #
-def _bar_by_sample(df: pd.DataFrame, columns: dict[str, str], title: str, ylabel: str) -> go.Figure:
-    """Grouped bar chart: one trace per metric column, x = samples."""
+def _clip_histogram(hist: dict, quantile: float = 0.99) -> tuple[list[int], list[float], int]:
+    """Histogram bins up to the ``quantile`` of the values; the tail is summed into the last bin.
+
+    Returns ``(x, counts, cap)``; ``cap`` is the last bin (shown as "cap+").
+    """
+    items = sorted((int(k), v) for k, v in hist.items() if v)
+    if not items:
+        return [], [], 0
+    total = sum(v for _, v in items)
+    cum, cap = 0, items[-1][0]
+    for k, v in items:
+        cum += v
+        if cum >= quantile * total:
+            cap = k
+            break
+    x = [k for k, _ in items if k < cap] + [cap]
+    counts = [v for k, v in items if k < cap] + [sum(v for k, v in items if k >= cap)]
+    return x, counts, cap
+
+
+def build_histogram_figure(hists: dict, title: str, xaxis: str, yaxis: str, *, percent: bool = False) -> go.Figure:
+    """Simplex vs duplex histogram (category -> {value: count}); the top 1% tail is folded into the last bin."""
     fig = go.Figure()
-    for col, label in columns.items():
-        if col not in df.columns:
+    caps = []
+    for category in (duplex_metrics.SIMPLEX, duplex_metrics.DUPLEX):
+        x, counts, cap = _clip_histogram(hists.get(category) or {})
+        if not x:
             continue
-        color = None
-        for cat, ccolor in _CATEGORY_COLOR.items():
-            if col.startswith(cat):
-                color = ccolor
-        fig.add_bar(x=df["sample"], y=df[col], name=label, marker_color=color)
+        caps.append(cap)
+        total = sum(counts)
+        y = [100 * c / total for c in counts] if percent else counts
+        fig.add_bar(x=x, y=y, name=_CATEGORY_LABEL[category], marker_color=_CATEGORY_COLOR[category], opacity=0.75)
+    if caps:
+        title += f" (last bars include the top 1%: {' / '.join(f'{c}+' for c in caps)})"
     fig.update_layout(
         title=title,
-        yaxis_title=ylabel,
-        barmode="group",
-        template="plotly_white",
-        paper_bgcolor="white",
-        plot_bgcolor="white",
-        legend={"orientation": "h", "yanchor": "bottom", "y": -0.3},
-        height=430,
-    )
-    return fig
-
-
-def build_family_size_figure(df: pd.DataFrame) -> go.Figure:
-    """Average MI-family size per sample: duplex vs single-strand."""
-    return _bar_by_sample(
-        df,
-        {
-            f"{duplex_metrics.DUPLEX}_avg_family_size": _CATEGORY_LABEL[duplex_metrics.DUPLEX],
-            f"{duplex_metrics.SIMPLEX}_avg_family_size": _CATEGORY_LABEL[duplex_metrics.SIMPLEX],
-        },
-        "Average family size per molecule (raw reads = sum of nf + nr over the CS family)",
-        "Average family size (raw reads)",
-    )
-
-
-def build_duplex_coverage_figure(df: pd.DataFrame) -> go.Figure:
-    """Consensus-read coverage per sample: duplex vs single-strand."""
-    return _bar_by_sample(
-        df,
-        {
-            f"{duplex_metrics.DUPLEX}_coverage": _CATEGORY_LABEL[duplex_metrics.DUPLEX],
-            f"{duplex_metrics.SIMPLEX}_coverage": _CATEGORY_LABEL[duplex_metrics.SIMPLEX],
-        },
-        "Duplex coverage (consensus-read depth over scanned regions)",
-        "Coverage (x)",
-    )
-
-
-def build_coverage_figure(df: pd.DataFrame) -> go.Figure | None:
-    """Coverage per sample: genome-wide, on-target, and sorter Mean_cvg."""
-    if "genome_mean_cvg" not in df.columns or df["genome_mean_cvg"].isna().all():
-        return None
-    fig = go.Figure()
-    fig.add_bar(x=df["sample"], y=df["genome_mean_cvg"], name="Genome mean cvg", marker_color="#636363")
-    if "target_mean_cvg" in df.columns and df["target_mean_cvg"].notna().any():
-        fig.add_bar(x=df["sample"], y=df["target_mean_cvg"], name="On-target mean cvg", marker_color="#31a354")
-    fig.update_layout(
-        title="Coverage per sample",
-        yaxis_title="Mean coverage (x)",
-        barmode="group",
-        template="plotly_white",
-        paper_bgcolor="white",
-        plot_bgcolor="white",
-        legend={"orientation": "h", "yanchor": "bottom", "y": -0.3},
-        height=430,
-    )
-    return fig
-
-
-def build_on_target_figure(df: pd.DataFrame) -> go.Figure | None:
-    """On-target rate per sample (only when a targets BED was used)."""
-    if "on_target_rate" not in df.columns or df["on_target_rate"].isna().all():
-        return None
-    fig = go.Figure()
-    fig.add_bar(
-        x=df["sample"],
-        y=df["on_target_rate"] * 100,
-        marker_color="#31a354",
-        text=[f"{v:.1f}%" if pd.notna(v) else "" for v in df["on_target_rate"] * 100],
-        textposition="outside",
-    )
-    fig.update_layout(
-        title="On-target rate per sample",
-        yaxis_title="On-target rate (%)",
-        template="plotly_white",
-        paper_bgcolor="white",
-        plot_bgcolor="white",
-        height=430,
+        xaxis_title=xaxis,
+        yaxis_title=yaxis,
+        barmode="overlay",
+        bargap=0.05,
+        height=400,
+        legend={"orientation": "h", "yanchor": "bottom", "y": 1.0, "x": 1, "xanchor": "right"},
     )
     return fig
 
@@ -570,36 +535,6 @@ def _consensus_metrics_table(df: pd.DataFrame) -> pd.DataFrame | None:
     out = df[["sample", *cols]].copy()
     out.columns = ["sample", *[c.removeprefix("consensus_") for c in cols]]
     return out
-
-
-def build_consensus_performance_figure(df: pd.DataFrame) -> go.Figure | None:
-    """Consensus tool performance rates per sample (from the stdout log).
-
-    Shows the fraction of records left unhandled and the fraction that were
-    duplicate-set members, i.e. how much of the input the consensus step
-    collapsed vs passed through.
-    """
-    rate_cols = {
-        "consensus_PCT_dup_set_members": "Dup-set members (%)",
-        "consensus_PCT_unhandled": "Unhandled (%)",
-    }
-    present = {c: label for c, label in rate_cols.items() if c in df.columns and df[c].notna().any()}
-    if not present:
-        return None
-    fig = go.Figure()
-    for col, label in present.items():
-        fig.add_bar(x=df["sample"], y=df[col], name=label)
-    fig.update_layout(
-        title="Consensus tool performance (from stdout log)",
-        yaxis_title="% of records",
-        barmode="group",
-        template="plotly_white",
-        paper_bgcolor="white",
-        plot_bgcolor="white",
-        legend={"orientation": "h", "yanchor": "bottom", "y": -0.3},
-        height=430,
-    )
-    return fig
 
 
 _SCIENTIFIC_NOTATION_THRESHOLD = 1e6
@@ -655,38 +590,130 @@ def _build_table_html(df: pd.DataFrame, title: str) -> str:
     )
 
 
-_RUN_SUMMARY_NOTE = (
-    "<div class='note'><b>Sources.</b> Sorter metrics (PF_Barcode_reads, Mismatch_Rate, Indel_Rate, PCT_duplicates, "
-    "coverage) cover <b>every read of the file</b>, all contigs, without a germline mask - so their error rates are "
-    "higher than the masked rates of section 2. The duplex columns come from a scan of the consensus CRAM over the "
-    "scanned regions (duplex_scan_bp): reads are grouped into <b>molecules</b> by their <code>CS</code> tag; a "
-    "molecule is counted once when any of its reads overlaps a region. A molecule is <b>duplex</b> when it has "
-    "consensus reads on both strands (a read with both <code>nf:i</code> and <code>nr:i</code> &gt; 0, or marked "
-    "<code>dx:i:1</code>), <b>simplex</b> when all its consensus reads are from one strand, <b>passed_through</b> "
-    "when it has only raw reads passed through without a consensus (no <code>rn</code> tag). <b>Family size</b> "
-    "= raw reads of the molecule = the sum of <code>nf + nr</code> over all its consensus reads (+1 per "
-    "passed-through read); <i>_n_reads</i> counts all reads of the counted molecules, <i>_coverage</i> their "
-    "aligned bases inside the regions. The "
-    "consensus-tool counters come from its stdout log for the whole run: the tool builds one consensus per strand, "
-    "so <i>duplex_consensus</i> is always 0 - duplex molecules are found afterwards (<code>dx</code>).</div>"
-)
+def _sources_note(error_section: int | None) -> str:
+    masked = f"the masked rates of section {error_section}" if error_section else "germline-masked rates"
+    return (
+        "<div class='note'><b>Sources.</b> Sorter metrics (PF_Barcode_reads, Mismatch_Rate, Indel_Rate, "
+        "PCT_duplicates, coverage) cover <b>every read of the file</b>, all contigs, without a germline mask - so "
+        f"their error rates are higher than {masked}. The duplex columns come from a scan of the consensus CRAM over "
+        "the scanned regions (duplex_scan_bp): reads are grouped into <b>molecules</b> by their <code>CS</code> tag; "
+        "a molecule is counted once when any of its reads overlaps a region. A molecule is <b>duplex</b> when it has "
+        "consensus reads on both strands (a read with both <code>nf:i</code> and <code>nr:i</code> &gt; 0, or marked "
+        "<code>dx:i:1</code>), <b>simplex</b> when all its consensus reads are from one strand, "
+        "<b>passed_through</b> when it has only raw reads passed through without a consensus (no <code>rn</code> "
+        "tag). <b>Family size</b> = raw reads of the molecule = the sum of <code>nf + nr</code> over all its "
+        "consensus reads (+1 per passed-through read); <i>_n_reads</i> counts all reads of the counted molecules, "
+        "<i>_coverage</i> their aligned bases inside the regions per region base, and <i>_mean_depth</i> / "
+        "<i>_median_depth</i> the number of molecules covering a region base (a molecule counts once per base, "
+        "however many of its reads cover it). The consensus-tool counters come from its stdout log for the whole "
+        "run: the tool builds one consensus per strand, so <i>duplex_consensus</i> is always 0 - duplex molecules "
+        "are found afterwards (<code>dx</code>).</div>"
+    )
+
+
+def _num(value: object, fmt: str) -> str:
+    return "-" if value is None or pd.isna(value) else format(value, fmt)
+
+
+def _run_summary_html(df: pd.DataFrame) -> str:
+    """KPIs, family-size and molecule-depth histograms of every sample with a duplex scan."""
+    histograms = df.attrs.get(_HISTOGRAMS_KEY, {})
+    dup, sim, pt = duplex_metrics.DUPLEX, duplex_metrics.SIMPLEX, duplex_metrics.PASSED_THROUGH
+    blocks = []
+    scanned = df[df[f"{dup}_n_molecules"].notna()] if f"{dup}_n_molecules" in df.columns else df.iloc[:0]
+    for _, r in scanned.iterrows():
+        molecules = sum(r.get(f"{c}_n_molecules") or 0 for c in (dup, sim, pt))
+        total_reads = r.get("consensus_total_reads")
+        reads_label = "total reads (consensus tool input)"
+        if total_reads is None or pd.isna(total_reads):
+            total_reads, reads_label = r.get("PF_Barcode_reads"), "total reads (sorter)"
+        aligned = r.get("PCT_PF_Reads_aligned")
+        kpis = [
+            consensus_qc.kpi(
+                f"{100 * r[f'{dup}_n_molecules'] / molecules:.1f}%" if molecules else "-",
+                "duplex rate (duplex / all molecules)",
+            ),
+            consensus_qc.kpi(_num(r.get(f"{sim}_avg_family_size"), ".1f"), "average family size - simplex"),
+            consensus_qc.kpi(_num(r.get(f"{dup}_avg_family_size"), ".1f"), "average family size - duplex"),
+            consensus_qc.kpi(_num(total_reads, ",.0f"), reads_label),
+            consensus_qc.kpi(_num(r.get(f"{dup}_mean_depth"), ",.1f") + "x", "duplex depth (molecules per base)"),
+            consensus_qc.kpi(_num(r.get(f"{sim}_mean_depth"), ",.1f") + "x", "simplex depth (molecules per base)"),
+            consensus_qc.kpi(_num(aligned, ".2f") + "%", "reads aligned"),
+        ]
+        block = []
+        if len(scanned) > 1:
+            block.append(f"<h3>{html.escape(str(r['sample']))}</h3>")
+        block.append('<div class="kpis">' + "".join(kpis) + "</div>")
+        hists = histograms.get(r["sample"])
+        if hists:
+            block.append(
+                consensus_qc.fig_html(
+                    build_histogram_figure(
+                        hists["family_size"],
+                        "Family size (raw reads of the molecule)",
+                        "family size (sum of nf + nr over the CS family)",
+                        "molecules",
+                    )
+                )
+            )
+            block.append(
+                consensus_qc.fig_html(
+                    build_histogram_figure(
+                        hists["depth"],
+                        "Molecule depth over the scanned regions",
+                        "depth (molecules covering the base)",
+                        "% of region bases",
+                        percent=True,
+                    )
+                )
+            )
+        blocks.append("\n".join(block))
+    if not blocks:
+        return '<div class="note">No sample has a consensus CRAM: no duplex scan to summarise.</div>'
+    note = (
+        '<div class="note">Molecules are grouped by their <code>CS</code> tag over the scanned regions; '
+        "<b>family size</b> = raw reads of the molecule (sum of <code>nf + nr</code> over its consensus reads); "
+        "<b>depth</b> = molecules of the class covering a region base, each molecule counted once per base. "
+        "All molecules = duplex + simplex + passed-through (raw reads without a consensus).</div>"
+    )
+    return note + "\n".join(blocks)
 
 
 def _assemble_html(
     title: str,
+    summary_html: str,
     tables_html: list[str],
-    figures: list[go.Figure],
     qc_parts: list[str] | None = None,
     subtitle: str = "",
 ) -> str:
-    """Assemble the self-contained HTML report: section 0 (run summary tables and figures), then the
-    read-level QC sections of :mod:`ugbio_consensus.consensus_qc` when given."""
-    section0 = ['<section id="s0"><h2>0. Run summary</h2>', _RUN_SUMMARY_NOTE]
-    section0.extend(tables_html)
-    section0.extend(pio.to_html(fig, full_html=False, include_plotlyjs=False) for fig in figures)
-    section0.append("</section>")
-    nav = [("s0", "0. Run summary")] + (consensus_qc.QC_NAV if qc_parts else [])
-    return consensus_qc.page_html(title, subtitle, nav, ["\n".join(section0), *(qc_parts or [])])
+    """Assemble the self-contained HTML report.
+
+    Section 1 is the run summary (KPIs and histograms). With the read-level QC sections of
+    :mod:`ugbio_consensus.consensus_qc` they follow as 2-5 (representations, error rates, mates,
+    duplex), then the per-sample tables (6) and the errors not in the raw reads (7); without them
+    the tables are section 2.
+    """
+    tables_num = 6 if qc_parts else 2
+    tables = [
+        f'<section id="s{tables_num}"><h2>{tables_num}. Per-sample metrics and consensus tool performance</h2>',
+        _sources_note(_QC_NUMBERS[1] if qc_parts else None),
+        *tables_html,
+        "</section>",
+    ]
+    sections = ['<section id="s1"><h2>1. Run summary</h2>' + summary_html + "</section>"]
+    nav = [("s1", "1. Run summary")]
+    if qc_parts:
+        qc_nav = consensus_qc.qc_nav(_QC_NUMBERS)
+        sections += [*qc_parts[:4], "\n".join(tables), qc_parts[4]]
+        nav += [*qc_nav[:4], (f"s{tables_num}", f"{tables_num}. Per-sample metrics"), qc_nav[4]]
+    else:
+        sections.append("\n".join(tables))
+        nav.append((f"s{tables_num}", f"{tables_num}. Per-sample metrics"))
+    return consensus_qc.page_html(title, subtitle, nav, sections)
+
+
+# Section numbers of the read-level QC sections in the merged report (see _assemble_html).
+_QC_NUMBERS = (2, 3, 4, 5, 7)
 
 
 def generate_report(
@@ -703,7 +730,7 @@ def generate_report(
     Parameters
     ----------
     df : pd.DataFrame
-        Per-sample table from :func:`build_metrics_table`.
+        Per-sample table from :func:`build_metrics_table` (its ``attrs`` carry the histograms).
     output_html : str
         Output HTML path.
     title : str, optional
@@ -714,7 +741,8 @@ def generate_report(
         input/singletons/consensus comparison, where a median across the three
         populations is meaningless.
     qc_parts : list[str] | None, optional
-        HTML of the read-level QC sections (:func:`ugbio_consensus.consensus_qc.qc_sections`).
+        HTML of the read-level QC sections, numbered :data:`_QC_NUMBERS`
+        (:func:`ugbio_consensus.consensus_qc.qc_sections`).
     subtitle : str, optional
         HTML shown under the title (inputs, regions).
 
@@ -735,18 +763,7 @@ def generate_report(
     consensus_table = _consensus_metrics_table(df)
     if consensus_table is not None:
         tables.append(_build_table_html(consensus_table, "Consensus tool performance (from stdout log)"))
-    figures = [
-        f
-        for f in (
-            build_family_size_figure(df),
-            build_duplex_coverage_figure(df),
-            build_coverage_figure(df),
-            build_on_target_figure(df),
-            build_consensus_performance_figure(df),
-        )
-        if f is not None
-    ]
-    html = _assemble_html(title, tables, figures, qc_parts, subtitle)
+    html = _assemble_html(title, _run_summary_html(df), tables, qc_parts, subtitle)
     Path(output_html).parent.mkdir(parents=True, exist_ok=True)
     Path(output_html).write_text(html, encoding="utf-8")
     logger.info("Report written to %s", output_html)
@@ -890,7 +907,7 @@ def run_qc(args: Namespace, samples: list[SampleInputs]) -> tuple[list[str], dic
     # the targets restrict the hmer calibration only with a truth set, as in consensus_qc
     qc_args.targets = args.targets if args.truth_vcf else None
     an = consensus_qc.run_analysis(qc_args)
-    parts, summary = consensus_qc.qc_sections(an, qc_args)
+    parts, summary = consensus_qc.qc_sections(an, qc_args, _QC_NUMBERS)
     summary["sample"] = sample.name
     summary["region_list"] = qc_args.regions
     subtitle = (
@@ -930,7 +947,16 @@ def run(argv: list[str]) -> pd.DataFrame:
             raise SystemExit("--raw needs a sample with a consensus CRAM")
         qc_parts, qc_summary, subtitle = run_qc(args, samples)
     with open(os.path.splitext(args.output)[0] + ".json", "w") as f:
-        json.dump({"samples": metrics.to_dict(orient="records"), "qc": qc_summary}, f, indent=1, default=str)
+        json.dump(
+            {
+                "samples": metrics.to_dict(orient="records"),
+                "histograms": metrics.attrs.get(_HISTOGRAMS_KEY, {}),
+                "qc": qc_summary,
+            },
+            f,
+            indent=1,
+            default=str,
+        )
 
     generate_report(
         metrics, args.output, title=args.title, include_summary=args.summary, qc_parts=qc_parts, subtitle=subtitle

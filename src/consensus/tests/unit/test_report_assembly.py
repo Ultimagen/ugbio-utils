@@ -55,9 +55,7 @@ def test_generate_report_html(metrics_df, tmp_path):
     content = out.read_text()
     assert "My Consensus Report" in content
     assert "plotly" in content.lower()
-    # duplex, on-target and consensus-performance sections all present
-    assert "Duplex" in content and "Run summary" in content
-    assert "On-target rate" in content
+    assert "1. Run summary" in content and "2. Per-sample metrics" in content
     assert "Consensus tool performance" in content
     assert "nf:i" in content and "nr:i" in content
     # median-across-samples table is on by default
@@ -96,9 +94,32 @@ def test_consensus_table_absent_without_log(metrics_df):
     assert consensus_report._consensus_metrics_table(without_log) is None
 
 
-def test_on_target_figure_absent_without_targets(metrics_df):
-    without_targets = metrics_df.assign(on_target_rate=None)
-    assert consensus_report.build_on_target_figure(without_targets) is None
+def test_run_summary_kpis_and_histograms(metrics_df):
+    dup, sim, pt = duplex_metrics.DUPLEX, duplex_metrics.SIMPLEX, duplex_metrics.PASSED_THROUGH
+    one = metrics_df.iloc[:1].assign(
+        **{
+            f"{dup}_n_molecules": 25,
+            f"{sim}_n_molecules": 70,
+            f"{pt}_n_molecules": 5,
+            f"{dup}_mean_depth": 3.25,
+            f"{sim}_mean_depth": 8.0,
+            "consensus_total_reads": 1234567,
+            "PCT_PF_Reads_aligned": 99.5,
+        }
+    )
+    one.attrs[consensus_report._HISTOGRAMS_KEY] = {
+        "S1": {"family_size": {dup: {4: 10, 6: 15}, sim: {2: 70}}, "depth": {dup: {0: 5, 3: 95}, sim: {8: 100}}}
+    }
+    page = consensus_report._run_summary_html(one)
+    for value in ("25.0%", "13.0", "6.0", "1,234,567", "3.2x", "8.0x", "99.50%"):
+        assert f"<b>{value}</b>" in page
+    assert "Family size (raw reads of the molecule)" in page
+    assert "Molecule depth over the scanned regions" in page
+
+
+def test_clip_histogram_folds_the_tail():
+    x, counts, cap = consensus_report._clip_histogram({1: 50, 2: 49, 10: 1}, quantile=0.99)
+    assert (x, counts, cap) == ([1, 2], [50, 50], 2)
 
 
 @pytest.fixture

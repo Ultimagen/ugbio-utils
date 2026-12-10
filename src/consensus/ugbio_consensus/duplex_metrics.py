@@ -46,6 +46,7 @@ produced without any consensus tags.
 from __future__ import annotations
 
 import bisect
+from array import array
 from collections import defaultdict
 
 import numpy as np
@@ -174,6 +175,37 @@ def _merge_intervals(intervals: list[tuple[str, int, int]]) -> list[tuple[str, i
         else:
             merged.append((chrom, start, end))
     return merged
+
+
+def _segments_in_intervals(read, starts: list[int], intervals: list[tuple[str, int, int]]) -> list[tuple[int, int]]:
+    """Return the read's aligned blocks clipped to the merged intervals, as ``(start, end)`` segments."""
+    segments = []
+    for block_start, block_end in read.get_blocks():
+        idx = bisect.bisect_right(starts, block_end) - 1
+        while idx >= 0:
+            _chrom, i_start, i_end = intervals[idx]
+            if i_end <= block_start:
+                break
+            s, e = max(block_start, i_start), min(block_end, i_end)
+            if s < e:
+                segments.append((s, e))
+            idx -= 1
+    return segments
+
+
+def _depth_histogram(starts: array, ends: array, hist: dict[int, int]) -> None:
+    """Add the per-base depth of the ``[start, end)`` segments to ``hist`` (depth -> bases), depth > 0 only."""
+    if not starts:
+        return
+    pos = np.concatenate([np.frombuffer(starts, np.int64), np.frombuffer(ends, np.int64)])
+    step = np.concatenate([np.ones(len(starts), np.int64), -np.ones(len(ends), np.int64)])
+    order = np.argsort(pos, kind="stable")
+    pos, depth = pos[order], np.cumsum(step[order])
+    lengths, depth = np.diff(pos), depth[:-1]
+    keep = (lengths > 0) & (depth > 0)
+    for d, bp in enumerate(np.bincount(depth[keep], weights=lengths[keep])):
+        if bp:
+            hist[d] += int(bp)
 
 
 def _overlap_with_intervals(read, starts: list[int], intervals: list[tuple[str, int, int]]) -> int:
@@ -324,6 +356,7 @@ class _Molecule:
         "last_start",
         "overlaps",
         "passed_reads",
+        "segments",
         "size",
     )
 
@@ -334,6 +367,7 @@ class _Molecule:
         self.overlaps = False
         self.consensus_reads = 0  # all consensus reads of the molecule
         self.passed_reads = 0  # all passed-through reads of the molecule
+        self.segments = []  # aligned bases of its reads inside the intervals, for the molecule depth
         self.consensus_cov = 0  # aligned bases of its consensus reads inside the intervals
         self.last_start = 0
 
@@ -362,7 +396,9 @@ def collect_family_metrics_from_strand_tags(  # noqa: C901, PLR0912, PLR0915
     to its category and all its passed-through reads to passed_through, including
     reads outside the intervals. Coverage is per base: each read overlapping the
     intervals adds its aligned bases inside them (CIGAR aligned blocks; deletions
-    and skips excluded) to the same category.
+    and skips excluded) to the same category. Depth is per molecule: a base is
+    covered once by each counted molecule with a read on it, so ``mean_depth`` is
+    the mean number of molecules of the category covering a base of the intervals.
 
     Parameters
     ----------
@@ -380,7 +416,7 @@ def collect_family_metrics_from_strand_tags(  # noqa: C901, PLR0912, PLR0915
         Explicit ``.crai`` path (useful when reading from S3 with a local index).
     max_reads : int | None, optional
         Stop after this many primary reads (for quick sampling). ``None`` = all.
-        When the cap is reached, ``coverage`` is NaN: the scan saw only a prefix
+        When the cap is reached, ``coverage`` and the depths are NaN: the scan saw only a prefix
         of the reads, so it cannot be divided by the full interval length.
 
     Returns
@@ -388,18 +424,25 @@ def collect_family_metrics_from_strand_tags(  # noqa: C901, PLR0912, PLR0915
     dict
         Keys: ``per_category`` (DataFrame indexed by category with columns
         ``n_molecules``, ``n_reads``, ``avg_family_size``, ``median_family_size``
-        (per molecule), ``covered_bases``, ``coverage``), ``total_interval_bp``,
+        (per molecule), ``covered_bases``, ``coverage``, ``mean_depth``,
+        ``median_depth``), ``total_interval_bp``,
         ``n_reads_scanned``, ``n_unclassified`` (reads with malformed strand tags),
         ``n_size_mismatch`` (consensus reads where ``nf + nr`` disagreed with the
         ``rn`` cardinality), and ``family_size_hist`` (dict category ->
-        ``{family_size: n_molecules}``). Family sizes are kept as a histogram so
-        memory does not grow with the number of molecules of a whole-CRAM scan.
+        ``{family_size: n_molecules}``) and ``depth_hist`` (dict category ->
+        ``{molecule depth: bases}``, including depth 0). Family sizes are kept as a
+        histogram so memory does not grow with the number of molecules of a
+        whole-CRAM scan.
     """
     family_size_hist: dict[str, dict[int, int]] = {c: defaultdict(int) for c in CATEGORIES}
     n_molecules: dict[str, int] = dict.fromkeys(CATEGORIES, 0)
     size_sum: dict[str, int] = dict.fromkeys(CATEGORIES, 0)
     n_reads: dict[str, int] = dict.fromkeys(CATEGORIES, 0)
     covered_bases: dict[str, int] = dict.fromkeys(CATEGORIES, 0)
+    # molecule depth: the bases each counted molecule covers (union of its reads), swept per chromosome
+    depth_hist: dict[str, dict[int, int]] = {c: defaultdict(int) for c in CATEGORIES}
+    depth_starts = {c: array("q") for c in CATEGORIES}
+    depth_ends = {c: array("q") for c in CATEGORIES}
     n_reads_scanned = 0
     n_unclassified = 0
     n_size_mismatch = 0
@@ -416,11 +459,24 @@ def collect_family_metrics_from_strand_tags(  # noqa: C901, PLR0912, PLR0915
         n_reads[category] += molecule.consensus_reads
         n_reads[PASSED_THROUGH] += molecule.passed_reads
         covered_bases[category] += molecule.consensus_cov
+        end = -1
+        for s, e in sorted(molecule.segments):
+            if s >= end:
+                depth_starts[category].append(s)
+                depth_ends[category].append(e)
+                end = e
+            elif e > end:
+                depth_ends[category][-1] = e
+                end = e
 
     def flush(before: int | None) -> None:
         done = [k for k, m in open_molecules.items() if before is None or m.last_start < before]
         for k in done:
             close(open_molecules.pop(k))
+        if before is None:
+            for c in CATEGORIES:
+                _depth_histogram(depth_starts[c], depth_ends[c], depth_hist[c])
+                depth_starts[c], depth_ends[c] = array("q"), array("q")
 
     open_kwargs = {"reference_filename": reference}
     if index_path is not None:
@@ -439,7 +495,8 @@ def collect_family_metrics_from_strand_tags(  # noqa: C901, PLR0912, PLR0915
                 flush(read.reference_start - MOLECULE_FLUSH_BP)
                 next_flush = read.reference_start + MOLECULE_FLUSH_BP // 10
 
-            overlap = _overlap_with_intervals(read, starts_by_chrom[chrom], chrom_intervals)
+            segments = _segments_in_intervals(read, starts_by_chrom[chrom], chrom_intervals)
+            overlap = sum(e - s for s, e in segments)
             classified = _classify_read(read)
             if classified is None:
                 # Malformed strand tags - excluded from family stats.
@@ -453,6 +510,7 @@ def collect_family_metrics_from_strand_tags(  # noqa: C901, PLR0912, PLR0915
             molecule.last_start = read.reference_start
             molecule.size += size
             molecule.overlaps |= overlap > 0
+            molecule.segments.extend(segments)
             if not is_consensus_read(read):
                 molecule.passed_reads += 1
                 covered_bases[PASSED_THROUGH] += overlap
@@ -476,6 +534,9 @@ def collect_family_metrics_from_strand_tags(  # noqa: C901, PLR0912, PLR0915
         logger.info("Read cap of %d reached; coverage is not reported for a partial scan", max_reads)
     rows = {}
     for category in CATEGORIES:
+        hist = depth_hist[category]
+        if not capped:
+            hist[0] = total_bp - sum(hist.values())
         n_mol = n_molecules[category]
         rows[category] = {
             "n_molecules": n_mol,
@@ -484,6 +545,8 @@ def collect_family_metrics_from_strand_tags(  # noqa: C901, PLR0912, PLR0915
             "median_family_size": _median_from_histogram(family_size_hist[category], n_mol),
             "covered_bases": covered_bases[category],
             "coverage": covered_bases[category] / total_bp if total_bp and not capped else np.nan,
+            "mean_depth": sum(d * bp for d, bp in hist.items()) / total_bp if total_bp and not capped else np.nan,
+            "median_depth": _median_from_histogram(hist, total_bp) if total_bp and not capped else np.nan,
         }
     per_category = pd.DataFrame.from_dict(rows, orient="index")
     per_category.index.name = "category"
@@ -511,6 +574,7 @@ def collect_family_metrics_from_strand_tags(  # noqa: C901, PLR0912, PLR0915
         "n_unclassified": n_unclassified,
         "n_size_mismatch": n_size_mismatch,
         "family_size_hist": {c: dict(family_size_hist[c]) for c in CATEGORIES},
+        "depth_hist": {c: {d: bp for d, bp in sorted(depth_hist[c].items()) if bp} for c in CATEGORIES},
     }
 
 

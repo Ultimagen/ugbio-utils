@@ -782,6 +782,21 @@ COMP = str.maketrans("ACGTN", "TGCAN")
 # ---------------------------------------------------------------- report
 
 
+def phred(rate):
+    """Phred quality -10 log10(rate) of an error rate (fraction); NaN where the rate is 0."""
+    arr = np.asarray(rate, dtype=float)
+    q = np.where(arr > 0, -10 * np.log10(np.where(arr > 0, arr, 1)), np.nan)
+    return float(q) if q.ndim == 0 else q
+
+
+def rate_kpi(errors, bases):
+    """KPI value for an error rate: percent and Phred Q."""
+    if not bases:
+        return "-"
+    rate = errors / bases
+    return f"{100 * rate:.3g}%" + (f" (Q{phred(rate):.1f})" if rate > 0 else "")
+
+
 def rate_table(df, by):
     g = df.groupby(by, observed=True).agg(
         reads=("aligned", "size"),
@@ -799,12 +814,17 @@ def rate_table(df, by):
     out = pd.DataFrame(index=g.index)
     out["reads"] = g["reads"]
     out["aligned bases"] = g["aligned"]
-    out["mismatch / Mb"] = 1e6 * g["mism"] / g["aligned"]
-    out["insertion / Mb"] = 1e6 * g["ins"] / g["aligned"]
-    out["deletion / Mb"] = 1e6 * g["dels"] / g["aligned"]
-    out["indel / Mb"] = 1e6 * (g["ins"] + g["dels"]) / g["aligned"]
-    out["mismatch %"] = 100 * g["mism"] / g["aligned"]
-    out["indel %"] = 100 * (g["ins"] + g["dels"]) / g["aligned"]
+    out["mismatches"] = g["mism"]
+    out["indels"] = g["ins"] + g["dels"]
+    for name, n in (
+        ("mismatch", g["mism"]),
+        ("insertion", g["ins"]),
+        ("deletion", g["dels"]),
+        ("indel", g["ins"] + g["dels"]),
+    ):
+        out[f"{name} %"] = 100 * n / g["aligned"]
+    out["mismatch Q"] = phred(g["mism"] / g["aligned"])
+    out["indel Q"] = phred((g["ins"] + g["dels"]) / g["aligned"])
     out["5' soft-clip %"] = 100 * g["clip5"] / g["length"]
     out["3' soft-clip %"] = 100 * g["clip3"] / g["length"]
     out["reads with 3' clip %"] = 100 * g["reads_clip3"] / g["reads"]
@@ -824,13 +844,27 @@ def disc_table(rows, by):
     )
     g["overlapping %"] = 100 * g["overlapping"] / g["pairs"]
     g["compared bases"] = g["compared"]
-    g["mismatch / Mb"] = 1e6 * g["mism"] / g["compared"]
-    g["indel / Mb"] = 1e6 * g["indel"] / g["compared"]
     g["mismatch %"] = 100 * g["mism"] / g["compared"]
     g["indel %"] = 100 * g["indel"] / g["compared"]
-    return g[
-        ["pairs", "overlapping %", "compared bases", "mismatch / Mb", "indel / Mb", "mismatch %", "indel %"]
-    ].reset_index()
+    g["mismatch Q"] = phred(g["mism"] / g["compared"])
+    g["indel Q"] = phred(g["indel"] / g["compared"])
+    return (
+        g[
+            [
+                "pairs",
+                "overlapping %",
+                "compared bases",
+                "mism",
+                "indel",
+                "mismatch %",
+                "indel %",
+                "mismatch Q",
+                "indel Q",
+            ]
+        ]
+        .rename(columns={"mism": "mismatches", "indel": "indels"})
+        .reset_index()
+    )
 
 
 def table_html(table, fmt=None, *, index=False):
@@ -971,25 +1005,30 @@ def kpi(value, label):
     return f'<div class="kpi"><b>{value}</b><span>{html.escape(label)}</span></div>'
 
 
-QC_NAV = [
-    ("s1", "1. Representations"),
-    ("s2", "2. Error rates"),
-    ("s3", "3. Mates"),
-    ("s4", "4. Duplex"),
-    ("s5", "5. Errors not in raw reads"),
-]
+QC_SECTIONS = ["Representations", "Error rates", "Mates", "Duplex", "Errors not in raw reads"]
+QC_NUMBERS = (1, 2, 3, 4, 5)
 
 
-def qc_sections(an, args):
-    """HTML of report sections 1-5 (see QC_NAV) and the JSON summary of an analysis."""
+def qc_nav(numbers=QC_NUMBERS):
+    """Navigation entries [(anchor, label)] of the QC sections, numbered as given (one number per section)."""
+    return [(f"s{n}", f"{n}. {name}") for n, name in zip(numbers, QC_SECTIONS, strict=True)]
+
+
+QC_NAV = qc_nav()
+
+
+def qc_sections(an, args, numbers=QC_NUMBERS):  # noqa: C901, PLR0915
+    """HTML of the 5 QC sections (see QC_SECTIONS, numbered ``numbers``) and the JSON summary of an analysis."""
+    n1, n2, n3, n4, n5 = numbers
     parts = []
     mol = pd.DataFrame(an.mol_rows)
     reads = pd.DataFrame(an.read_rows)
     events = pd.DataFrame(an.event_rows)
 
     # -------- 1. representations
-    # Molecule classes come from the consensus output (as in sections 2-4): duplex = consensus reads on
-    # both strands, simplex = on one strand. The raw input explains why a molecule ends up in a class.
+    # Molecule classes come from the consensus output (as in the error, mate and duplex sections):
+    # duplex = consensus reads on both strands, simplex = on one strand. The raw input explains why a
+    # molecule ends up in a class.
     def cons_class(r):
         n = (r.cons_F1R2 > 0) + (r.cons_F2R1 > 0)
         return ["no consensus", "simplex", "duplex"][n]
@@ -1027,13 +1066,14 @@ def qc_sections(an, args):
         return f"{100 * m.sum() / max(1, len(d)):.1f}%"
 
     s = [
-        '<section id="s1"><h2>1. Representations of a molecule</h2>',
+        f'<section id="s{n1}"><h2>{n1}. Representations of a molecule</h2>',
         '<div class="note"><b>Terms.</b> A <b>molecule</b> is one original DNA fragment (CS tag). It has two '
         "<b>strands</b> (po tag F1R2 / F2R1), and each strand is sequenced as <b>raw read pairs</b> (one pair = one "
         "qname = two raw reads, R1 and R2; PCR copies give several pairs per strand). The consensus tool collapses "
         "the raw read pairs of a strand into one <b>consensus pair</b>: a forward and a reverse consensus read. So "
         "a molecule has four possible <b>representations</b> (F1R2 or F2R1 &times; forward or reverse read).<br>"
-        "<b>Classes</b> (from the consensus output, as in sections 2-4): <b>duplex</b> = consensus reads on both "
+        f"<b>Classes</b> (from the consensus output, as in sections {n2}-{n4}): <b>duplex</b> = consensus reads "
+        "on both "
         "strands, expected 4 representations; <b>simplex</b> = consensus reads on one strand only, expected 2. "
         "Each representation is counted once, even if several consensus reads have it. A strand "
         "needs 2+ raw read pairs to give a consensus pair; a strand with a single raw read pair is passed through "
@@ -1181,8 +1221,10 @@ def qc_sections(an, args):
     cons = reads[reads.source == "consensus"]
     allr = rate_table(reads, ["source"])
     s = [
-        '<section id="s2"><h2>2. Mismatch and indel rates vs the reference</h2>',
-        f'<div class="note">Soft-clipped bases are not counted as errors; their rate is reported separately '
+        f'<section id="s{n2}"><h2>{n2}. Mismatch and indel rates vs the reference</h2>',
+        '<div class="note">Error rates are per aligned base, as a percentage and as Phred '
+        "Q = &minus;10&middot;log<sub>10</sub>(rate) (Q30 = 1 error in 1,000 bases). "
+        "Soft-clipped bases are not counted as errors; their rate is reported separately "
         f"(the aligner clips errors near read ends). Germline variants are masked: "
         f"{an.masked['known site']:,} events at known sites"
         f"{' (' + html.escape(args.known_sites) + ')' if args.known_sites else ''} "
@@ -1194,11 +1236,11 @@ def qc_sections(an, args):
     rr = allr[allr.source == "raw"]
     s.append(
         '<div class="kpis">'
-        + kpi(f"{c['mismatch / Mb']:,.0f}", "consensus mismatches / Mb")
-        + kpi(f"{c['indel / Mb']:,.0f}", "consensus indels / Mb")
+        + kpi(rate_kpi(c["mismatches"], c["aligned bases"]), "consensus mismatch rate")
+        + kpi(rate_kpi(c["indels"], c["aligned bases"]), "consensus indel rate")
         + (
-            kpi(f"{rr.iloc[0]['mismatch / Mb']:,.0f}", "raw mismatches / Mb")
-            + kpi(f"{rr.iloc[0]['indel / Mb']:,.0f}", "raw indels / Mb")
+            kpi(rate_kpi(rr.iloc[0]["mismatches"], rr.iloc[0]["aligned bases"]), "raw mismatch rate")
+            + kpi(rate_kpi(rr.iloc[0]["indels"], rr.iloc[0]["aligned bases"]), "raw indel rate")
             if len(rr)
             else ""
         )
@@ -1211,14 +1253,14 @@ def qc_sections(an, args):
     fam["family"] = pd.Categorical(fam["family"], FAM_BINS)
     fam = fam.sort_values("family")
     s.append("<h3>By family size (raw reads of the molecule)</h3>" + table_html(fam))
-    fig = make_subplots(rows=1, cols=2, subplot_titles=("mismatches / Mb", "indels / Mb"))
+    fig = make_subplots(rows=1, cols=2, subplot_titles=("mismatch Phred Q", "indel Phred Q"))
     for cls, color in (("simplex", "#636efa"), ("duplex", "#00cc96")):
         t = rate_table(cons[cons["class"] == cls], ["family"])
         t["family"] = pd.Categorical(t["family"], FAM_BINS)
         t = t.sort_values("family")
         fig.add_scatter(
             x=t.family.astype(str),
-            y=t["mismatch / Mb"],
+            y=t["mismatch Q"],
             name=cls,
             mode="lines+markers",
             row=1,
@@ -1228,7 +1270,7 @@ def qc_sections(an, args):
         )
         fig.add_scatter(
             x=t.family.astype(str),
-            y=t["indel / Mb"],
+            y=t["indel Q"],
             name=cls,
             mode="lines+markers",
             row=1,
@@ -1238,10 +1280,11 @@ def qc_sections(an, args):
             line_color=color,
         )
     fig.update_xaxes(title="family size (raw reads of the molecule)")
-    fig.update_layout(title="Error rate by family size", height=400)
+    fig.update_yaxes(title="Phred Q (higher = fewer errors)", col=1)
+    fig.update_layout(title="Error rate by family size (Phred Q = -10 log10 rate)", height=400)
     s.append(fig_html(fig))
 
-    fig = make_subplots(rows=1, cols=3, subplot_titles=("mismatches / Mb", "insertions / Mb", "deletions / Mb"))
+    fig = make_subplots(rows=1, cols=3, subplot_titles=("mismatch Phred Q", "insertion Phred Q", "deletion Phred Q"))
     x = np.arange(N_POS_BINS) * POS_BIN
     colors = {
         ("consensus", "F"): "#1f77b4",
@@ -1254,7 +1297,7 @@ def qc_sections(an, args):
         for col, arr in enumerate((prof.mism, prof.ins, prof.dels), 1):
             fig.add_scatter(
                 x=x[ok],
-                y=1e6 * arr[ok] / prof.aligned[ok],
+                y=phred(arr[ok] / prof.aligned[ok]),
                 name=f"{key[0]} {key[1]}",
                 line={"color": colors.get(key)},
                 legendgroup=str(key),
@@ -1263,8 +1306,8 @@ def qc_sections(an, args):
                 col=col,
             )
     fig.update_xaxes(title="distance from the 5' end (bases)")
-    fig.update_yaxes(type="log")
-    fig.update_layout(title="Error rate along the read (5' → 3')", height=420)
+    fig.update_yaxes(title="Phred Q (higher = fewer errors)", col=1)
+    fig.update_layout(title="Error rate along the read (5' → 3', Phred Q; gaps = no errors)", height=420)
     s.append(fig_html(fig))
 
     s.append(calibration_html(an, args))
@@ -1278,7 +1321,7 @@ def qc_sections(an, args):
 
     # -------- 3. mates
     s = [
-        '<section id="s3"><h2>3. Disagreement between mates</h2>',
+        f'<section id="s{n3}"><h2>{n3}. Disagreement between mates</h2>',
         '<div class="note">The forward and reverse consensus reads of a strand family (or a raw read pair) '
         "read the same sequence where they overlap. Disagreements are counted over the overlap, without its "
         "5 outermost bases; indels match if they have the same type and length within 3 bases.</div>",
@@ -1300,7 +1343,7 @@ def qc_sections(an, args):
 
     # -------- 4. duplex
     s = [
-        '<section id="s4"><h2>4. Disagreement between duplex reads</h2>',
+        f'<section id="s{n4}"><h2>{n4}. Disagreement between duplex reads</h2>',
         '<div class="note">Consensus reads with the same orientation on the reference from the two strands of '
         "a duplex molecule (F1R2-F vs F2R1-F, and F1R2-R vs F2R1-R). They come from independent original "
         "strands, so disagreements are errors of one of the strand families (or a strand-specific "
@@ -1322,7 +1365,7 @@ def qc_sections(an, args):
 
     # -------- 5. events not in the raw reads
     s = [
-        '<section id="s5"><h2>5. Consensus errors that are not in the raw reads</h2>',
+        f'<section id="s{n5}"><h2>{n5}. Consensus errors that are not in the raw reads</h2>',
         '<div class="note">Every (non-germline) mismatch and indel of a consensus read is checked against the '
         "raw reads listed in its rn tag. A raw read carries an indel if it has an indel of the same type and "
         "length within 5 bases.</div>",
@@ -1343,7 +1386,7 @@ def qc_sections(an, args):
             '<div class="kpis">'
             + kpi(f"{len(nr):,}", "consensus errors in no raw read")
             + kpi(f"{100 * len(nr) / len(events):.1f}%", "of all consensus errors")
-            + kpi(f"{1e6 * len(nr) / max(1, cons.aligned.sum()):.1f}", "per Mb of consensus")
+            + kpi(rate_kpi(len(nr), cons.aligned.sum()), "rate per consensus base")
             + kpi(
                 f"{100 * (nr.three_prime < 10).mean():.0f}%" if len(nr) else "-",
                 "of them within 10 bases of the 3' end",
@@ -1437,10 +1480,6 @@ def build_report(an, args, out):
         f.write(page_html(f"Consensus QC \u2014 {args.sample or ''}", sub, QC_NAV, parts))
     with open(out.rsplit(".", 1)[0] + ".json", "w") as f:
         json.dump(summary, f, indent=1, default=str)
-
-
-def phred(p):
-    return -10 * np.log10(p) if p > 0 else np.nan
 
 
 def calibration_html(an, args):

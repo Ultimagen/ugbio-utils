@@ -345,3 +345,22 @@ def test_mi_fallback_paired_end_mates_are_one_strand(tmp_path):
     assert per.loc[duplex_metrics.SINGLE_STRAND, "n_families"] == 1
     assert per.loc[duplex_metrics.SINGLE_STRAND, "avg_family_size"] == 4
     assert per.loc[duplex_metrics.DUPLEX, "n_families"] == 1
+
+
+def test_molecule_depth_counts_each_molecule_once_per_base(tmp_path):
+    """Two overlapping reads of one CS molecule add depth 1, not 2; another molecule stacks on top."""
+    cs = [("CS", "m1", "Z"), ("dx", 1, "i")]
+    path = _write_bam(
+        tmp_path,
+        lambda hdr: [
+            _make_read(hdr, "a", 100, (2, 0), extra_tags=cs),  # [100, 200)
+            _make_read(hdr, "b", 150, (0, 2), reverse=True, extra_tags=cs),  # [150, 250), same molecule
+            _make_read(hdr, "c", 180, (3, 0), extra_tags=[("dx", 1, "i")]),  # [180, 280), another duplex
+        ],
+    )
+    res = duplex_metrics.collect_family_metrics_from_strand_tags(path, [(CHROM, 0, 1000)], None)
+    # molecule m1 covers [100, 250), the other one [180, 280): depth 2 on [180, 250)
+    assert res["depth_hist"][duplex_metrics.DUPLEX] == {0: 820, 1: 110, 2: 70}
+    per = res["per_category"].loc[duplex_metrics.DUPLEX]
+    assert per["mean_depth"] == pytest.approx((110 + 2 * 70) / 1000)
+    assert per["median_depth"] == 0

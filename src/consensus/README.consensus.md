@@ -194,9 +194,11 @@ tag (a read without `CS` is its own molecule) and classifies each molecule:
 **Family size** = raw reads of the molecule = the sum of `nf + nr` over all its
 consensus reads, +1 per passed-through read. A molecule is counted once, when any
 of its reads overlaps the scanned regions; `<category>_n_reads` counts all its
-reads, `<category>_coverage` their aligned bases inside the regions. The same
+reads, `<category>_coverage` their aligned bases inside the regions per region base, and
+`<category>_mean_depth` / `_median_depth` the number of molecules covering a region base
+(a molecule counts once per base, however many of its reads cover it). The same
 molecule rule and family size are used by the QC sections, so their molecule
-counts and families match section 0. `nf + nr` equals the number of names in
+counts and families match the run summary. `nf + nr` equals the number of names in
 `rn`; the report cross-checks this and warns on a mismatch.
 
 > **A consensus read is identified by the presence of `rn`, never by a strand
@@ -225,13 +227,27 @@ counts and families match section 0. `nf + nr` equals the number of names in
   only. The report is target-agnostic; the exome case is simply "targets given".
 - **Consensus tool performance** — when a `--consensus-log` is supplied, the
   counters parsed from the consensus tool stdout log.
-- **Read-level QC (optional)** — with `--raw` (the CS-marked raw BAM), sections 1-5
+- **Read-level QC (optional)** — with `--raw` (the CS-marked raw BAM), the sections
   of `consensus_qc` for the last sample with a CRAM. Regions: `--qc-regions`
   (`--qc-contigs` restricts BED intervals), else the targets the duplex scan uses,
   else `<duplex-chrom>:30000001-31000000`. The other QC options (`--truth-vcf`,
   `--hcr`, `--known-sites`, `--raw-sample`, ...) are the same as `consensus_qc`'s.
 
 All inputs are **local files** — the report does no S3/DB access.
+
+Report layout:
+
+1. **Run summary** — per scanned sample: duplex rate (duplex / all molecules), average
+   family size of simplex and duplex molecules, total reads (consensus tool input, else
+   sorter PF reads), duplex and simplex depth (mean molecules per base), % reads aligned;
+   then the simplex vs duplex family-size and molecule-depth histograms.
+2. -5. (with `--raw`) representations, error rates, mates, duplex.
+6. **Per-sample metrics and consensus tool performance** tables, with the metric sources
+   (section 2 without `--raw`).
+7. (with `--raw`) consensus errors that are not in the raw reads.
+
+Error rates are reported per aligned base as a percentage and as Phred
+Q = −10·log10(rate).
 
 ## Usage
 
@@ -276,7 +292,8 @@ input → singletons → consensus reading order above is preserved in the table
 Outputs (alongside `--output`):
 
 - `<output>.html` — the self-contained HTML report.
-- `<output>.json` — `{"samples": [per-sample metrics], "qc": QC summary or null}`.
+- `<output>.json` — `{"samples": [per-sample metrics], "histograms": {sample: {"family_size", "depth"}},
+  "qc": QC summary or null}`.
 - `<output>_per_sample.csv` — full per-sample metrics table (provenance).
 - `<output>_manifest.csv` — resolved input paths (provenance).
 
@@ -288,7 +305,7 @@ chromosome). It reads the consensus CRAM and the raw reads with `CS` families
 summary (`<out>.json`):
 
 1. representations of a molecule (F1R2/F2R1 × forward/reverse) in the raw reads and the consensus;
-2. mismatch / indel rates of the consensus and of a sample of the raw reads, by family size and position,
+2. mismatch / indel rates (% and Phred Q) of the consensus and of a sample of the raw reads, by family size and position,
    and the hmer quality calibration: reported hmer quality (min base quality over the hmer) vs the
    measured indel error rate, by family size, raw reads vs consensus;
 3. disagreement between the mates of a consensus pair;
