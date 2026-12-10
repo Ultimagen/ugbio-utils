@@ -1,0 +1,35 @@
+[project]
+name = "ugbio_sv"
+version = "1.36.2-0"
+requires-python = ">=3.10"
+dependencies = [
+    "ugbio_core",
+    "parasail>=1.3.4,<2.0.0",
+]
+description = "Ultima Genomics structural variant utils"
+authors = [
+    { name = "Maya Levy", email = "maya.levy@ultimagen.com" },
+]
+readme = "README.sv.md"
+
+[project.license]
+text = "Apache-2.0"
+
+[project.scripts]
+run_tests = "pytest:main"
+sv_collect_metrics = "ugbio_sv.collect_metrics:main"
+sv_annotate = "ugbio_sv.annotate:main"
+sv_convert = "ugbio_sv.convert:main"
+sv_link = "ugbio_sv.link:main"
+
+[tool.uv.sources]
+ugbio_core = { workspace = true }
+
+[tool.setuptools.package-data]
+ugbio_sv = ["*.txt"]
+
+[build-system]
+requires = [
+    "setuptools>=61.0",
+]
+build-backend = "setuptools.build_meta"
