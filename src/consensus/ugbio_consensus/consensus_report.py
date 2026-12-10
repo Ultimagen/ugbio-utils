@@ -887,6 +887,8 @@ def run_qc(args: Namespace, samples: list[SampleInputs]) -> tuple[list[str], dic
     qc_args.consensus, qc_args.consensus_index = sample.cram, sample.crai
     qc_args.sample = sample.name
     qc_args.regions, qc_args.contigs = _default_qc_regions(args)
+    # the targets restrict the hmer calibration only with a truth set, as in consensus_qc
+    qc_args.targets = args.targets if args.truth_vcf else None
     an = consensus_qc.run_analysis(qc_args)
     parts, summary = consensus_qc.qc_sections(an, qc_args)
     summary["sample"] = sample.name
