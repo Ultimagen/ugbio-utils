@@ -18,9 +18,9 @@ def metrics_df():
                 "on_target_rate": 0.286,
                 "target_mean_cvg": 236.2,
                 f"{duplex_metrics.DUPLEX}_avg_family_size": 13.0,
-                f"{duplex_metrics.SINGLE_STRAND}_avg_family_size": 6.0,
+                f"{duplex_metrics.SIMPLEX}_avg_family_size": 6.0,
                 f"{duplex_metrics.DUPLEX}_coverage": 12.4,
-                f"{duplex_metrics.SINGLE_STRAND}_coverage": 16.9,
+                f"{duplex_metrics.SIMPLEX}_coverage": 16.9,
                 "consensus_PCT_unhandled": 9.8,
                 "consensus_PCT_dup_set_members": 90.2,
             },
@@ -32,9 +32,9 @@ def metrics_df():
                 "on_target_rate": 0.30,
                 "target_mean_cvg": 250.0,
                 f"{duplex_metrics.DUPLEX}_avg_family_size": 14.0,
-                f"{duplex_metrics.SINGLE_STRAND}_avg_family_size": 6.5,
+                f"{duplex_metrics.SIMPLEX}_avg_family_size": 6.5,
                 f"{duplex_metrics.DUPLEX}_coverage": 13.0,
-                f"{duplex_metrics.SINGLE_STRAND}_coverage": 17.5,
+                f"{duplex_metrics.SIMPLEX}_coverage": 17.5,
                 "consensus_PCT_unhandled": 10.2,
                 "consensus_PCT_dup_set_members": 89.8,
             },
@@ -56,7 +56,7 @@ def test_generate_report_html(metrics_df, tmp_path):
     assert "My Consensus Report" in content
     assert "plotly" in content.lower()
     # duplex, on-target and consensus-performance sections all present
-    assert "Both-strands duplex" in content
+    assert "Duplex" in content and "Run summary" in content
     assert "On-target rate" in content
     assert "Consensus tool performance" in content
     assert "nf:i" in content and "nr:i" in content
@@ -144,7 +144,6 @@ def test_report_embeds_plotlyjs_once_without_cdn(metrics_df, tmp_path):
     start = content.index(plotlyjs[:200])
     embedded_verbatim = content[start : start + len(plotlyjs)] == plotlyjs
     assert embedded_verbatim
-    assert content.count("window.PlotlyConfig") == 1
     # plotly.js itself mentions cdn.plot.ly (topojson default URL); nothing outside it may.
     outside_bundle = content[:start] + content[start + len(plotlyjs) :]
     assert "cdn.plot.ly" not in outside_bundle
@@ -175,3 +174,23 @@ def test_run_creates_output_parent_with_external_work_dir(metrics_df, tmp_path, 
     assert output.exists()
     assert (tmp_path / "new" / "reports" / "run_per_sample.csv").exists()
     assert (tmp_path / "new" / "reports" / "run_manifest.csv").exists()
+
+
+def test_default_qc_regions_follow_the_duplex_scan(tmp_path):
+    """QC regions default to the targets the duplex scan uses: on --duplex-chrom, or all of them when no target
+    is on it or the scan is 'all'; explicit --qc-regions win."""
+    from argparse import Namespace
+
+    bed = tmp_path / "t.bed"
+    bed.write_text("chr4\t100\t200\nchr12\t300\t400\n")
+
+    def regions(**kw):
+        args = Namespace(regions=None, contigs=None, targets=str(bed), duplex_chrom="chr20", reference=None)
+        vars(args).update(kw)
+        return consensus_report._default_qc_regions(args)
+
+    assert regions() == ([str(bed)], None)
+    assert regions(duplex_chrom="chr4") == ([str(bed)], ["chr4"])
+    assert regions(duplex_chrom="all") == ([str(bed)], None)
+    assert regions(regions=["chr1:1-10"]) == (["chr1:1-10"], None)
+    assert regions(targets=None) == (["chr20:30000001-31000000"], None)

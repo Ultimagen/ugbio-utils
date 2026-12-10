@@ -8,8 +8,8 @@ Duplicate marking and performance & duplex reports for the **ReadFuserAlignSort*
 | `mark_duplicates_mi` | *before* `read_fuser` | Assign `MI`/`DS` duplicate families, and with `--use-umi` the `CS` cross-strand duplex tag. |
 | `mark_duplex_consensus` | *after* the consensus is sorted | Write `dx=1` on the consensus reads of CS families whose `po` shows both orientations (F1R2 and F2R1). |
 | `pair_consensus_reads` | *after* `read_fuser`, before alignment | Re-pair the two strand-consensus reads of each pair (shared name, R1/R2 flags) so UA 4.x aligns them as a pair. |
-| `consensus_report` | *after* the pipeline | Per-sample HTML report of alignment, duplication, coverage and duplex family metrics. |
-| `consensus_qc` | *after* the pipeline | Read-level QC of the consensus vs its raw reads on a few regions: representations, error rates, mate / duplex disagreement, hmer quality calibration. |
+| `consensus_report` | *after* the pipeline | Per-sample HTML report of alignment, duplication, coverage and duplex molecule metrics; with `--raw`, also the read-level QC sections of `consensus_qc`. |
+| `consensus_qc` | *after* the pipeline | Read-level QC of the consensus vs its raw reads on a few regions (standalone; the same sections are part of `consensus_report --raw`): representations, error rates, mate / duplex disagreement, hmer quality calibration. |
 
 ## mark_duplicates_mi
 
@@ -182,17 +182,22 @@ nr:i:<n_reverse_strand_reads>
 ```
 
 i.e. which reads were fused, and how many of them were on the forward (+) and
-reverse (−) strand. From these tags the report classifies every consensus read
-and measures family size **directly** (no MI re-grouping needed):
+reverse (−) strand. The report groups the reads into **molecules** by their `CS`
+tag (a read without `CS` is its own molecule) and classifies each molecule:
 
-| Category | Condition | Family size |
-|----------|-----------|-------------|
-| both-strands **duplex** | `nf > 0` and `nr > 0` | `nf + nr` |
-| **single-strand** duplicate | exactly one of `nf`/`nr` is 0 | the non-zero count |
-| **singleton** / pass-through | no `rn` tag | 1 |
+| Category | Condition |
+|----------|-----------|
+| **duplex** | consensus reads on both strands (a read with `nf > 0` and `nr > 0`, or `dx:i:1`) |
+| **simplex** | all its consensus reads are from one strand |
+| **passed_through** | only raw reads passed through without a consensus (no `rn` tag) |
 
-`nf + nr` equals the number of names in `rn`, so the two encodings agree on
-family size; the report cross-checks this and warns on a mismatch.
+**Family size** = raw reads of the molecule = the sum of `nf + nr` over all its
+consensus reads, +1 per passed-through read. A molecule is counted once, when any
+of its reads overlaps the scanned regions; `<category>_n_reads` counts all its
+reads, `<category>_coverage` their aligned bases inside the regions. The same
+molecule rule and family size are used by the QC sections, so their molecule
+counts and families match section 0. `nf + nr` equals the number of names in
+`rn`; the report cross-checks this and warns on a mismatch.
 
 > **A consensus read is identified by the presence of `rn`, never by a strand
 > tag.** Trimmer already emits `rs:i` ("start position in input of segment ...",
@@ -208,8 +213,8 @@ family size; the report cross-checks this and warns on a mismatch.
 
 - **Sorter QC** — alignment, duplication and coverage metrics from
   `sorter_stats_csv` (post-consensus).
-- **Duplex family metrics** — average MI-family size *and* covered depth for
-  duplex families and for single-strand duplicate families, from the `nf`/`nr` tags.
+- **Duplex molecule metrics** — molecules, reads, mean / median family size and
+  covered depth for duplex, simplex and passed-through molecules, from the `nf`/`nr` tags.
   These are scanned over one chromosome (`--duplex-chrom`, default `chr20`) — a
   representative sample that avoids reading the whole (very large) CRAM. When a
   targets BED is given, the scan is restricted to the targeted intervals on that
@@ -220,6 +225,11 @@ family size; the report cross-checks this and warns on a mismatch.
   only. The report is target-agnostic; the exome case is simply "targets given".
 - **Consensus tool performance** — when a `--consensus-log` is supplied, the
   counters parsed from the consensus tool stdout log.
+- **Read-level QC (optional)** — with `--raw` (the CS-marked raw BAM), sections 1-5
+  of `consensus_qc` for the last sample with a CRAM. Regions: `--qc-regions`
+  (`--qc-contigs` restricts BED intervals), else the targets the duplex scan uses,
+  else `<duplex-chrom>:30000001-31000000`. The other QC options (`--truth-vcf`,
+  `--hcr`, `--known-sites`, `--raw-sample`, ...) are the same as `consensus_qc`'s.
 
 All inputs are **local files** — the report does no S3/DB access.
 
@@ -266,6 +276,7 @@ input → singletons → consensus reading order above is preserved in the table
 Outputs (alongside `--output`):
 
 - `<output>.html` — the self-contained HTML report.
+- `<output>.json` — `{"samples": [per-sample metrics], "qc": QC summary or null}`.
 - `<output>_per_sample.csv` — full per-sample metrics table (provenance).
 - `<output>_manifest.csv` — resolved input paths (provenance).
 

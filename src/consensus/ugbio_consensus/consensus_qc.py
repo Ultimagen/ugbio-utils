@@ -310,6 +310,7 @@ def parse_read(aln, ref0, ref):
 
 
 def fam_bin(n):
+    """Family-size bin of a molecule: n = raw reads of the molecule (sum of nf + nr over its consensus reads)."""
     for hi, label in ((2, "2"), (4, "3-4"), (9, "5-9"), (19, "10-19")):
         if n <= hi:
             return label
@@ -317,16 +318,9 @@ def fam_bin(n):
 
 
 FAM_BINS = ["2", "3-4", "5-9", "10-19", "20+"]
-CALIB_FAM_BINS = ["1", "2-3", "4-6", "7-12", "13+"]
+CALIB_FAM_BINS = FAM_BINS
 CALIB_FAM_COLORS = ["#fee08b", "#fdae61", "#f46d43", "#d73027", "#a50026"]
 CALIB_Q_EDGES = [0, 10, 20, 25, 30, 35, 38, 40, 45, 55, 61, 100]
-
-
-def calib_fam_bin(n):
-    for hi, label in ((1, "1"), (3, "2-3"), (6, "4-6"), (12, "7-12")):
-        if n <= hi:
-            return label
-    return "13+"
 
 
 class HmerCalibration:
@@ -482,6 +476,8 @@ class Analysis:
         self.pairing = collections.Counter()
         self.passed_through = 0  # reads in the consensus CRAM without rn (not consensus reads)
         self.calib = {"consensus": HmerCalibration(), "raw": HmerCalibration()}  # section 2
+        self.seen = set()  # molecules already analysed (a molecule overlapping two regions counts once)
+        self.mol_fam = {}  # CS -> family size (raw reads of the molecule)
 
     def run_region(self, cons_file, raw_file, fasta, region):
         a = self.args
@@ -494,6 +490,7 @@ class Analysis:
 
         # consensus reads
         cons = []
+        passed = collections.Counter()  # CS -> passed-through raw reads in the consensus CRAM
         for aln in cons_file.fetch(contig, w0, w1):
             if aln.is_secondary or aln.is_supplementary or aln.is_unmapped:
                 continue
@@ -502,8 +499,7 @@ class Analysis:
                 continue
             if not rd.rn:
                 # raw read passed through into the consensus CRAM (e.g. a duplex singleton): not a consensus
-                if start <= rd.start < end:
-                    self.passed_through += 1
+                passed[rd.cs] += 1
                 continue
             cons.append(rd)
         print(
@@ -553,7 +549,7 @@ class Analysis:
 
         # raw reads
         mols = collections.defaultdict(
-            lambda: {"tmpl": collections.defaultdict(set), "slots": collections.Counter(), "start": 1 << 40}
+            lambda: {"tmpl": collections.defaultdict(set), "slots": collections.Counter(), "start": 1 << 40, "end": 0}
         )
         raw_by_key = {}
         raw_sample = []
@@ -568,6 +564,7 @@ class Analysis:
             m["tmpl"][po].add(aln.query_name)
             m["slots"][f"{po}-{'R' if aln.is_reverse else 'F'}"] += 1
             m["start"] = min(m["start"], aln.reference_start)
+            m["end"] = max(m["end"], aln.reference_end)
             key = (aln.query_name, aln.is_reverse)
             sampled = zlib.crc32(aln.query_name.encode()) % 1000 < thr
             if key in need or sampled:
@@ -584,18 +581,30 @@ class Analysis:
             file=sys.stderr,
         )
 
-        # molecules that belong to this region
+        # molecules that belong to this region: a consensus read (or, for a molecule without
+        # consensus reads, a raw read) overlaps it; each molecule is analysed once
         cons_by_mol = collections.defaultdict(list)
         for rd, kept in zip(cons, cons_kept, strict=True):
             cons_by_mol[rd.cs].append((rd, kept))
+        core = set()
         for cs, lst in cons_by_mol.items():
-            m = mols.get(cs)
-            st = min(r.start for r, _ in lst)
-            if m is None:
-                mols[cs]["start"] = st
+            if any(r0 < end and r0 + ln > start for rd, _ in lst for r0, _, ln in rd.blocks):
+                core.add(cs)
+        for cs, m in mols.items():
+            if cs not in cons_by_mol and m["start"] < end and m["end"] > start:
+                core.add(cs)
+        core -= self.seen
+        self.seen |= core
+        self.passed_through += sum(passed[cs] for cs in core)
+        # family size = raw reads of the molecule: nf + nr summed over its consensus reads,
+        # + its passed-through reads; the raw read count for a molecule without consensus reads
+        for cs in core:
+            lst = cons_by_mol.get(cs)
+            if lst:
+                self.mol_fam[cs] = sum(rd.fam for rd, _ in lst) + passed[cs]
             else:
-                m["start"] = min(m["start"], st)
-        core = {cs for cs, m in mols.items() if start <= m["start"] < end}
+                self.mol_fam[cs] = sum(mols[cs]["slots"].values())
+        mfam = {cs: fam_bin(self.mol_fam[cs]) for cs in core}
 
         # 1. representations
         for cs in core:
@@ -611,6 +620,7 @@ class Analysis:
                     self.pairing["same name" if nm[0] == nm[1] else "different names"] += 1
             self.mol_rows.append(
                 {
+                    "family": self.mol_fam[cs],
                     "templates_F1R2": n1,
                     "templates_F2R1": n2,
                     "raw_slots": sum(1 for s in SLOTS if m["slots"].get(s)),
@@ -624,14 +634,14 @@ class Analysis:
             )
 
         # 2. error rates
-        def add_read(source, rd, kept, cls):
+        def add_read(source, rd, kept, cls, fam):
             self.read_rows.append(
                 {
                     "source": source,
                     "class": cls,
                     "orientation": "R" if rd.rev else "F",
                     "strand": rd.po,
-                    "family": fam_bin(rd.fam) if source == "consensus" else "raw",
+                    "family": fam,
                     "length": rd.length,
                     "aligned": rd.aligned,
                     "clip5": rd.clip5,
@@ -661,16 +671,13 @@ class Analysis:
         truth = bool(a.truth_vcf)
         for cs in core:
             for rd, kept in cons_by_mol.get(cs, []):
-                add_read("consensus", rd, kept, mol_class[cs])
-                self.calib["consensus"].add(
-                    rd, list(rd.events()) if truth else kept, calib_fam_bin(rd.fam), clean, ref0, ref
-                )
+                add_read("consensus", rd, kept, mol_class[cs], mfam[cs])
+                self.calib["consensus"].add(rd, list(rd.events()) if truth else kept, mfam[cs], clean, ref0, ref)
         for rd in raw_sample:
             if rd.cs in core:
                 kept = kept_events(rd)
-                add_read("raw", rd, kept, "raw")
-                fam = len(set().union(*mols[rd.cs]["tmpl"].values()))
-                self.calib["raw"].add(rd, list(rd.events()) if truth else kept, calib_fam_bin(fam), clean, ref0, ref)
+                add_read("raw", rd, kept, "raw", mfam[rd.cs])
+                self.calib["raw"].add(rd, list(rd.events()) if truth else kept, mfam[rd.cs], clean, ref0, ref)
 
         # 3. mates, 4. duplex
         for cs in core:
@@ -680,9 +687,7 @@ class Analysis:
             for po in ("F1R2", "F2R1"):
                 f, r = groups.get(po + "-F", []), groups.get(po + "-R", [])
                 if len(f) == 1 and len(r) == 1:
-                    self._compare(
-                        "mate", f[0], r[0], mol_class[cs], contig, {"family": fam_bin(min(f[0].fam, r[0].fam))}
-                    )
+                    self._compare("mate", f[0], r[0], mol_class[cs], contig, {"family": mfam[cs]})
             for o in ("F", "R"):
                 x, y = groups.get("F1R2-" + o, []), groups.get("F2R1-" + o, [])
                 if len(x) == 1 and len(y) == 1:
@@ -692,7 +697,7 @@ class Analysis:
                         y[0],
                         "duplex",
                         contig,
-                        {"orientation": o, "family": fam_bin(min(x[0].fam, y[0].fam))},
+                        {"orientation": o, "family": mfam[cs]},
                     )
         pairs = collections.defaultdict(dict)
         for rd in raw_sample:
@@ -700,7 +705,7 @@ class Analysis:
                 pairs[rd.name]["R" if rd.rev else "F"] = rd
         for p in pairs.values():
             if len(p) == 2:
-                self._compare("mate", p["F"], p["R"], "raw", contig, {"family": "raw"})
+                self._compare("mate", p["F"], p["R"], "raw", contig, {"family": mfam[p["F"].cs]})
 
         # 5. consensus events that are not in the raw reads
         for cs in core:
@@ -729,7 +734,7 @@ class Analysis:
                         "category": cat,
                         "class": mol_class[cs],
                         "orientation": "R" if rd.rev else "F",
-                        "family": fam_bin(rd.fam),
+                        "family": mfam[cs],
                         "five_prime": rd.five_prime(q),
                         "three_prime": rd.length - 1 - rd.five_prime(q),
                         "edge": edge,
@@ -966,7 +971,17 @@ def kpi(value, label):
     return f'<div class="kpi"><b>{value}</b><span>{html.escape(label)}</span></div>'
 
 
-def build_report(an, args, out):
+QC_NAV = [
+    ("s1", "1. Representations"),
+    ("s2", "2. Error rates"),
+    ("s3", "3. Mates"),
+    ("s4", "4. Duplex"),
+    ("s5", "5. Errors not in raw reads"),
+]
+
+
+def qc_sections(an, args):
+    """HTML of report sections 1-5 (see QC_NAV) and the JSON summary of an analysis."""
     parts = []
     mol = pd.DataFrame(an.mol_rows)
     reads = pd.DataFrame(an.read_rows)
@@ -1023,7 +1038,12 @@ def build_report(an, args, out):
         "Each representation is counted once, even if several consensus reads have it. A strand "
         "needs 2+ raw read pairs to give a consensus pair; a strand with a single raw read pair is passed through "
         "unchanged. Some pipeline versions put such passed-through raw reads into the consensus CRAM (e.g. "
-        "duplex singletons); they have no rn tag and are left out of all sections of this report.</div>",
+        "duplex singletons); they have no rn tag and are left out of all sections of this report.<br>"
+        "<b>Family size</b> = raw reads of the molecule: the sum of nf + nr over all its consensus reads (+1 per "
+        "passed-through read), used for every by-family breakdown, for raw and consensus reads alike. Bins: "
+        + ", ".join(FAM_BINS)
+        + ". A molecule is analysed when any of its consensus reads (or, without consensus reads, any raw read) "
+        "overlaps a region; it is counted once.</div>",
         '<div class="kpis">',
         kpi(f"{len(withc):,}", "molecules with consensus reads"),
         kpi(f"{100 * len(duplex) / max(1, len(withc)):.1f}%", "of them duplex"),
@@ -1190,7 +1210,7 @@ def build_report(an, args, out):
     fam = rate_table(cons, ["family"])
     fam["family"] = pd.Categorical(fam["family"], FAM_BINS)
     fam = fam.sort_values("family")
-    s.append("<h3>By family size (raw reads in the consensus read)</h3>" + table_html(fam))
+    s.append("<h3>By family size (raw reads of the molecule)</h3>" + table_html(fam))
     fig = make_subplots(rows=1, cols=2, subplot_titles=("mismatches / Mb", "indels / Mb"))
     for cls, color in (("simplex", "#636efa"), ("duplex", "#00cc96")):
         t = rate_table(cons[cons["class"] == cls], ["family"])
@@ -1217,7 +1237,7 @@ def build_report(an, args, out):
             showlegend=False,
             line_color=color,
         )
-    fig.update_xaxes(title="raw reads in the consensus read")
+    fig.update_xaxes(title="family size (raw reads of the molecule)")
     fig.update_layout(title="Error rate by family size", height=400)
     s.append(fig_html(fig))
 
@@ -1268,7 +1288,7 @@ def build_report(an, args, out):
     mf = disc_table([r for r in an.mate_rows if r["class"] != "raw"], ["family"])
     if not mf.empty:
         mf["family"] = pd.Categorical(mf["family"], FAM_BINS)
-        s.append("<h3>Consensus mates by family size (smaller of the two)</h3>" + table_html(mf.sort_values("family")))
+        s.append("<h3>Consensus mates by family size</h3>" + table_html(mf.sort_values("family")))
     if an.disc_examples["mate"]:
         s.append(
             "<details><summary>Examples of disagreements between consensus mates</summary>"
@@ -1290,7 +1310,7 @@ def build_report(an, args, out):
     by_fam = disc_table(an.duplex_rows, ["family"])
     if not by_fam.empty:
         by_fam["family"] = pd.Categorical(by_fam["family"], FAM_BINS)
-        s.append("<h3>By family size (smaller of the two)</h3>" + table_html(by_fam.sort_values("family")))
+        s.append("<h3>By family size</h3>" + table_html(by_fam.sort_values("family")))
     if an.disc_examples["duplex"]:
         s.append(
             "<details><summary>Examples of disagreements between duplex reads</summary>"
@@ -1364,28 +1384,16 @@ def build_report(an, args, out):
     s.append("</section>")
     parts.append("\n".join(s))
 
-    regs = ", ".join(args.regions[:5]) + (f" ... ({len(args.regions)} regions)" if len(args.regions) > 5 else "")
-    head = (
-        f"<header><h1>Consensus QC &mdash; {html.escape(args.sample or '')}</h1>"
-        f"<div>regions: {html.escape(regs)} &nbsp;|&nbsp; consensus: "
-        f"{html.escape(args.consensus)}<br>raw: {html.escape(args.raw)} &nbsp;|&nbsp; generated "
-        f"{datetime.datetime.now():%Y-%m-%d %H:%M}</div></header>"
-        '<nav><a href="#s1">1. Representations</a><a href="#s2">2. Error rates</a><a href="#s3">3. Mates</a>'
-        '<a href="#s4">4. Duplex</a><a href="#s5">5. Errors not in raw reads</a></nav>'
-    )
-    doc = (
-        f"<!DOCTYPE html><html><head><meta charset='utf-8'><title>Consensus QC {html.escape(args.sample or '')}"
-        f"</title><style>{CSS}</style><script>document.documentElement.classList.add('js')</script>"
-        f"<script>{plotly.offline.get_plotlyjs()}</script></head><body>{head}<main>"
-        + "\n".join(parts)
-        + "</main></body></html>"
-    )
-    with open(out, "w") as f:
-        f.write(doc)
-
     ctab, ccurve, _ = calib_tables(an)
     summary = {
+        "regions": len(args.regions),
         "molecules": len(mol),
+        "molecules_with_consensus": len(withc),
+        "duplex_molecules": len(duplex),
+        "simplex_molecules": len(simplex),
+        "duplex_avg_family_size": float(duplex.family.mean()) if len(duplex) else None,
+        "simplex_avg_family_size": float(simplex.family.mean()) if len(simplex) else None,
+        "consensus_reads": int((reads["source"] == "consensus").sum()) if not reads.empty else 0,
         "passed_through_raw_reads": an.passed_through,
         "simplex_with_2_representations_pct": float(100 * (simplex.cons_slots == 2).mean()) if len(simplex) else None,
         "duplex_with_4_representations_pct": float(100 * (duplex.cons_slots == 4).mean()) if len(duplex) else None,
@@ -1398,6 +1406,35 @@ def build_report(an, args, out):
         "hmer_calibration": ctab.to_dict(orient="records"),
         "hmer_calibration_bins": ccurve.to_dict(orient="records"),
     }
+    return parts, summary
+
+
+def regions_label(regions):
+    return ", ".join(regions[:5]) + (f" ... ({len(regions)} regions)" if len(regions) > 5 else "")
+
+
+def page_html(title, subtitle_html, nav, sections):
+    """Self-contained HTML page: header, navigation bar ([(anchor, label)]) and sections."""
+    links = "".join(f'<a href="#{a}">{html.escape(label)}</a>' for a, label in nav)
+    return (
+        f"<!DOCTYPE html><html><head><meta charset='utf-8'><title>{html.escape(title)}</title>"
+        f"<style>{CSS}</style><script>document.documentElement.classList.add('js')</script>"
+        f"<script>{plotly.offline.get_plotlyjs()}</script></head><body>"
+        f"<header><h1>{html.escape(title)}</h1><div>{subtitle_html}</div></header>"
+        f"<nav>{links}</nav><main>" + "\n".join(sections) + "</main></body></html>"
+    )
+
+
+def build_report(an, args, out):
+    """Stand-alone QC report (sections 1-5) and its JSON summary."""
+    parts, summary = qc_sections(an, args)
+    sub = (
+        f"regions: {html.escape(regions_label(args.regions))} &nbsp;|&nbsp; consensus: "
+        f"{html.escape(args.consensus)}<br>raw: {html.escape(args.raw)} &nbsp;|&nbsp; generated "
+        f"{datetime.datetime.now():%Y-%m-%d %H:%M}"
+    )
+    with open(out, "w") as f:
+        f.write(page_html(f"Consensus QC \u2014 {args.sample or ''}", sub, QC_NAV, parts))
     with open(out.rsplit(".", 1)[0] + ".json", "w") as f:
         json.dump(summary, f, indent=1, default=str)
 
@@ -1511,8 +1548,8 @@ def calibration_html(an, args):
         "a deletion (charged to the neighbouring hmer of the deleted base). Measured Q = "
         "&minus;10&middot;log10(max(errors, 0.5) / hmers) in reported-Q bins "
         f"{', '.join(f'{a}-{b - 1}' for a, b in zip(CALIB_Q_EDGES[:-1], CALIB_Q_EDGES[1:], strict=True))}; "
-        "a bin is shown if it has at least 1,000 hmers and 0.5% of the family's hmers. Family = raw reads in the "
-        "molecule for raw reads, raw reads fused into the read (nf+nr) for consensus reads. Raw reads are the "
+        "a bin is shown if it has at least 1,000 hmers and 0.5% of the family's hmers. Family = raw reads of the "
+        "molecule (sum of nf + nr over its consensus reads), for raw and consensus reads alike. Raw reads are the "
         f"{100 * args.raw_sample:g}% sample. {mask_note}</div>"
     )
     fmt = {
@@ -1601,40 +1638,67 @@ def select_examples(examples, n):
     return out
 
 
-def main():
-    p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    p.add_argument("--consensus", required=True)
-    p.add_argument("--consensus-index")
-    p.add_argument("--raw", required=True)
+def add_qc_arguments(p, *, standalone=True):
+    """QC options. Stand-alone, --consensus / --raw / --reference / --regions are required; inside
+    consensus_report the consensus CRAM and reference are shared and --raw switches the QC on."""
+    if standalone:
+        p.add_argument("--consensus", required=True)
+        p.add_argument("--consensus-index")
+        p.add_argument("--reference", required=True)
+    p.add_argument("--raw", required=standalone, help="CS-marked raw BAM (mark_duplicates_mi_bam/*.dups.umi.bam)")
     p.add_argument("--raw-index")
-    p.add_argument("--reference", required=True)
-    p.add_argument("--regions", nargs="+", required=True, help="regions (chr:start-end) and / or BED files")
-    p.add_argument("--contigs", nargs="+", help="use only the intervals of these contigs from BED --regions")
+    p.add_argument(
+        "--regions" if standalone else "--qc-regions",
+        dest="regions",
+        nargs="+",
+        required=standalone,
+        help="regions (chr:start-end) and / or BED files",
+    )
+    p.add_argument(
+        "--contigs" if standalone else "--qc-contigs",
+        dest="contigs",
+        nargs="+",
+        help="use only the intervals of these contigs from BED regions",
+    )
     p.add_argument("--known-sites", help="bgzipped, indexed VCF of known variants to mask")
     p.add_argument("--truth-vcf", help="indexed truth VCF of the sample (e.g. GIAB HG002), for the calibration")
     p.add_argument("--hcr", help="BED of the truth high-confidence regions, for the calibration")
-    p.add_argument("--targets", help="BED of the panel targets, for the calibration")
+    if standalone:
+        p.add_argument("--targets", help="BED of the panel targets, for the calibration")
     p.add_argument("--truth-pad", type=int, default=10, help="bases excluded around each truth variant")
     p.add_argument("--min-molecules", type=int, default=2)
     p.add_argument("--min-vaf", type=float, default=0.2)
     p.add_argument("--raw-sample", type=float, default=0.05, help="fraction of raw read pairs for the baseline")
     p.add_argument("--margin", type=int, default=2000)
     p.add_argument("--max-examples", type=int, default=40)
-    p.add_argument("--sample")
-    p.add_argument("--out", required=True)
-    args = p.parse_args()
+
+
+def run_analysis(args):
+    """Expand args.regions and analyse them; returns the Analysis."""
     args.regions = expand_regions(args.regions, set(args.contigs) if args.contigs else None)
     if not args.regions:
-        p.error("no regions to analyse (check --regions / --contigs)")
-
+        raise ValueError("no regions to analyse (check the regions / contigs)")
     cons = open_alignments(args.consensus, args.consensus_index, args.reference)
     raw = open_alignments(args.raw, args.raw_index, args.reference)
-    if not args.sample:
-        args.sample = args.consensus.rsplit("/", 1)[-1].split(".")[0]
     fasta = pysam.FastaFile(args.reference)
     an = Analysis(args)
     for region in args.regions:
         an.run_region(cons, raw, fasta, region)
+    return an
+
+
+def main():
+    p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    add_qc_arguments(p)
+    p.add_argument("--sample")
+    p.add_argument("--out", required=True)
+    args = p.parse_args()
+    if not args.sample:
+        args.sample = args.consensus.rsplit("/", 1)[-1].split(".")[0]
+    try:
+        an = run_analysis(args)
+    except ValueError as e:
+        p.error(str(e))
     build_report(an, args, args.out)
     print(f"wrote {args.out}", file=sys.stderr)
 

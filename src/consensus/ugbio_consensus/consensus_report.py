@@ -9,17 +9,25 @@ Per sample the report covers:
 
 * **Sorter QC** - alignment / duplication / coverage metrics parsed from the
   local ``sorter_stats_csv`` (post-consensus).
-* **Duplex family metrics** - average MI-family size and covered depth for
-  *both-strands duplex* families and for *single-strand duplicate* families,
-  measured directly from the consensus reads' ``nf:i``/``nr:i`` strand tags
-  (forward / reverse read counts) and the ``dx:i:1`` duplex mark - see
-  :mod:`ugbio_consensus.duplex_metrics`.
+* **Duplex family metrics** - molecules (CS families) overlapping the scanned
+  regions, classified duplex / simplex / passed_through, with their family size
+  (raw reads of the molecule = sum of ``nf + nr`` over its consensus reads) and
+  covered depth - see :mod:`ugbio_consensus.duplex_metrics`.
 * **On-target metrics (optional)** - when a ``--targets`` BED is supplied
   (e.g. an exome capture BED), on-target rate and on-target mean coverage from
   the local coverage bedGraph; otherwise genome-wide coverage only.
 
+* **Read-level QC (optional, with --raw)** - sections 1-5 of
+  :mod:`ugbio_consensus.consensus_qc`: representations of a molecule, error rates
+  and hmer quality calibration by family size, mate / duplex disagreement, and
+  consensus errors not in the raw reads, measured against the CS-marked raw BAM.
+  QC regions default to the targets on ``--duplex-chrom`` (the same molecules as
+  the duplex scan), or ``<duplex-chrom>:30000001-31000000`` without targets.
+
 The report is target-agnostic: the Quotient exome case is just the run where a
-targets BED happens to be provided.
+targets BED happens to be provided. Besides the HTML it writes
+``<output>_per_sample.csv`` and ``<output>.json`` (per-sample metrics and the QC
+summary).
 
 CLI
 ---
@@ -67,11 +75,13 @@ from pathlib import Path
 import numpy as np
 import pandas as pd
 import plotly.graph_objects as go
+import plotly.io as pio
+import pysam
 from ugbio_core.bed_utils import BedUtils
 from ugbio_core.logger import logger
 from ugbio_core.sorter_utils import read_sorter_statistics_csv
 
-from ugbio_consensus import duplex_metrics
+from ugbio_consensus import consensus_qc, duplex_metrics
 from ugbio_consensus.consensus_log import parse_consensus_log
 from ugbio_consensus.on_target import compute_coverage_from_bedgraph
 
@@ -101,14 +111,25 @@ DEFAULT_DUPLEX_CHROM = "chr20"
 DUPLEX_CHROM_ALL = "all"
 
 _CATEGORY_LABEL = {
-    duplex_metrics.DUPLEX: "Both-strands duplex",
-    duplex_metrics.SINGLE_STRAND: "Single-strand duplicate",
-    duplex_metrics.SINGLETON: "Singleton / pass-through",
+    duplex_metrics.DUPLEX: "Duplex",
+    duplex_metrics.SIMPLEX: "Simplex",
+    duplex_metrics.PASSED_THROUGH: "Passed-through raw reads",
 }
 _CATEGORY_COLOR = {
     duplex_metrics.DUPLEX: "#2c7fb8",
-    duplex_metrics.SINGLE_STRAND: "#f03b20",
-    duplex_metrics.SINGLETON: "#bdbdbd",
+    duplex_metrics.SIMPLEX: "#f03b20",
+    duplex_metrics.PASSED_THROUGH: "#bdbdbd",
+}
+
+# Table row labels that need their source / definition spelled out.
+_METRIC_LABELS = {
+    "PF_Barcode_reads": "PF_Barcode_reads (sorter: all reads of the file)",
+    "Mismatch_Rate": "Mismatch_Rate (sorter, %: all reads, no germline mask)",
+    "Indel_Rate": "Indel_Rate (sorter, %: all reads, no germline mask)",
+    "consensus_duplex_consensus": "duplex_consensus (always 0: consensus is per strand, see dx)",
+    "consensus_single_strand_consensus": "single_strand_consensus (per-strand consensus reads)",
+    "duplex_scan_reads": "duplex_scan_reads (reads read by the scan)",
+    "duplex_scan_bp": "duplex_scan_bp (scanned region size)",
 }
 
 
@@ -309,7 +330,9 @@ def analyze_sample(  # noqa: PLR0913
         )
         per_cat = fam["per_category"]
         for category in duplex_metrics.CATEGORIES:
+            record[f"{category}_n_molecules"] = per_cat.loc[category, "n_molecules"]
             record[f"{category}_avg_family_size"] = per_cat.loc[category, "avg_family_size"]
+            record[f"{category}_median_family_size"] = per_cat.loc[category, "median_family_size"]
             record[f"{category}_coverage"] = per_cat.loc[category, "coverage"]
             record[f"{category}_n_reads"] = per_cat.loc[category, "n_reads"]
         record["duplex_scan_reads"] = fam["n_reads_scanned"]
@@ -317,7 +340,9 @@ def analyze_sample(  # noqa: PLR0913
     else:
         logger.info("Sample %s has no CRAM; skipping the duplex family scan", sample.name)
         for category in duplex_metrics.CATEGORIES:
+            record[f"{category}_n_molecules"] = None
             record[f"{category}_avg_family_size"] = None
+            record[f"{category}_median_family_size"] = None
             record[f"{category}_coverage"] = None
             record[f"{category}_n_reads"] = None
         record["duplex_scan_reads"] = None
@@ -378,7 +403,8 @@ def build_metrics_table(  # noqa: PLR0913
         scan_chrom = None if scan_all else duplex_chrom
         duplex_intervals = bed_intervals_on_chrom(targets_bed, scan_chrom)
         if not duplex_intervals:
-            logger.warning("No targets on %s; duplex scan will find no reads", duplex_chrom)
+            logger.warning("No targets on %s; scanning the targets on all contigs", duplex_chrom)
+            duplex_intervals = bed_intervals_on_chrom(targets_bed, None)
         logger.info(
             "Duplex scan: %d targeted intervals on %s",
             len(duplex_intervals),
@@ -428,9 +454,9 @@ def summarize(df: pd.DataFrame) -> pd.Series:
         "on_target_rate",
         "target_mean_cvg",
         f"{duplex_metrics.DUPLEX}_avg_family_size",
-        f"{duplex_metrics.SINGLE_STRAND}_avg_family_size",
+        f"{duplex_metrics.SIMPLEX}_avg_family_size",
         f"{duplex_metrics.DUPLEX}_coverage",
-        f"{duplex_metrics.SINGLE_STRAND}_coverage",
+        f"{duplex_metrics.SIMPLEX}_coverage",
     ]
     present = [c for c in cols if c in df.columns]
     return df[present].median(numeric_only=True)
@@ -469,10 +495,10 @@ def build_family_size_figure(df: pd.DataFrame) -> go.Figure:
         df,
         {
             f"{duplex_metrics.DUPLEX}_avg_family_size": _CATEGORY_LABEL[duplex_metrics.DUPLEX],
-            f"{duplex_metrics.SINGLE_STRAND}_avg_family_size": _CATEGORY_LABEL[duplex_metrics.SINGLE_STRAND],
+            f"{duplex_metrics.SIMPLEX}_avg_family_size": _CATEGORY_LABEL[duplex_metrics.SIMPLEX],
         },
-        "Average MI-family size (from nf/nr strand tags)",
-        "Average family size (reads)",
+        "Average family size per molecule (raw reads = sum of nf + nr over the CS family)",
+        "Average family size (raw reads)",
     )
 
 
@@ -482,7 +508,7 @@ def build_duplex_coverage_figure(df: pd.DataFrame) -> go.Figure:
         df,
         {
             f"{duplex_metrics.DUPLEX}_coverage": _CATEGORY_LABEL[duplex_metrics.DUPLEX],
-            f"{duplex_metrics.SINGLE_STRAND}_coverage": _CATEGORY_LABEL[duplex_metrics.SINGLE_STRAND],
+            f"{duplex_metrics.SIMPLEX}_coverage": _CATEGORY_LABEL[duplex_metrics.SIMPLEX],
         },
         "Duplex coverage (consensus-read depth over scanned regions)",
         "Coverage (x)",
@@ -620,7 +646,7 @@ def _build_table_html(df: pd.DataFrame, title: str) -> str:
         cells = "".join(f"<td style='padding:6px 10px;border-top:1px solid #eee'>{_fmt(v)}</td>" for v in values)
         rows += (
             f"<tr><th style='padding:6px 10px;text-align:left;border-top:1px solid #eee;"
-            f"background:#fafafa'>{html.escape(str(label))}</th>{cells}</tr>"
+            f"background:#fafafa'>{html.escape(_METRIC_LABELS.get(str(label), str(label)))}</th>{cells}</tr>"
         )
     return (
         f"<h2 style='font-size:22px;color:#000000'>{html.escape(title)}</h2>"
@@ -629,30 +655,38 @@ def _build_table_html(df: pd.DataFrame, title: str) -> str:
     )
 
 
-def _assemble_html(title: str, tables_html: list[str], figures: list[go.Figure]) -> str:
-    """Assemble a self-contained HTML report from tables and figures."""
-    parts = [
-        "<!DOCTYPE html><html><head><meta charset='utf-8'>",
-        f"<title>{html.escape(title)}</title>",
-        (
-            "</head><body style='font-family: Arial, sans-serif; max-width: 1200px; margin: 0 auto; "
-            "padding: 20px; background:#ffffff; color:#000000;'>"
-        ),
-        f"<h1 style='font-size:34px;'>{html.escape(title)}</h1>",
-        (
-            "<p style='color:#000000'>Consensus tool (ReadFuserAlignSort) performance and duplex metrics. "
-            "Family size and duplex classification are derived from the per-read <code>nf:i</code> / "
-            "<code>nr:i</code> strand tags (forward / reverse read counts), on reads carrying the "
-            "<code>rn</code> consensus tag. A read with <code>dx:i:1</code> (its CS family has both pair "
-            "orientations) counts as duplex even when its own strand counts show one strand only.</p>"
-        ),
-    ]
-    parts.extend(tables_html)
-    for i, fig in enumerate(figures):
-        # Embed plotly.js once (in the first figure) so the report renders offline.
-        parts.append(fig.to_html(full_html=False, include_plotlyjs=(i == 0)))
-    parts.append("</body></html>")
-    return "\n".join(parts)
+_RUN_SUMMARY_NOTE = (
+    "<div class='note'><b>Sources.</b> Sorter metrics (PF_Barcode_reads, Mismatch_Rate, Indel_Rate, PCT_duplicates, "
+    "coverage) cover <b>every read of the file</b>, all contigs, without a germline mask - so their error rates are "
+    "higher than the masked rates of section 2. The duplex columns come from a scan of the consensus CRAM over the "
+    "scanned regions (duplex_scan_bp): reads are grouped into <b>molecules</b> by their <code>CS</code> tag; a "
+    "molecule is counted once when any of its reads overlaps a region. A molecule is <b>duplex</b> when it has "
+    "consensus reads on both strands (a read with both <code>nf:i</code> and <code>nr:i</code> &gt; 0, or marked "
+    "<code>dx:i:1</code>), <b>simplex</b> when all its consensus reads are from one strand, <b>passed_through</b> "
+    "when it has only raw reads passed through without a consensus (no <code>rn</code> tag). <b>Family size</b> "
+    "= raw reads of the molecule = the sum of <code>nf + nr</code> over all its consensus reads (+1 per "
+    "passed-through read); <i>_n_reads</i> counts all reads of the counted molecules, <i>_coverage</i> their "
+    "aligned bases inside the regions. The "
+    "consensus-tool counters come from its stdout log for the whole run: the tool builds one consensus per strand, "
+    "so <i>duplex_consensus</i> is always 0 - duplex molecules are found afterwards (<code>dx</code>).</div>"
+)
+
+
+def _assemble_html(
+    title: str,
+    tables_html: list[str],
+    figures: list[go.Figure],
+    qc_parts: list[str] | None = None,
+    subtitle: str = "",
+) -> str:
+    """Assemble the self-contained HTML report: section 0 (run summary tables and figures), then the
+    read-level QC sections of :mod:`ugbio_consensus.consensus_qc` when given."""
+    section0 = ['<section id="s0"><h2>0. Run summary</h2>', _RUN_SUMMARY_NOTE]
+    section0.extend(tables_html)
+    section0.extend(pio.to_html(fig, full_html=False, include_plotlyjs=False) for fig in figures)
+    section0.append("</section>")
+    nav = [("s0", "0. Run summary")] + (consensus_qc.QC_NAV if qc_parts else [])
+    return consensus_qc.page_html(title, subtitle, nav, ["\n".join(section0), *(qc_parts or [])])
 
 
 def generate_report(
@@ -661,6 +695,8 @@ def generate_report(
     *,
     title: str = "Consensus Tool Report",
     include_summary: bool = True,
+    qc_parts: list[str] | None = None,
+    subtitle: str = "",
 ) -> str:
     """Build the HTML report from a per-sample metrics table.
 
@@ -677,6 +713,10 @@ def generate_report(
         when the rows are not comparable replicates - e.g. the RFAS
         input/singletons/consensus comparison, where a median across the three
         populations is meaningless.
+    qc_parts : list[str] | None, optional
+        HTML of the read-level QC sections (:func:`ugbio_consensus.consensus_qc.qc_sections`).
+    subtitle : str, optional
+        HTML shown under the title (inputs, regions).
 
     Returns
     -------
@@ -706,7 +746,7 @@ def generate_report(
         )
         if f is not None
     ]
-    html = _assemble_html(title, tables, figures)
+    html = _assemble_html(title, tables, figures, qc_parts, subtitle)
     Path(output_html).parent.mkdir(parents=True, exist_ok=True)
     Path(output_html).write_text(html, encoding="utf-8")
     logger.info("Report written to %s", output_html)
@@ -811,7 +851,51 @@ def parse_args(argv: list[str]) -> Namespace:
             "metrics only, skipping the duplex scan (for CRAMs without consensus tags)."
         ),
     )
+
+    qc = ap.add_argument_group(
+        "read-level QC (sections 1-5; on with --raw)",
+        "Run on the sample with a CRAM (the last one, if several). --targets also restricts the hmer calibration. "
+        "Default regions: the --targets intervals on --duplex-chrom (all targets if none / 'all'), else "
+        "<duplex-chrom>:30000001-31000000 (chr20 / 20 for 'all').",
+    )
+    consensus_qc.add_qc_arguments(qc, standalone=False)
     return ap.parse_args(argv)
+
+
+def _default_qc_regions(args: Namespace) -> tuple[list[str], list[str] | None]:
+    """QC regions and contig filter: the targets on --duplex-chrom (as the duplex scan), else a 1 Mb window."""
+    if args.regions:
+        return args.regions, args.contigs
+    if args.targets:
+        if args.contigs or args.duplex_chrom == DUPLEX_CHROM_ALL:
+            return [args.targets], args.contigs
+        if bed_intervals_on_chrom(args.targets, args.duplex_chrom):
+            return [args.targets], [args.duplex_chrom]
+        return [args.targets], None
+    chrom = args.duplex_chrom
+    if chrom == DUPLEX_CHROM_ALL:
+        with pysam.FastaFile(args.reference) as fasta:
+            names = fasta.references
+        chrom = next((c for c in ("chr20", "20") if c in names), names[0])
+    return [f"{chrom}:30000001-31000000"], None
+
+
+def run_qc(args: Namespace, samples: list[SampleInputs]) -> tuple[list[str], dict, str]:
+    """Read-level QC of the consensus sample: (HTML sections, JSON summary, subtitle HTML)."""
+    sample = [s for s in samples if s.cram][-1]
+    qc_args = Namespace(**vars(args))
+    qc_args.consensus, qc_args.consensus_index = sample.cram, sample.crai
+    qc_args.sample = sample.name
+    qc_args.regions, qc_args.contigs = _default_qc_regions(args)
+    an = consensus_qc.run_analysis(qc_args)
+    parts, summary = consensus_qc.qc_sections(an, qc_args)
+    summary["sample"] = sample.name
+    summary["region_list"] = qc_args.regions
+    subtitle = (
+        f"QC sections 1-5: {html.escape(sample.name)} &nbsp;|&nbsp; regions: "
+        f"{html.escape(consensus_qc.regions_label(qc_args.regions))} &nbsp;|&nbsp; raw: {html.escape(args.raw)}"
+    )
+    return parts, summary, subtitle
 
 
 def run(argv: list[str]) -> pd.DataFrame:
@@ -838,7 +922,17 @@ def run(argv: list[str]) -> pd.DataFrame:
     metrics.to_csv(csv_path, index=False)
     pd.DataFrame([asdict(s) for s in samples]).to_csv(os.path.splitext(args.output)[0] + "_manifest.csv", index=False)
 
-    generate_report(metrics, args.output, title=args.title, include_summary=args.summary)
+    qc_parts, qc_summary, subtitle = None, None, ""
+    if args.raw:
+        if not any(s.cram for s in samples):
+            raise SystemExit("--raw needs a sample with a consensus CRAM")
+        qc_parts, qc_summary, subtitle = run_qc(args, samples)
+    with open(os.path.splitext(args.output)[0] + ".json", "w") as f:
+        json.dump({"samples": metrics.to_dict(orient="records"), "qc": qc_summary}, f, indent=1, default=str)
+
+    generate_report(
+        metrics, args.output, title=args.title, include_summary=args.summary, qc_parts=qc_parts, subtitle=subtitle
+    )
     if args.summary:
         logger.info("Summary (median across %d samples):\n%s", len(metrics), summarize(metrics).to_string())
     return metrics
