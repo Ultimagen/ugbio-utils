@@ -221,7 +221,7 @@ def test_json_summary_has_no_nan(tmp_path):
 
     path = tmp_path / "s.json"
     cqc.write_json({"a": float("nan"), "b": [np.float64(np.inf), np.int64(3)], "c": {1: np.nan}}, path)
-    assert json.loads(path.read_text(), parse_constant=lambda c: pytest.fail(c)) == {
+    assert json.loads(path.read_text(), parse_constant=pytest.fail) == {
         "a": None,
         "b": [None, 3],
         "c": {"1": None},

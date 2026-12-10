@@ -364,3 +364,42 @@ def test_molecule_depth_counts_each_molecule_once_per_base(tmp_path):
     per = res["per_category"].loc[duplex_metrics.DUPLEX]
     assert per["mean_depth"] == pytest.approx((110 + 2 * 70) / 1000)
     assert per["median_depth"] == 0
+
+
+@pytest.mark.parametrize(
+    ("read1", "reverse", "mate_reverse", "expected"),
+    [
+        (True, False, True, "F1R2"),
+        (False, True, False, "F1R2"),
+        (True, True, False, "F2R1"),
+        (False, False, True, "F2R1"),
+        (True, False, False, "FF"),
+        (False, True, True, "RR"),
+    ],
+)
+def test_pair_orientation_from_flags(read1, reverse, mate_reverse, expected):
+    hdr = pysam.AlignmentHeader.from_dict({"HD": {"VN": "1.6"}, "SQ": [{"SN": CHROM, "LN": CHROM_LEN}]})
+    read = _paired(hdr, "r", 100, read1=read1, reverse=reverse, mate_reverse=mate_reverse, mi=1)
+    assert duplex_metrics.pair_orientation(read) == expected
+    read.set_tag("xo", "F2R1")
+    assert duplex_metrics.pair_orientation(read, "xo") == "F2R1"
+
+
+def test_consensus_reads_of_both_orientations_are_duplex(tmp_path):
+    """One-strand nf/nr and no dx, but the CS family has F1R2 and F2R1 consensus reads: duplex, as in QC."""
+
+    def reads(hdr):
+        cs = [("CS", "m1", "Z")]
+        return [
+            _make_read(hdr, "a", 100, (3, 0), extra_tags=[*cs, ("po", "F1R2", "Z")]),
+            _make_read(hdr, "b", 120, (0, 2), reverse=True, extra_tags=[*cs, ("po", "F2R1", "Z")]),
+            _make_read(hdr, "c", 140, (4, 0), extra_tags=[("CS", "m2", "Z"), ("po", "F1R2", "Z")]),
+        ]
+
+    res = duplex_metrics.collect_family_metrics_from_strand_tags(
+        _write_bam(tmp_path, reads), [(CHROM, 0, CHROM_LEN)], reference=None
+    )
+    per = res["per_category"]
+    assert per.loc[duplex_metrics.DUPLEX, "n_molecules"] == 1
+    assert per.loc[duplex_metrics.DUPLEX, "avg_family_size"] == 5
+    assert per.loc[duplex_metrics.SIMPLEX, "n_molecules"] == 1

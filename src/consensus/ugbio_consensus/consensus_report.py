@@ -275,6 +275,7 @@ def analyze_sample(  # noqa: PLR0913
     target_size: int | None = None,
     duplex_intervals: list[tuple[str, int | None, int | None]],
     max_duplex_reads: int | None = None,
+    pair_orientation_tag: str = "po",
 ) -> dict:
     """Compute the full metric set for one sample from its local inputs.
 
@@ -294,6 +295,8 @@ def analyze_sample(  # noqa: PLR0913
         the whole duplex chromosome, or its intersection with the targets BED.
     max_duplex_reads : int | None, optional
         Cap on reads scanned for duplex metrics (sampling large targets).
+    pair_orientation_tag : str, optional
+        Pair orientation tag of the consensus reads (default ``po``).
 
     Returns
     -------
@@ -337,6 +340,7 @@ def analyze_sample(  # noqa: PLR0913
             reference,
             index_path=sample.crai_path(),
             max_reads=max_duplex_reads,
+            pair_orientation_tag=pair_orientation_tag,
         )
         per_cat = fam["per_category"]
         for category in duplex_metrics.CATEGORIES:
@@ -379,6 +383,7 @@ def build_metrics_table(  # noqa: PLR0913
     targets_bed: str | None = None,
     duplex_chrom: str = DEFAULT_DUPLEX_CHROM,
     max_duplex_reads: int | None = None,
+    pair_orientation_tag: str = "po",
 ) -> pd.DataFrame:
     """Analyze every sample and return a tidy per-sample metrics table.
 
@@ -401,6 +406,8 @@ def build_metrics_table(  # noqa: PLR0913
         no region limit).
     max_duplex_reads : int | None, optional
         Cap on reads scanned per sample for duplex metrics.
+    pair_orientation_tag : str, optional
+        Pair orientation tag of the consensus reads (default ``po``).
 
     Returns
     -------
@@ -443,6 +450,7 @@ def build_metrics_table(  # noqa: PLR0913
             target_size=target_size,
             duplex_intervals=duplex_intervals,
             max_duplex_reads=max_duplex_reads,
+            pair_orientation_tag=pair_orientation_tag,
         )
         for s in samples
     ]
@@ -1029,6 +1037,7 @@ def run(argv: list[str]) -> pd.DataFrame:
         targets_bed=args.targets,
         duplex_chrom=args.duplex_chrom,
         max_duplex_reads=args.max_duplex_reads,
+        pair_orientation_tag=args.pair_orientation_tag,
     )
 
     # Write the per-sample table as a sidecar CSV, plus the manifest, for provenance.

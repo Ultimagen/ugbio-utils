@@ -15,8 +15,10 @@ grouped into **molecules** by their ``CS`` tag (each read is its own molecule
 when ``CS`` is absent):
 
 * **duplex** - a molecule with a consensus read on both strands: a read with both
-  ``nf`` and ``nr`` > 0, or marked ``dx:i:1`` by ``mark_duplex_consensus`` (reads
-  split by strand before the consensus carry one strand each).
+  ``nf`` and ``nr`` > 0, consensus reads of both pair orientations (F1R2 and F2R1,
+  from the pair orientation tag or the read flags), or a read marked ``dx:i:1`` by
+  ``mark_duplex_consensus`` (reads split by strand before the consensus carry one
+  strand each).
 * **simplex** - a molecule whose consensus reads are all from one strand.
 * **passed_through** - a raw read without ``rn`` (passed through the consensus step
   unchanged); a molecule with no consensus read at all is a passed_through molecule.
@@ -369,6 +371,19 @@ def _resolve_scan_intervals(
     return merged, total_bp, starts_by_chrom
 
 
+def pair_orientation(read: pysam.AlignedSegment, tag: str = "po") -> str:
+    """F1R2 / F2R1 (FF / RR for same-strand pairs) from the pair orientation tag, else from the read and mate
+    reverse flags of a paired read, as ``unpair_rename_by_strand`` derives it; ``?`` for an unpaired read."""
+    if read.has_tag(tag):
+        return read.get_tag(tag)
+    if not read.is_paired:
+        return "?"
+    rev1, rev2 = (read.is_reverse, read.mate_is_reverse) if read.is_read1 else (read.mate_is_reverse, read.is_reverse)
+    if rev1 == rev2:
+        return "RR" if rev1 else "FF"
+    return "F2R1" if rev1 else "F1R2"
+
+
 class _Molecule:
     """Running totals of one molecule (CS family) during the strand-tag scan."""
 
@@ -383,6 +398,7 @@ class _Molecule:
         "segments",
         "size",
         "first_segment",
+        "orientations",
     )
 
     def __init__(self):
@@ -394,12 +410,13 @@ class _Molecule:
         self.passed_reads = 0  # all passed-through reads of the molecule
         self.segments = []  # aligned bases of its reads inside the intervals, for the molecule depth
         self.first_segment = None  # leftmost segment start
+        self.orientations = set()  # pair orientations of its consensus reads
         self.consensus_cov = 0  # aligned bases of its consensus reads inside the intervals
         self.last_start = 0
 
     @property
     def category(self) -> str:
-        if self.duplex:
+        if self.duplex or {"F1R2", "F2R1"} <= self.orientations:
             return DUPLEX
         return SIMPLEX if self.has_consensus else PASSED_THROUGH
 
@@ -411,6 +428,7 @@ def collect_family_metrics_from_strand_tags(  # noqa: C901, PLR0912, PLR0915
     *,
     index_path: str | None = None,
     max_reads: int | None = None,
+    pair_orientation_tag: str = "po",
 ) -> dict:
     """Classify molecules and measure family size and coverage over ``intervals``.
 
@@ -444,6 +462,8 @@ def collect_family_metrics_from_strand_tags(  # noqa: C901, PLR0912, PLR0915
         Stop after this many primary reads (for quick sampling). ``None`` = all.
         When the cap is reached, ``coverage`` and the depths are NaN: the scan saw only a prefix
         of the reads, so it cannot be divided by the full interval length.
+    pair_orientation_tag : str, optional
+        Tag holding the pair orientation of a read (default ``po``); without it, the read flags.
 
     Returns
     -------
@@ -552,6 +572,7 @@ def collect_family_metrics_from_strand_tags(  # noqa: C901, PLR0912, PLR0915
                 continue
             molecule.has_consensus = True
             molecule.duplex |= category == DUPLEX
+            molecule.orientations.add(pair_orientation(read, pair_orientation_tag))
             molecule.consensus_reads += 1
             molecule.consensus_cov += overlap
             if overlap > 0:

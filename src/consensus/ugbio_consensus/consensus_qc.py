@@ -54,6 +54,8 @@ import plotly.offline
 import pysam
 from plotly.subplots import make_subplots
 
+from ugbio_consensus.duplex_metrics import pair_orientation
+
 SLOTS = ["F1R2-F", "F1R2-R", "F2R1-F", "F2R1-R"]
 POS_BIN = 10
 N_POS_BINS = 60
@@ -216,6 +218,7 @@ class Read:
         "dup",
         "read1",
         "dx",
+        "has_qual",
     )
 
     def five_prime(self, qpos):
@@ -269,15 +272,6 @@ def mate_stem(name):
     return name[:-2] if name.endswith(("/1", "/2")) else name
 
 
-def pair_orientation(aln, tag="po"):
-    """F1R2 / F2R1 from the pair orientation tag, else from the flags of a paired read (R1 forward = F1R2)."""
-    if aln.has_tag(tag):
-        return aln.get_tag(tag)
-    if aln.is_paired:
-        return "F1R2" if aln.is_read1 != aln.is_reverse else "F2R1"
-    return "?"
-
-
 def parse_read(aln, ref0, ref, po_tag="po"):
     if aln.query_sequence is None or aln.cigartuples is None:
         return None
@@ -292,7 +286,9 @@ def parse_read(aln, ref0, ref, po_tag="po"):
     seq = np.frombuffer(aln.query_sequence.encode(), np.uint8)
     rd.seq = seq
     qual = aln.query_qualities
-    rd.qual = np.asarray(qual, np.uint8) if qual is not None else np.full(len(seq), 30, np.uint8)
+    # without base qualities (QUAL '*') the read is left out of the quality histogram and the calibration
+    rd.has_qual = qual is not None
+    rd.qual = np.asarray(qual, np.uint8) if rd.has_qual else np.zeros(len(seq), np.uint8)
     rd.length = len(seq)
     rd.blocks, rd.mism, rd.ins, rd.dels = [], [], [], []
     rd.aligned = 0
@@ -375,6 +371,8 @@ class HmerCalibration:
         self.errors = collections.defaultdict(lambda: np.zeros(100, np.int64))
 
     def add(self, rd, events, fam, clean, ref0, ref):
+        if not rd.has_qual:
+            return
         seq, qual = rd.seq, rd.qual
         n = len(seq)
         lo, hi = rd.lclip, rd.length - rd.rclip
@@ -431,12 +429,14 @@ class ErrorProfile:
         idx = np.concatenate([np.arange(q, q + ln) for _, q, ln in rd.blocks]) if rd.blocks else np.empty(0, int)
         five = (rd.length - 1 - idx) if rd.rev else idx
         self.aligned += np.bincount(np.minimum(five // POS_BIN, N_POS_BINS - 1), minlength=N_POS_BINS)
-        self.qual_all += np.bincount(np.minimum(rd.qual[idx], 99), minlength=100)
+        if rd.has_qual:
+            self.qual_all += np.bincount(np.minimum(rd.qual[idx], 99), minlength=100)
         for (kind, _, _), _, q in kept:
             b = min(rd.five_prime(q) // POS_BIN, N_POS_BINS - 1)
             if kind == "X":
                 self.mism[b] += 1
-                self.qual_err[min(rd.qual[q], 99)] += 1
+                if rd.has_qual:
+                    self.qual_err[min(rd.qual[q], 99)] += 1
             elif kind == "I":
                 self.ins[b] += 1
             else:
@@ -544,7 +544,8 @@ class Analysis:
             if rd is None:
                 continue
             if not rd.cs:
-                rd.cs = "read:" + aln.query_name  # no CS: its own molecule, as in the duplex scan
+                # no CS: its own molecule, as in the duplex scan (mates of a QNAME are distinct alignments)
+                rd.cs = f"read:{aln.query_name}:{aln.flag & 0xD0}:{aln.reference_id}:{aln.reference_start}"
             if not rd.rn:
                 # raw read passed through into the consensus CRAM (e.g. a duplex singleton): not a consensus
                 passed[rd.cs] += 1
@@ -565,8 +566,9 @@ class Analysis:
             for key, _, _ in rd.events():
                 ev_mols[key].add(rd.cs)
             mol_blocks[rd.cs].extend((r0, r0 + ln) for r0, _, ln in rd.blocks)
-        # molecules covering a base: the union of the aligned blocks of the molecule's reads (not the gap
-        # between non-overlapping mates)
+            mol_blocks[rd.cs].extend((r0, r0 + ln) for r0, ln, _ in rd.dels)
+        # molecules covering a base: the union of the aligned blocks and deletions of the molecule's reads (not
+        # the gap between non-overlapping mates)
         for blocks in mol_blocks.values():
             cur = None
             for s, e in sorted(blocks):
@@ -1839,6 +1841,13 @@ def run_analysis(args):
     cons = open_alignments(args.consensus, args.consensus_index, args.reference)
     raw = open_alignments(args.raw, args.raw_index, args.reference)
     fasta = pysam.FastaFile(args.reference)
+    known = set(cons.references) & set(raw.references) & set(fasta.references)
+    missing = [r for r in args.regions if r.rsplit(":", 1)[0] not in known]
+    if missing:
+        print(f"skipping {len(missing)} region(s) on contigs missing from the inputs: {missing[:5]}", file=sys.stderr)
+        args.regions = [r for r in args.regions if r not in missing]
+    if not args.regions:
+        raise ValueError("no regions on contigs of the alignments and the reference")
     an = Analysis(args)
     for region in args.regions:
         an.run_region(cons, raw, fasta, region)
