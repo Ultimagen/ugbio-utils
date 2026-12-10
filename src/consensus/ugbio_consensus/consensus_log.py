@@ -8,7 +8,7 @@ The ``read_fuser`` consensus step writes a progress/stats log (the
 
       total=<n_reads>, <n> unhandled, <n> dup_set_members
 
-  the **last** of which gives the cumulative totals for the whole run; and
+  printed every N records, so the last one misses the records read after it; and
 
 * a final summary line::
 
@@ -17,7 +17,11 @@ The ``read_fuser`` consensus step writes a progress/stats log (the
                     other_error: 1006093, dup_sets_merged: 216196151,
                     unchanged_segments: 297230665 }
 
-  counting why segments were merged / left unchanged / skipped.
+  counting why segments were merged / left unchanged / skipped. Newer versions also
+  count the raw reads fused into consensus reads (``consensus_forward_reads`` +
+  ``consensus_reverse_reads``); with ``unchanged_segments`` (raw reads passed
+  through) they give the exact totals of the run, which then replace the progress
+  totals.
 
 This module extracts both into a flat dict of integers plus a couple of derived
 rates (unhandled fraction, merge fraction), so the report can show how the
@@ -44,8 +48,9 @@ def parse_consensus_log(log_path: str) -> dict:
     Returns
     -------
     dict
-        Flat metrics. Progress totals: ``total_reads``, ``unhandled``,
-        ``dup_set_members``. Stats-line counters are passed through verbatim
+        Flat metrics. Run totals: ``total_reads``, ``unhandled``, ``dup_set_members`` - from
+        the final stats line when it has the fused-read counters, else from the last progress
+        line. Stats-line counters are passed through verbatim
         (e.g. ``hmer_too_long``, ``no_clear_hmer_choice``, ``dup_sets_merged``,
         ``unchanged_segments`` ...). Derived: ``PCT_unhandled`` (unhandled /
         total_reads * 100) and ``PCT_dup_set_members`` (dup_set_members /
@@ -65,6 +70,10 @@ def parse_consensus_log(log_path: str) -> dict:
                 for key, value in _KV_RE.findall(s.group(1)):
                     metrics[key] = int(value)
 
+    final = ("consensus_forward_reads", "consensus_reverse_reads", "unchanged_segments")
+    if all(k in metrics for k in final):
+        fused = metrics["consensus_forward_reads"] + metrics["consensus_reverse_reads"]
+        last_total = (fused + metrics["unchanged_segments"], metrics["unchanged_segments"], fused)
     if last_total is not None:
         total_reads, unhandled, dup_set_members = last_total
         metrics["total_reads"] = total_reads
