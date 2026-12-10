@@ -869,7 +869,7 @@ def write_record(  # noqa: C901, PLR0912
             info[key] = float(value)
         else:
             info[key] = (
-                _fmt_float(float(value)) if isinstance(value, (int, float)) and not isinstance(value, bool) else value
+                _fmt_float(float(value)) if isinstance(value, int | float) and not isinstance(value, bool) else value
             )
     for i, sample in enumerate(rec.samples.values()):
         sample["GT"] = (None,)
