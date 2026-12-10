@@ -1307,6 +1307,84 @@ def apply_multi_read_locus_filter(  # noqa: C901, PLR0912, PLR0915
     return df_features_filt_out, filter_info
 
 
+def get_active_signatures(
+    df_signatures_in: pd.DataFrame,
+    excluded_loci: dict[str, pd.Index] | pd.Index | None = None,
+) -> pd.DataFrame:
+    """
+    Drop signature loci removed by upstream locus filters (noisy-locus, multi-read).
+
+    Parameters
+    ----------
+    df_signatures_in : pd.DataFrame
+        Signature dataframe indexed by (chrom, pos), typically after the signature filter query.
+    excluded_loci : dict[str, pd.Index] or pd.Index or None
+        A ``dict`` keyed by signature name removes loci only from that signature; a flat
+        (chrom, pos) index removes them from all signatures. None keeps all loci.
+
+    Returns
+    -------
+    pd.DataFrame
+        The signature loci that remain active, i.e. the loci used for ctDNA VAF and detection.
+    """
+    if excluded_loci is None or len(excluded_loci) == 0:
+        return df_signatures_in
+    if isinstance(excluded_loci, dict) and "signature" in df_signatures_in.columns:
+        # Per-signature precision: drop a locus only for the signature it was filtered from.
+        keep = pd.Series(data=True, index=df_signatures_in.index, dtype=bool)  # noqa: FBT003
+        for sig_name, excl_idx in excluded_loci.items():
+            if len(excl_idx) > 0:
+                is_this_sig = df_signatures_in["signature"] == sig_name
+                is_excl_locus = pd.Series(df_signatures_in.index.isin(excl_idx), index=df_signatures_in.index)
+                keep &= ~(is_this_sig & is_excl_locus)
+        return df_signatures_in[keep]
+    # Flat index fallback (backward compatibility)
+    return df_signatures_in[~df_signatures_in.index.isin(excluded_loci)]
+
+
+def write_filtered_signature_vcf(
+    input_vcf: str,
+    loci: pd.Index,
+    output_vcf: str,
+    filters_description: str | None = None,
+) -> int:
+    """
+    Write the records of a signature VCF whose (chrom, pos) are in ``loci`` to a bgzipped, indexed VCF.
+
+    The original header and records are preserved, so the output is the input signature restricted
+    to the loci that passed the in-memory MRD signature filters.
+
+    Parameters
+    ----------
+    input_vcf : str
+        Signature VCF that was given to the MRD analysis.
+    loci : pd.Index
+        (chrom, pos) MultiIndex of loci to keep (pos is 1-based, as read by ``read_signature``).
+    output_vcf : str
+        Output path, should end with ``.vcf.gz``; a tabix index is created next to it.
+    filters_description : str, optional
+        Added to the header as ``##ugbio_mrd_signature_filters=<description>``.
+
+    Returns
+    -------
+    int
+        Number of records written.
+    """
+    keep = set(zip(loci.get_level_values("chrom").astype(str), loci.get_level_values("pos").astype(int), strict=True))
+    n_written = 0
+    with pysam.VariantFile(input_vcf) as vcf_in:
+        header = vcf_in.header.copy()
+        if filters_description:
+            header.add_meta("ugbio_mrd_signature_filters", filters_description)
+        with pysam.VariantFile(output_vcf, "wz", header=header) as vcf_out:
+            for rec in vcf_in:
+                if (rec.chrom, rec.pos) in keep:
+                    vcf_out.write(rec)
+                    n_written += 1
+    pysam.tabix_index(output_vcf, preset="vcf", force=True)
+    return n_written
+
+
 def get_tf_from_filtered_data(
     df_features_in: pd.DataFrame,
     df_signatures_in: pd.DataFrame,
@@ -1336,23 +1414,7 @@ def get_tf_from_filtered_data(
         avoiding over-correction of other signatures at the same position.
         When None, all signature loci contribute to coverage (backwards-compatible).
     """
-    # Restrict signatures: exclude loci removed by upstream filters.
-    if excluded_loci is not None and len(excluded_loci) > 0:
-        if isinstance(excluded_loci, dict) and "signature" in df_signatures_in.columns:
-            # Per-signature precision: subtract coverage only where that specific
-            # signature's locus was filtered (noise or multi-read), not all signatures.
-            keep = pd.Series(data=True, index=df_signatures_in.index, dtype=bool)  # noqa: FBT003
-            for sig_name, excl_idx in excluded_loci.items():
-                if len(excl_idx) > 0:
-                    is_this_sig = df_signatures_in["signature"] == sig_name
-                    is_excl_locus = pd.Series(df_signatures_in.index.isin(excl_idx), index=df_signatures_in.index)
-                    keep &= ~(is_this_sig & is_excl_locus)
-            df_signatures_active = df_signatures_in[keep]
-        else:
-            # Flat index fallback (backward compatibility)
-            df_signatures_active = df_signatures_in[~df_signatures_in.index.isin(excluded_loci)]
-    else:
-        df_signatures_active = df_signatures_in
+    df_signatures_active = get_active_signatures(df_signatures_in, excluded_loci)
 
     df_features_in_intersected = (
         df_features_in.join(
