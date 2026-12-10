@@ -18,6 +18,7 @@ from ugbio_mrd.mrd_report_renderer import render_analysis_report, render_qc_repo
 
 RESULTS_HTML_REPORT = ".mrd_analysis_report.html"
 QC_HTML_REPORT = ".mrd_qc_report.html"
+MATCHED_FINAL_SIGNATURE_VCF = ".matched_signature.final.vcf.gz"
 BASE_PATH = Path(__file__).parent  # should be: src/mrd/ugbio_mrd
 
 # Default thresholds for optional locus filters.
@@ -662,6 +663,29 @@ def generate_mrd_report(mrd_report_inputs: MrdReportInputs) -> tuple[Path, Path]
         with open(filter_funnel_output_path, "w") as f:
             json.dump({"signature_funnel": filter_funnel, "read_funnel": read_funnel}, f, indent=2)
         logger.info(f"Filter funnel saved to {filter_funnel_output_path}")
+
+        # Persist the matched signature restricted to the loci actually used for detection
+        # (signature filter query minus noisy-locus and multi-read exclusions).
+        df_final_matched = _matched_subset(mrd.get_active_signatures(df_signatures_filt, excluded_per_sig))
+        final_signature_filters = "; ".join(
+            f"{name}: {desc}"
+            for name, desc in (
+                ("signature_filter_query", signature_filter_query),
+                ("noisy_loci", low_quality_read_filter_desc),
+                ("multi_read_locus", multi_read_locus_filter_desc),
+            )
+            if desc
+        )
+        final_matched_vcf = Path(mrd_report_inputs.output_dir) / (
+            mrd_report_inputs.output_basename + MATCHED_FINAL_SIGNATURE_VCF
+        )
+        n_final = mrd.write_filtered_signature_vcf(
+            mrd_report_inputs.matched_signature_vcf,
+            df_final_matched,
+            str(final_matched_vcf),
+            filters_description=final_signature_filters,
+        )
+        logger.info(f"Final matched signature ({n_final} records) saved to {final_matched_vcf}")
     else:
         logger.info("No matched signature — skipping filter funnel output")
 
