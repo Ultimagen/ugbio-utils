@@ -69,6 +69,7 @@ import json
 import os
 import sys
 from argparse import ArgumentParser, Namespace
+from collections import defaultdict
 from dataclasses import asdict, dataclass
 from pathlib import Path
 
@@ -498,18 +499,46 @@ def _clip_histogram(hist: dict, quantile: float = 0.99) -> tuple[list[int], list
     return x, counts, cap
 
 
-def build_histogram_figure(hists: dict, title: str, xaxis: str, yaxis: str, *, percent: bool = False) -> go.Figure:
-    """Simplex vs duplex histogram (category -> {value: count}); the top 1% tail is folded into the last bin."""
+def _bin_width(span: int, n_bins: int) -> int:
+    """Smallest 1/2/5 x 10^k width that covers ``span`` in at most ``n_bins`` bins."""
+    width = 1
+    while True:
+        for step in (1, 2, 5):
+            if span / (width * step) <= n_bins:
+                return width * step
+        width *= 10
+
+
+def build_histogram_figure(  # noqa: PLR0913
+    hists: dict, title: str, xaxis: str, yaxis: str, *, percent: bool = False, n_bins: int | None = None
+) -> go.Figure:
+    """Simplex vs duplex histogram (category -> {value: count}); the top 1% tail is folded into the last bin.
+
+    With ``n_bins``, values are grouped into at most that many equal-width bins (shared by both classes).
+    """
+    clipped = {c: _clip_histogram(hists.get(c) or {}) for c in (duplex_metrics.SIMPLEX, duplex_metrics.DUPLEX)}
+    caps = [cap for x, _, cap in clipped.values() if x]
+    width = _bin_width(max(caps), n_bins) if n_bins and caps else 1
     fig = go.Figure()
-    caps = []
-    for category in (duplex_metrics.SIMPLEX, duplex_metrics.DUPLEX):
-        x, counts, cap = _clip_histogram(hists.get(category) or {})
+    for category, (x, counts, _cap) in clipped.items():
         if not x:
             continue
-        caps.append(cap)
+        binned: dict[int, float] = defaultdict(float)
+        for value, count in zip(x, counts, strict=True):
+            binned[value // width * width] += count
+        starts = sorted(binned)
         total = sum(counts)
-        y = [100 * c / total for c in counts] if percent else counts
-        fig.add_bar(x=x, y=y, name=_CATEGORY_LABEL[category], marker_color=_CATEGORY_COLOR[category], opacity=0.75)
+        y = [100 * binned[s] / total if percent else binned[s] for s in starts]
+        fig.add_bar(
+            x=[s + (width - 1) / 2 for s in starts],
+            y=y,
+            width=width,
+            customdata=[f"{s}-{s + width - 1}" if width > 1 else str(s) for s in starts],
+            hovertemplate="%{customdata}: %{y:,.4g}<extra>" + _CATEGORY_LABEL[category] + "</extra>",
+            name=_CATEGORY_LABEL[category],
+            marker_color=_CATEGORY_COLOR[category],
+            opacity=0.75,
+        )
     if caps:
         title += f" (last bars include the top 1%: {' / '.join(f'{c}+' for c in caps)})"
     fig.update_layout(
@@ -624,11 +653,18 @@ def _run_summary_html(df: pd.DataFrame) -> str:
     for _, r in scanned.iterrows():
         molecules = sum(r.get(f"{c}_n_molecules") or 0 for c in (dup, sim, pt))
         total_reads = r.get("consensus_total_reads")
-        reads_label = "total reads (consensus tool input)"
+        reads_label = "total raw reads (consensus tool input)"
         if total_reads is None or pd.isna(total_reads):
-            total_reads, reads_label = r.get("PF_Barcode_reads"), "total reads (sorter)"
+            total_reads, reads_label = None, "total raw reads (no consensus tool log)"
         aligned = r.get("PCT_PF_Reads_aligned")
+        scan_bp = r.get("duplex_scan_bp")
+        region_mb = (
+            "-"
+            if scan_bp is None or pd.isna(scan_bp)
+            else np.format_float_positional(scan_bp / 1e6, precision=3, fractional=False, trim="-")
+        )
         kpis = [
+            consensus_qc.kpi(region_mb, "analysis regions (Mbp)"),
             consensus_qc.kpi(
                 f"{100 * r[f'{dup}_n_molecules'] / molecules:.1f}%" if molecules else "-",
                 "duplex rate (duplex / all molecules)",
@@ -636,6 +672,7 @@ def _run_summary_html(df: pd.DataFrame) -> str:
             consensus_qc.kpi(_num(r.get(f"{sim}_avg_family_size"), ".1f"), "average family size - simplex"),
             consensus_qc.kpi(_num(r.get(f"{dup}_avg_family_size"), ".1f"), "average family size - duplex"),
             consensus_qc.kpi(_num(total_reads, ",.0f"), reads_label),
+            consensus_qc.kpi(_num(r.get("PF_Barcode_reads"), ",.0f"), "consensus reads (consensus CRAM)"),
             consensus_qc.kpi(_num(r.get(f"{dup}_mean_depth"), ",.1f") + "x", "duplex depth (molecules per base)"),
             consensus_qc.kpi(_num(r.get(f"{sim}_mean_depth"), ",.1f") + "x", "simplex depth (molecules per base)"),
             consensus_qc.kpi(_num(aligned, ".2f") + "%", "reads aligned"),
@@ -664,6 +701,7 @@ def _run_summary_html(df: pd.DataFrame) -> str:
                         "depth (molecules covering the base)",
                         "% of region bases",
                         percent=True,
+                        n_bins=40,
                     )
                 )
             )

@@ -237,10 +237,12 @@ All inputs are **local files** — the report does no S3/DB access.
 
 Report layout:
 
-1. **Run summary** — per scanned sample: duplex rate (duplex / all molecules), average
-   family size of simplex and duplex molecules, total reads (consensus tool input, else
-   sorter PF reads), duplex and simplex depth (mean molecules per base), % reads aligned;
-   then the simplex vs duplex family-size and molecule-depth histograms.
+1. **Run summary** — per scanned sample: analysis regions (Mbp scanned), duplex rate
+   (duplex / all molecules), average family size of simplex and duplex molecules, total raw
+   reads (the consensus tool's input from its log: with `mark_duplicates_mi_targets_bed` only the
+   reads on the padded targets reach the tool), consensus reads (sorter, consensus CRAM), duplex
+   and simplex depth (mean molecules per base), % reads aligned; then the simplex vs duplex
+   family-size and molecule-depth (binned to ~40 bars) histograms.
 2. -5. (with `--raw`) representations, error rates, mates, duplex.
 6. **Per-sample metrics and consensus tool performance** tables, with the metric sources
    (section 2 without `--raw`).

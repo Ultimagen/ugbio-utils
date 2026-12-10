@@ -104,17 +104,29 @@ def test_run_summary_kpis_and_histograms(metrics_df):
             f"{dup}_mean_depth": 3.25,
             f"{sim}_mean_depth": 8.0,
             "consensus_total_reads": 1234567,
+            "PF_Barcode_reads": 45678,
             "PCT_PF_Reads_aligned": 99.5,
+            "duplex_scan_bp": 2_500_000,
         }
     )
     one.attrs[consensus_report._HISTOGRAMS_KEY] = {
         "S1": {"family_size": {dup: {4: 10, 6: 15}, sim: {2: 70}}, "depth": {dup: {0: 5, 3: 95}, sim: {8: 100}}}
     }
     page = consensus_report._run_summary_html(one)
-    for value in ("25.0%", "13.0", "6.0", "1,234,567", "3.2x", "8.0x", "99.50%"):
+    for value in ("2.5", "25.0%", "13.0", "6.0", "1,234,567", "45,678", "3.2x", "8.0x", "99.50%"):
         assert f"<b>{value}</b>" in page
     assert "Family size (raw reads of the molecule)" in page
     assert "Molecule depth over the scanned regions" in page
+
+
+def test_depth_histogram_is_binned():
+    hists = {duplex_metrics.SIMPLEX: {d: 1 for d in range(1000)}, duplex_metrics.DUPLEX: {d: 1 for d in range(300)}}
+    fig = consensus_report.build_histogram_figure(hists, "t", "x", "y", percent=True, n_bins=40)
+    simplex, duplex = fig.data
+    # 99% cap of the simplex = 989 -> 1/2/5 x 10^k width 50 (<= 40 bins), shared by both classes
+    assert simplex.width == duplex.width == 50
+    assert len(simplex.x) == 20 and len(duplex.x) == 6
+    assert sum(simplex.y) == pytest.approx(100)
 
 
 def test_clip_histogram_folds_the_tail():
