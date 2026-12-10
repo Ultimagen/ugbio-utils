@@ -240,7 +240,7 @@ Report layout:
 All counts are in **reads** (raw or consensus; a read pair = 2 reads), never pairs, except
 where the two reads of a pair are compared (mates section: "read pairs compared").
 
-1. **Run summary** — per scanned sample: analysis regions (Mbp scanned), duplex rate
+1. **Run summary** — per scanned sample, a read ledger (whole run: total raw reads = fused + passed through; fused = consensus reads × raw reads per consensus read) and the molecules over the analysis regions (molecules, consensus reads per molecule: 2 simplex, 4 duplex; family size = their product with raw reads per consensus read). Also: analysis regions (Mbp scanned), duplex rate
    (duplex / molecules in the consensus CRAM), average family size of simplex and duplex molecules, total raw
    reads (the consensus tool's input from its log: with `mark_duplicates_mi_targets_bed` only the
    reads on the padded targets reach the tool), raw reads passed through unfused (the tool's

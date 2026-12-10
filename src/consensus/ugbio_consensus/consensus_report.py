@@ -652,6 +652,12 @@ def _num(value: object, fmt: str) -> str:
     return "-" if value is None or pd.isna(value) else format(value, fmt)
 
 
+def _ratio(num: object, den: object) -> float | None:
+    if num is None or den is None or pd.isna(num) or pd.isna(den) or not den:
+        return None
+    return num / den
+
+
 def _run_summary_html(df: pd.DataFrame) -> str:
     """KPIs, family-size and molecule-depth histograms of every sample with a duplex scan."""
     histograms = df.attrs.get(_HISTOGRAMS_KEY, {})
@@ -660,10 +666,11 @@ def _run_summary_html(df: pd.DataFrame) -> str:
     scanned = df[df[f"{dup}_n_molecules"].notna()] if f"{dup}_n_molecules" in df.columns else df.iloc[:0]
     for _, r in scanned.iterrows():
         molecules = sum(r.get(f"{c}_n_molecules") or 0 for c in (dup, sim, pt))
-        total_reads = r.get("consensus_total_reads")
-        reads_label = "total raw reads (consensus tool input)"
-        if total_reads is None or pd.isna(total_reads):
-            total_reads, reads_label = None, "total raw reads (no consensus tool log)"
+        has_log = not pd.isna(r.get("consensus_total_reads", np.nan))
+        fused = r.get("consensus_dup_set_members") if has_log else None
+        consensus_reads = r.get("consensus_single_strand_consensus") if has_log else None
+        if consensus_reads is None or pd.isna(consensus_reads):
+            consensus_reads = r.get("PF_Barcode_reads")
         aligned = r.get("PCT_PF_Reads_aligned")
         scan_bp = r.get("duplex_scan_bp")
         region_mb = (
@@ -671,27 +678,46 @@ def _run_summary_html(df: pd.DataFrame) -> str:
             if scan_bp is None or pd.isna(scan_bp)
             else np.format_float_positional(scan_bp / 1e6, precision=3, fractional=False, trim="-")
         )
-        kpis = [
+        reads_kpis = [
+            consensus_qc.kpi(_num(r.get("consensus_total_reads") if has_log else None, ",.0f"), "total raw reads"),
+            consensus_qc.kpi(_num(fused, ",.0f"), "raw reads fused into consensus reads"),
+            consensus_qc.kpi(
+                _num(r.get("consensus_unhandled") if has_log else None, ",.0f"),
+                "raw reads passed through unfused (to the singletons BAM)",
+            ),
+            consensus_qc.kpi(_num(consensus_reads, ",.0f"), "consensus reads"),
+            consensus_qc.kpi(_num(_ratio(fused, consensus_reads), ".1f"), "raw reads per consensus read"),
+            consensus_qc.kpi(_num(aligned, ".2f") + "%", "consensus reads aligned"),
+        ]
+        molecule_kpis = [
             consensus_qc.kpi(region_mb, "analysis regions (Mbp)"),
+            consensus_qc.kpi(f"{molecules:,.0f}", "molecules (CS families)"),
             consensus_qc.kpi(
                 f"{100 * r[f'{dup}_n_molecules'] / molecules:.1f}%" if molecules else "-",
-                "duplex rate (duplex / molecules in the consensus CRAM)",
+                "duplex rate (duplex / molecules)",
             ),
-            consensus_qc.kpi(_num(r.get(f"{sim}_avg_family_size"), ".1f"), "average family size - simplex"),
-            consensus_qc.kpi(_num(r.get(f"{dup}_avg_family_size"), ".1f"), "average family size - duplex"),
-            consensus_qc.kpi(_num(total_reads, ",.0f"), reads_label),
             consensus_qc.kpi(
-                _num(r.get("consensus_unhandled"), ",.0f"), "raw reads passed through unfused (to the singletons BAM)"
+                _num(_ratio(r.get(f"{sim}_n_reads"), r.get(f"{sim}_n_molecules")), ".1f")
+                + " / "
+                + _num(_ratio(r.get(f"{dup}_n_reads"), r.get(f"{dup}_n_molecules")), ".1f"),
+                "consensus reads per molecule - simplex / duplex",
             ),
-            consensus_qc.kpi(_num(r.get("PF_Barcode_reads"), ",.0f"), "consensus reads (consensus CRAM)"),
+            consensus_qc.kpi(
+                _num(r.get(f"{sim}_avg_family_size"), ".1f"), "family size - simplex (raw reads per molecule)"
+            ),
+            consensus_qc.kpi(
+                _num(r.get(f"{dup}_avg_family_size"), ".1f"), "family size - duplex (raw reads per molecule)"
+            ),
             consensus_qc.kpi(_num(r.get(f"{dup}_mean_depth"), ",.1f") + "x", "duplex depth (molecules per base)"),
             consensus_qc.kpi(_num(r.get(f"{sim}_mean_depth"), ",.1f") + "x", "simplex depth (molecules per base)"),
-            consensus_qc.kpi(_num(aligned, ".2f") + "%", "consensus reads aligned"),
         ]
         block = []
         if len(scanned) > 1:
             block.append(f"<h3>{html.escape(str(r['sample']))}</h3>")
-        block.append('<div class="kpis">' + "".join(kpis) + "</div>")
+        block.append("<h4>Reads (whole run, consensus tool log)</h4>")
+        block.append('<div class="kpis">' + "".join(reads_kpis) + "</div>")
+        block.append("<h4>Molecules (consensus CRAM over the analysis regions)</h4>")
+        block.append('<div class="kpis">' + "".join(molecule_kpis) + "</div>")
         hists = histograms.get(r["sample"])
         if hists:
             block.append(
@@ -721,13 +747,14 @@ def _run_summary_html(df: pd.DataFrame) -> str:
         return '<div class="note">No sample has a consensus CRAM: no duplex scan to summarise.</div>'
     note = (
         '<div class="note"><b>Counting unit: reads</b> (raw or consensus; a read pair = 2 reads, R1 and R2). '
-        "<b>Total raw reads</b> = reads into the consensus tool (whole run) = raw reads fused into consensus reads "
-        "+ raw reads passed through unfused; the tool writes the passed-through reads to the singletons BAM, not "
-        "the consensus CRAM. The other values come from the consensus CRAM: molecules are grouped by their "
-        "<code>CS</code> tag over the analysis regions; "
-        "<b>family size</b> = raw reads of the molecule (sum of <code>nf + nr</code> over its consensus reads; a "
-        "simplex molecule has 2 consensus reads, forward and reverse, a duplex one 4); "
-        "<b>depth</b> = molecules of the class covering a region base, each molecule counted once per base.</div>"
+        "<b>Reads</b>: total raw reads = raw reads fused + raw reads passed through unfused (written to the "
+        "singletons BAM, not the consensus CRAM); raw reads fused = consensus reads &times; raw reads per consensus "
+        "read (the <code>nf + nr</code> of a consensus read). "
+        "<b>Molecules</b> are grouped by their <code>CS</code> tag over the analysis regions; a molecule has a "
+        "forward and a reverse consensus read per strand, so 2 consensus reads when simplex and 4 when duplex. "
+        "<b>Family size</b> = raw reads of the molecule = consensus reads per molecule &times; raw reads per "
+        "consensus read (the sum of <code>nf + nr</code> over its consensus reads). "
+        "<b>Depth</b> = molecules of the class covering a region base, each molecule counted once per base.</div>"
     )
     return note + "\n".join(blocks)
 
