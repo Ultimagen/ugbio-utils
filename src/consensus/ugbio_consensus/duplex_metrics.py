@@ -10,17 +10,23 @@ strand were fused into it::
     nr:i:<n_reverse_strand_reads>
 
 This lets us classify every consensus read and measure family size *directly*,
-without re-grouping reads by their ``MI`` (molecular identifier) tag:
+without re-grouping reads by their ``MI`` (molecular identifier) tag. Reads are
+grouped into **molecules** by their ``CS`` tag (each read is its own molecule
+when ``CS`` is absent):
 
-* **both-strands duplex** - both counts > 0 (the molecule was observed on both
-  strands); family size = ``nf + nr``.
-* **both-strands duplex, marked** - ``dx:i:1`` (written by ``mark_duplex_consensus``): the read's
-  CS family has consensus reads of both pair orientations, though this read has one strand only
-  (the case when reads are split by strand before the consensus); family size = ``nf + nr``.
-* **single-strand duplicate** - exactly one count is 0; family size = the
-  non-zero count.
-* **singleton / pass-through** - no ``rn`` tag (a read the consensus step passed
-  through unchanged); family size = 1.
+* **duplex** - a molecule with a consensus read on both strands: a read with both
+  ``nf`` and ``nr`` > 0, consensus reads of both pair orientations (F1R2 and F2R1,
+  from the pair orientation tag or the read flags), or a read marked ``dx:i:1`` by
+  ``mark_duplex_consensus`` (reads split by strand before the consensus carry one
+  strand each).
+* **simplex** - a molecule whose consensus reads are all from one strand.
+* **passed_through** - a raw read without ``rn`` (passed through the consensus step
+  unchanged); a molecule with no consensus read at all is a passed_through molecule.
+
+**Family size** is a property of the molecule: the sum of ``nf + nr`` over all its
+consensus reads, plus 1 for every passed-through read of the molecule - i.e. the
+number of raw reads the molecule was sequenced as. A molecule belongs to the
+scanned intervals when any of its reads overlaps them, and is counted once.
 
 ``nf + nr`` equals the number of names in ``rn``, so the two encodings agree on
 family size.
@@ -42,6 +48,7 @@ produced without any consensus tags.
 from __future__ import annotations
 
 import bisect
+from array import array
 from collections import defaultdict
 
 import numpy as np
@@ -51,9 +58,20 @@ from ugbio_core.logger import logger
 
 # Family categories, in a fixed order for stable table/column layout.
 DUPLEX = "duplex"
-SINGLE_STRAND = "single_strand"
-SINGLETON = "singleton"
-CATEGORIES = (DUPLEX, SINGLE_STRAND, SINGLETON)
+SIMPLEX = "simplex"
+PASSED_THROUGH = "passed_through"
+CATEGORIES = (DUPLEX, SIMPLEX, PASSED_THROUGH)
+# Former names, kept for callers of the MI-tag fallback (one-read MI family = singleton).
+SINGLE_STRAND = SIMPLEX
+SINGLETON = PASSED_THROUGH
+
+# Molecule (CS family) grouping for the strand-tag scan: reads of one molecule lie within a
+# few hundred bases, so the scan extends each fetch by MOLECULE_PAD_BP to see all reads of a
+# molecule overlapping an interval edge, and closes a molecule once the scan is
+# MOLECULE_FLUSH_BP past its last read.
+MOLECULE_TAG = "CS"
+MOLECULE_PAD_BP = 2_000
+MOLECULE_FLUSH_BP = 10_000
 
 # Consensus read tags written by read_fuser. CONSENSUS_TAG is the discriminator:
 # only fused consensus reads carry it (see the module docstring on why a strand
@@ -161,6 +179,61 @@ def _merge_intervals(intervals: list[tuple[str, int, int]]) -> list[tuple[str, i
     return merged
 
 
+def _segments_in_intervals(read, starts: list[int], intervals: list[tuple[str, int, int]]) -> list[tuple[int, int]]:
+    """Return the read's aligned blocks clipped to the merged intervals, as ``(start, end)`` segments."""
+    segments = []
+    for block_start, block_end in read.get_blocks():
+        idx = bisect.bisect_right(starts, block_end) - 1
+        while idx >= 0:
+            _chrom, i_start, i_end = intervals[idx]
+            if i_end <= block_start:
+                break
+            s, e = max(block_start, i_start), min(block_end, i_end)
+            if s < e:
+                segments.append((s, e))
+            idx -= 1
+    return segments
+
+
+class _DepthSweep:
+    """Per-base depth histogram (depth -> bases, depth > 0) of ``[start, end)`` segments of one chromosome.
+
+    Segments are added in any order; :meth:`advance` sweeps the positions before a boundary that no later
+    segment can start before, so only the segments still open across it are kept in memory.
+    """
+
+    def __init__(self, hist: dict[int, int]):
+        self.hist = hist
+        self.pos = array("q")
+        self.step = array("q")
+        self.depth = 0  # depth at self.last, carried over between sweeps
+        self.last = 0
+
+    def add(self, start: int, end: int) -> None:
+        self.pos.extend((start, end))
+        self.step.extend((1, -1))
+
+    def advance(self, boundary: int | None = None) -> None:
+        """Sweep the events before ``boundary`` (all with ``None``, which also resets for a new chromosome)."""
+        if self.pos:
+            pos, step = np.frombuffer(self.pos, np.int64), np.frombuffer(self.step, np.int64)
+            order = np.argsort(pos, kind="stable")
+            pos, step = pos[order], step[order]
+            cut = len(pos) if boundary is None else int(np.searchsorted(pos, boundary, "left"))
+            if cut:
+                points = np.r_[self.last if self.depth else pos[0], pos[:cut]]
+                depth = np.r_[self.depth, self.depth + np.cumsum(step[:cut])]
+                lengths, depth = np.diff(points), depth[:-1]
+                keep = (lengths > 0) & (depth > 0)
+                for d, bp in enumerate(np.bincount(depth[keep], weights=lengths[keep])):
+                    if bp:
+                        self.hist[d] += int(bp)
+                self.last, self.depth = int(points[-1]), int(depth[-1] + step[cut - 1])
+            self.pos, self.step = array("q", pos[cut:].tolist()), array("q", step[cut:].tolist())
+        if boundary is None:
+            self.depth, self.last = 0, 0
+
+
 def _overlap_with_intervals(read, starts: list[int], intervals: list[tuple[str, int, int]]) -> int:
     """Return the read's aligned bases that fall inside the merged intervals.
 
@@ -184,14 +257,15 @@ def _overlap_with_intervals(read, starts: list[int], intervals: list[tuple[str, 
     return total
 
 
-def _iter_primary_reads_by_chrom(samfile, merged, max_reads):
+def _iter_primary_reads_by_chrom(samfile, merged, max_reads, pad=0):
     """Yield ``(chrom_intervals, read)`` for primary reads, one linear fetch per chromosome.
 
     Rather than a separate ``fetch`` per interval (thousands of tiny CRAM reads
     thrash container decoding), we fetch each chromosome once over its covered
     span and hand back the chromosome's merged intervals for in-memory overlap
     testing. Skips secondary/supplementary/unmapped reads and stops after
-    ``max_reads`` primary reads (``None`` = no cap).
+    ``max_reads`` primary reads (``None`` = no cap). ``pad`` widens the fetch on
+    both sides (reads outside the intervals are yielded; callers test overlap).
     """
     scanned = 0
     by_chrom: dict[str, list[tuple[str, int, int]]] = defaultdict(list)
@@ -199,8 +273,8 @@ def _iter_primary_reads_by_chrom(samfile, merged, max_reads):
         by_chrom[chrom].append((chrom, start, end))
 
     for chrom, chrom_intervals in by_chrom.items():
-        span_start = chrom_intervals[0][1]
-        span_end = chrom_intervals[-1][2]
+        span_start = max(0, chrom_intervals[0][1] - pad)
+        span_end = chrom_intervals[-1][2] + pad
         for read in samfile.fetch(chrom, span_start, span_end):
             if read.is_secondary or read.is_supplementary or read.is_unmapped:
                 continue
@@ -297,22 +371,78 @@ def _resolve_scan_intervals(
     return merged, total_bp, starts_by_chrom
 
 
-def collect_family_metrics_from_strand_tags(
+def pair_orientation(read: pysam.AlignedSegment, tag: str = "po") -> str:
+    """F1R2 / F2R1 (FF / RR for same-strand pairs) from the pair orientation tag, else from the read and mate
+    reverse flags of a paired read, as ``unpair_rename_by_strand`` derives it; ``?`` for an unpaired read."""
+    if read.has_tag(tag):
+        return read.get_tag(tag)
+    if not read.is_paired:
+        return "?"
+    rev1, rev2 = (read.is_reverse, read.mate_is_reverse) if read.is_read1 else (read.mate_is_reverse, read.is_reverse)
+    if rev1 == rev2:
+        return "RR" if rev1 else "FF"
+    return "F2R1" if rev1 else "F1R2"
+
+
+class _Molecule:
+    """Running totals of one molecule (CS family) during the strand-tag scan."""
+
+    __slots__ = (
+        "consensus_cov",
+        "consensus_reads",
+        "duplex",
+        "has_consensus",
+        "last_start",
+        "overlaps",
+        "passed_reads",
+        "segments",
+        "size",
+        "first_segment",
+        "orientations",
+    )
+
+    def __init__(self):
+        self.size = 0  # raw reads: sum of nf + nr of the consensus reads, + 1 per passed-through read
+        self.has_consensus = False
+        self.duplex = False
+        self.overlaps = False
+        self.consensus_reads = 0  # all consensus reads of the molecule
+        self.passed_reads = 0  # all passed-through reads of the molecule
+        self.segments = []  # aligned bases of its reads inside the intervals, for the molecule depth
+        self.first_segment = None  # leftmost segment start
+        self.orientations = set()  # pair orientations of its consensus reads
+        self.consensus_cov = 0  # aligned bases of its consensus reads inside the intervals
+        self.last_start = 0
+
+    @property
+    def category(self) -> str:
+        if self.duplex or {"F1R2", "F2R1"} <= self.orientations:
+            return DUPLEX
+        return SIMPLEX if self.has_consensus else PASSED_THROUGH
+
+
+def collect_family_metrics_from_strand_tags(  # noqa: C901, PLR0912, PLR0915
     cram_path: str,
     intervals: list[tuple[str, int, int]] | None,
     reference: str,
     *,
     index_path: str | None = None,
     max_reads: int | None = None,
+    pair_orientation_tag: str = "po",
 ) -> dict:
-    """Classify consensus reads and measure family size and coverage over ``intervals``.
+    """Classify molecules and measure family size and coverage over ``intervals``.
 
-    For each primary read overlapping the (merged) intervals we read its strand
-    tags (``nf``/``nr``), classify the family, record family size, and add its aligned
-    bases (CIGAR aligned blocks, clipped to the interval; deletions and skips excluded)
-    to that category's covered-base total. Family-size
-    statistics count each read once, at the interval containing its start, so
-    reads spanning an interval boundary are not double-counted.
+    Reads are grouped into molecules by their ``CS`` tag (see the module docstring).
+    A molecule is counted once, when any of its reads overlaps the (merged)
+    intervals; its family size is the sum of ``nf + nr`` over all its consensus
+    reads (+1 per passed-through read), including reads outside the intervals.
+    Read counts are per molecule: a counted molecule adds all its consensus reads
+    to its category and all its passed-through reads to passed_through, including
+    reads outside the intervals. Coverage is per base: each read overlapping the
+    intervals adds its aligned bases inside them (CIGAR aligned blocks; deletions
+    and skips excluded) to the same category. Depth is per molecule: a base is
+    covered once by each counted molecule with a read on it, so ``mean_depth`` is
+    the mean number of molecules of the category covering a base of the intervals.
 
     Parameters
     ----------
@@ -330,35 +460,75 @@ def collect_family_metrics_from_strand_tags(
         Explicit ``.crai`` path (useful when reading from S3 with a local index).
     max_reads : int | None, optional
         Stop after this many primary reads (for quick sampling). ``None`` = all.
-        When the cap is reached, ``coverage`` is NaN: the scan saw only a prefix
+        When the cap is reached, ``coverage`` and the depths are NaN: the scan saw only a prefix
         of the reads, so it cannot be divided by the full interval length.
+    pair_orientation_tag : str, optional
+        Tag holding the pair orientation of a read (default ``po``); without it, the read flags.
 
     Returns
     -------
     dict
         Keys: ``per_category`` (DataFrame indexed by category with columns
-        ``n_reads``, ``avg_family_size``, ``median_family_size``,
-        ``covered_bases``, ``coverage``), ``total_interval_bp``,
+        ``n_molecules``, ``n_reads``, ``avg_family_size``, ``median_family_size``
+        (per molecule), ``covered_bases``, ``coverage``, ``mean_depth``,
+        ``median_depth``), ``total_interval_bp``,
         ``n_reads_scanned``, ``n_unclassified`` (reads with malformed strand tags),
         ``n_size_mismatch`` (consensus reads where ``nf + nr`` disagreed with the
         ``rn`` cardinality), and ``family_size_hist`` (dict category ->
-        ``{family_size: n_reads}``). The histogram replaces the former per-read
-        ``family_sizes`` arrays, whose memory grew with the number of reads scanned
-        and so could not survive a whole-CRAM scan.
+        ``{family_size: n_molecules}``) and ``depth_hist`` (dict category ->
+        ``{molecule depth: bases}``, including depth 0). Family sizes are kept as a
+        histogram so memory does not grow with the number of molecules of a
+        whole-CRAM scan.
     """
-    # Family sizes are accumulated as a {size: count} histogram per category, not as
-    # one list entry per read. A whole-CRAM scan (intervals=None) classifies every
-    # primary read, so a per-read list grows without bound - 198e6 reads cost ~2 GB
-    # and OOM-killed the 4 GiB report task. The histogram is bounded by the number of
-    # distinct family sizes and gives the same mean and an exact median.
     family_size_hist: dict[str, dict[int, int]] = {c: defaultdict(int) for c in CATEGORIES}
-    n_reads_per_category: dict[str, int] = dict.fromkeys(CATEGORIES, 0)
-    size_sum_per_category: dict[str, int] = dict.fromkeys(CATEGORIES, 0)
+    n_molecules: dict[str, int] = dict.fromkeys(CATEGORIES, 0)
+    size_sum: dict[str, int] = dict.fromkeys(CATEGORIES, 0)
+    n_reads: dict[str, int] = dict.fromkeys(CATEGORIES, 0)
     covered_bases: dict[str, int] = dict.fromkeys(CATEGORIES, 0)
+    # molecule depth: the bases each counted molecule covers (union of its reads), swept per chromosome
+    depth_hist: dict[str, dict[int, int]] = {c: defaultdict(int) for c in CATEGORIES}
+    depth = {c: _DepthSweep(depth_hist[c]) for c in CATEGORIES}
     n_reads_scanned = 0
     n_unclassified = 0
     n_size_mismatch = 0
     total_bp = 0
+    open_molecules: dict[object, _Molecule] = {}
+
+    def close(molecule: _Molecule) -> None:
+        if not molecule.overlaps:
+            return
+        category = molecule.category
+        n_molecules[category] += 1
+        size_sum[category] += molecule.size
+        family_size_hist[category][molecule.size] += 1
+        n_reads[category] += molecule.consensus_reads
+        n_reads[PASSED_THROUGH] += molecule.passed_reads
+        covered_bases[category] += molecule.consensus_cov
+        cur = None
+        for s, e in sorted(molecule.segments):
+            if cur and s <= cur[1]:
+                cur[1] = max(cur[1], e)
+                continue
+            if cur:
+                depth[category].add(*cur)
+            cur = [s, e]
+        if cur:
+            depth[category].add(*cur)
+
+    def flush(before: int | None, read_start: int = 0) -> None:
+        done = [k for k, m in open_molecules.items() if before is None or m.last_start < before]
+        for k in done:
+            close(open_molecules.pop(k))
+        if before is None:
+            boundary = None
+        else:
+            # no later segment starts before the current read or an open molecule's first segment
+            boundary = min(
+                (m.first_segment for m in open_molecules.values() if m.first_segment is not None), default=read_start
+            )
+            boundary = min(boundary, read_start)
+        for c in CATEGORIES:
+            depth[c].advance(boundary)
 
     open_kwargs = {"reference_filename": reference}
     if index_path is not None:
@@ -366,35 +536,52 @@ def collect_family_metrics_from_strand_tags(
 
     with pysam.AlignmentFile(cram_path, "rc", **open_kwargs) as samfile:
         merged, total_bp, starts_by_chrom = _resolve_scan_intervals(samfile, intervals)
-
-        for chrom_intervals, read in _iter_primary_reads_by_chrom(samfile, merged, max_reads):
+        chrom = None
+        next_flush = 0
+        for chrom_intervals, read in _iter_primary_reads_by_chrom(samfile, merged, max_reads, pad=MOLECULE_PAD_BP):
             n_reads_scanned += 1
+            if chrom_intervals[0][0] != chrom:
+                flush(None)
+                chrom, next_flush = chrom_intervals[0][0], 0
+            if read.reference_start >= next_flush:
+                flush(read.reference_start - MOLECULE_FLUSH_BP, read.reference_start)
+                next_flush = read.reference_start + MOLECULE_FLUSH_BP // 10
 
-            # Coverage: aligned bases inside the (disjoint) intervals on this chromosome.
-            starts = starts_by_chrom[chrom_intervals[0][0]]
-            overlap = _overlap_with_intervals(read, starts, chrom_intervals)
-            if overlap <= 0:
-                continue
-
+            segments = _segments_in_intervals(read, starts_by_chrom[chrom], chrom_intervals)
+            overlap = sum(e - s for s, e in segments)
             classified = _classify_read(read)
             if classified is None:
                 # Malformed strand tags - excluded from family stats.
-                n_unclassified += 1
+                n_unclassified += overlap > 0
                 continue
             category, size = classified
-
-            # Consistency check: nf + nr must equal the number of names in rn. A
-            # mismatch means the tags disagree about family size, so the counts
-            # cannot be trusted; report it rather than silently using them.
-            rn_size = _rn_cardinality(read)
-            if rn_size is not None and rn_size != size:
-                n_size_mismatch += 1
-
-            covered_bases[category] += overlap
-            # Count each family once, at the read start (avoids double-counting straddlers).
-            family_size_hist[category][size] += 1
-            n_reads_per_category[category] += 1
-            size_sum_per_category[category] += size
+            key = read.get_tag(MOLECULE_TAG) if read.has_tag(MOLECULE_TAG) else ("read", n_reads_scanned)
+            molecule = open_molecules.get(key)
+            if molecule is None:
+                molecule = open_molecules[key] = _Molecule()
+            molecule.last_start = read.reference_start
+            molecule.size += size
+            molecule.overlaps |= overlap > 0
+            molecule.segments.extend(segments)
+            if segments:
+                first = min(s for s, _ in segments)
+                molecule.first_segment = first if molecule.first_segment is None else min(molecule.first_segment, first)
+            if not is_consensus_read(read):
+                molecule.passed_reads += 1
+                covered_bases[PASSED_THROUGH] += overlap
+                continue
+            molecule.has_consensus = True
+            molecule.duplex |= category == DUPLEX
+            molecule.orientations.add(pair_orientation(read, pair_orientation_tag))
+            molecule.consensus_reads += 1
+            molecule.consensus_cov += overlap
+            if overlap > 0:
+                # Consistency check: nf + nr must equal the number of names in rn; report a
+                # mismatch rather than silently trusting the counts.
+                rn_size = _rn_cardinality(read)
+                if rn_size is not None and rn_size != size:
+                    n_size_mismatch += 1
+        flush(None)
 
     # A capped scan saw only a prefix of the reads but total_bp spans every interval, so the
     # ratio would understate coverage; report it as unknown instead.
@@ -402,14 +589,23 @@ def collect_family_metrics_from_strand_tags(
     if capped:
         logger.info("Read cap of %d reached; coverage is not reported for a partial scan", max_reads)
     rows = {}
+    if capped:
+        # the depth of a prefix of the reads is not the region's depth distribution
+        depth_hist = {c: {} for c in CATEGORIES}
     for category in CATEGORIES:
-        n_cat = n_reads_per_category[category]
+        hist = depth_hist[category]
+        if not capped:
+            hist[0] = total_bp - sum(hist.values())
+        n_mol = n_molecules[category]
         rows[category] = {
-            "n_reads": n_cat,
-            "avg_family_size": size_sum_per_category[category] / n_cat if n_cat else np.nan,
-            "median_family_size": _median_from_histogram(family_size_hist[category], n_cat),
+            "n_molecules": n_mol,
+            "n_reads": n_reads[category],
+            "avg_family_size": size_sum[category] / n_mol if n_mol else np.nan,
+            "median_family_size": _median_from_histogram(family_size_hist[category], n_mol),
             "covered_bases": covered_bases[category],
             "coverage": covered_bases[category] / total_bp if total_bp and not capped else np.nan,
+            "mean_depth": sum(d * bp for d, bp in hist.items()) / total_bp if total_bp and not capped else np.nan,
+            "median_depth": _median_from_histogram(hist, total_bp) if total_bp and not capped else np.nan,
         }
     per_category = pd.DataFrame.from_dict(rows, orient="index")
     per_category.index.name = "category"
@@ -437,6 +633,7 @@ def collect_family_metrics_from_strand_tags(
         "n_unclassified": n_unclassified,
         "n_size_mismatch": n_size_mismatch,
         "family_size_hist": {c: dict(family_size_hist[c]) for c in CATEGORIES},
+        "depth_hist": {c: {d: bp for d, bp in sorted(depth_hist[c].items()) if bp} for c in CATEGORIES},
     }
 
 

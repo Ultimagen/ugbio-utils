@@ -46,3 +46,17 @@ def test_parse_missing_pieces_are_absent(tmp_path):
     metrics = parse_consensus_log(str(p))
     assert metrics == {"hmer_too_long": 5}
     assert "total_reads" not in metrics
+
+
+def test_final_stats_give_the_exact_totals(tmp_path):
+    """The last progress line misses the tail of the run; the fused + passed-through counters do not."""
+    p = tmp_path / "final.log"
+    p.write_text(
+        "total=200020, 17525 unhandled, 182495 dup_set_members\n"
+        "stats=Stats { unchanged_segments: 20551, consensus_forward_reads: 110275, consensus_reverse_reads: 110336 }\n",
+        encoding="utf-8",
+    )
+    metrics = parse_consensus_log(str(p))
+    assert metrics["total_reads"] == 241_162
+    assert metrics["unhandled"] == 20_551
+    assert metrics["dup_set_members"] == 220_611
