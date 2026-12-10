@@ -193,19 +193,43 @@ def _segments_in_intervals(read, starts: list[int], intervals: list[tuple[str, i
     return segments
 
 
-def _depth_histogram(starts: array, ends: array, hist: dict[int, int]) -> None:
-    """Add the per-base depth of the ``[start, end)`` segments to ``hist`` (depth -> bases), depth > 0 only."""
-    if not starts:
-        return
-    pos = np.concatenate([np.frombuffer(starts, np.int64), np.frombuffer(ends, np.int64)])
-    step = np.concatenate([np.ones(len(starts), np.int64), -np.ones(len(ends), np.int64)])
-    order = np.argsort(pos, kind="stable")
-    pos, depth = pos[order], np.cumsum(step[order])
-    lengths, depth = np.diff(pos), depth[:-1]
-    keep = (lengths > 0) & (depth > 0)
-    for d, bp in enumerate(np.bincount(depth[keep], weights=lengths[keep])):
-        if bp:
-            hist[d] += int(bp)
+class _DepthSweep:
+    """Per-base depth histogram (depth -> bases, depth > 0) of ``[start, end)`` segments of one chromosome.
+
+    Segments are added in any order; :meth:`advance` sweeps the positions before a boundary that no later
+    segment can start before, so only the segments still open across it are kept in memory.
+    """
+
+    def __init__(self, hist: dict[int, int]):
+        self.hist = hist
+        self.pos = array("q")
+        self.step = array("q")
+        self.depth = 0  # depth at self.last, carried over between sweeps
+        self.last = 0
+
+    def add(self, start: int, end: int) -> None:
+        self.pos.extend((start, end))
+        self.step.extend((1, -1))
+
+    def advance(self, boundary: int | None = None) -> None:
+        """Sweep the events before ``boundary`` (all with ``None``, which also resets for a new chromosome)."""
+        if self.pos:
+            pos, step = np.frombuffer(self.pos, np.int64), np.frombuffer(self.step, np.int64)
+            order = np.argsort(pos, kind="stable")
+            pos, step = pos[order], step[order]
+            cut = len(pos) if boundary is None else int(np.searchsorted(pos, boundary, "left"))
+            if cut:
+                points = np.r_[self.last if self.depth else pos[0], pos[:cut]]
+                depth = np.r_[self.depth, self.depth + np.cumsum(step[:cut])]
+                lengths, depth = np.diff(points), depth[:-1]
+                keep = (lengths > 0) & (depth > 0)
+                for d, bp in enumerate(np.bincount(depth[keep], weights=lengths[keep])):
+                    if bp:
+                        self.hist[d] += int(bp)
+                self.last, self.depth = int(points[-1]), int(depth[-1] + step[cut - 1])
+            self.pos, self.step = array("q", pos[cut:].tolist()), array("q", step[cut:].tolist())
+        if boundary is None:
+            self.depth, self.last = 0, 0
 
 
 def _overlap_with_intervals(read, starts: list[int], intervals: list[tuple[str, int, int]]) -> int:
@@ -358,6 +382,7 @@ class _Molecule:
         "passed_reads",
         "segments",
         "size",
+        "first_segment",
     )
 
     def __init__(self):
@@ -368,6 +393,7 @@ class _Molecule:
         self.consensus_reads = 0  # all consensus reads of the molecule
         self.passed_reads = 0  # all passed-through reads of the molecule
         self.segments = []  # aligned bases of its reads inside the intervals, for the molecule depth
+        self.first_segment = None  # leftmost segment start
         self.consensus_cov = 0  # aligned bases of its consensus reads inside the intervals
         self.last_start = 0
 
@@ -441,8 +467,7 @@ def collect_family_metrics_from_strand_tags(  # noqa: C901, PLR0912, PLR0915
     covered_bases: dict[str, int] = dict.fromkeys(CATEGORIES, 0)
     # molecule depth: the bases each counted molecule covers (union of its reads), swept per chromosome
     depth_hist: dict[str, dict[int, int]] = {c: defaultdict(int) for c in CATEGORIES}
-    depth_starts = {c: array("q") for c in CATEGORIES}
-    depth_ends = {c: array("q") for c in CATEGORIES}
+    depth = {c: _DepthSweep(depth_hist[c]) for c in CATEGORIES}
     n_reads_scanned = 0
     n_unclassified = 0
     n_size_mismatch = 0
@@ -459,24 +484,31 @@ def collect_family_metrics_from_strand_tags(  # noqa: C901, PLR0912, PLR0915
         n_reads[category] += molecule.consensus_reads
         n_reads[PASSED_THROUGH] += molecule.passed_reads
         covered_bases[category] += molecule.consensus_cov
-        end = -1
+        cur = None
         for s, e in sorted(molecule.segments):
-            if s >= end:
-                depth_starts[category].append(s)
-                depth_ends[category].append(e)
-                end = e
-            elif e > end:
-                depth_ends[category][-1] = e
-                end = e
+            if cur and s <= cur[1]:
+                cur[1] = max(cur[1], e)
+                continue
+            if cur:
+                depth[category].add(*cur)
+            cur = [s, e]
+        if cur:
+            depth[category].add(*cur)
 
-    def flush(before: int | None) -> None:
+    def flush(before: int | None, read_start: int = 0) -> None:
         done = [k for k, m in open_molecules.items() if before is None or m.last_start < before]
         for k in done:
             close(open_molecules.pop(k))
         if before is None:
-            for c in CATEGORIES:
-                _depth_histogram(depth_starts[c], depth_ends[c], depth_hist[c])
-                depth_starts[c], depth_ends[c] = array("q"), array("q")
+            boundary = None
+        else:
+            # no later segment starts before the current read or an open molecule's first segment
+            boundary = min(
+                (m.first_segment for m in open_molecules.values() if m.first_segment is not None), default=read_start
+            )
+            boundary = min(boundary, read_start)
+        for c in CATEGORIES:
+            depth[c].advance(boundary)
 
     open_kwargs = {"reference_filename": reference}
     if index_path is not None:
@@ -492,7 +524,7 @@ def collect_family_metrics_from_strand_tags(  # noqa: C901, PLR0912, PLR0915
                 flush(None)
                 chrom, next_flush = chrom_intervals[0][0], 0
             if read.reference_start >= next_flush:
-                flush(read.reference_start - MOLECULE_FLUSH_BP)
+                flush(read.reference_start - MOLECULE_FLUSH_BP, read.reference_start)
                 next_flush = read.reference_start + MOLECULE_FLUSH_BP // 10
 
             segments = _segments_in_intervals(read, starts_by_chrom[chrom], chrom_intervals)
@@ -511,6 +543,9 @@ def collect_family_metrics_from_strand_tags(  # noqa: C901, PLR0912, PLR0915
             molecule.size += size
             molecule.overlaps |= overlap > 0
             molecule.segments.extend(segments)
+            if segments:
+                first = min(s for s, _ in segments)
+                molecule.first_segment = first if molecule.first_segment is None else min(molecule.first_segment, first)
             if not is_consensus_read(read):
                 molecule.passed_reads += 1
                 covered_bases[PASSED_THROUGH] += overlap
@@ -533,6 +568,9 @@ def collect_family_metrics_from_strand_tags(  # noqa: C901, PLR0912, PLR0915
     if capped:
         logger.info("Read cap of %d reached; coverage is not reported for a partial scan", max_reads)
     rows = {}
+    if capped:
+        # the depth of a prefix of the reads is not the region's depth distribution
+        depth_hist = {c: {} for c in CATEGORIES}
     for category in CATEGORIES:
         hist = depth_hist[category]
         if not capped:

@@ -1,5 +1,6 @@
 """Report table/figure assembly from a synthetic per-sample metrics table."""
 
+import numpy as np
 import pandas as pd
 import pytest
 from plotly.offline import get_plotlyjs
@@ -126,9 +127,17 @@ def test_run_summary_kpis_and_histograms(metrics_df):
     assert "Family size (raw reads of the molecule)" in page
     assert "Molecule depth over the scanned regions" in page
 
+    # older tool versions split consensus reads into per-strand and duplex; a capped scan has no depth
+    old = one.assign(consensus_duplex_consensus=4322, **{f"{dup}_mean_depth": np.nan, f"{sim}_mean_depth": np.nan})
+    old.attrs[consensus_report._HISTOGRAMS_KEY] = {"S1": {"family_size": {sim: {2: 70}}, "depth": {dup: {}, sim: {}}}}
+    page = consensus_report._run_summary_html(old)
+    assert "<b>50,000</b>" in page
+    assert "<b>-</b>" in page and "<b>-x</b>" not in page
+    assert "Molecule depth over the scanned regions" not in page
+
 
 def test_depth_histogram_is_binned():
-    hists = {duplex_metrics.SIMPLEX: {d: 1 for d in range(1000)}, duplex_metrics.DUPLEX: {d: 1 for d in range(300)}}
+    hists = {duplex_metrics.SIMPLEX: dict.fromkeys(range(1000), 1), duplex_metrics.DUPLEX: dict.fromkeys(range(300), 1)}
     fig = consensus_report.build_histogram_figure(hists, "t", "x", "y", percent=True, n_bins=40)
     simplex, duplex = fig.data
     # 99% cap of the simplex = 989 -> 1/2/5 x 10^k width 50 (<= 40 bins), shared by both classes
@@ -140,6 +149,8 @@ def test_depth_histogram_is_binned():
 def test_clip_histogram_folds_the_tail():
     x, counts, cap = consensus_report._clip_histogram({1: 50, 2: 49, 10: 1}, quantile=0.99)
     assert (x, counts, cap) == ([1, 2], [50, 50], 2)
+    # uncovered bases (depth 0) are drawn but do not set the cap
+    assert consensus_report._clip_histogram({0: 990, 5: 5, 8: 5}) == ([0, 5, 8], [990, 5, 5], 8)
 
 
 @pytest.fixture

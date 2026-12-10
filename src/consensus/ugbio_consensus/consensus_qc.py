@@ -38,6 +38,7 @@ Example:
 import argparse
 import collections
 import datetime
+import gzip
 import html
 import json
 import sys
@@ -84,13 +85,27 @@ def s3_exists(uri):
 
 
 def open_alignments(path, index, reference):
-    if index is None:
+    # a local file's index is found by pysam (.bai/.csi/.crai, with or without the file suffix); a presigned
+    # URL hides the index, so an S3 one is looked up explicitly
+    if index is None and path.startswith("s3://"):
         candidates = [path + ".crai"] if path.endswith(".cram") else [path + ".bai", path + ".csi"]
-        index = next((c for c in candidates if (s3_exists(c) if c.startswith("s3://") else True)), None)
+        index = next((c for c in candidates if s3_exists(c)), None)
+    if index and index.startswith("s3://"):
+        index = presign(index)
     if path.startswith("s3://"):
         path = presign(path)
-        index = presign(index) if index else None
     return pysam.AlignmentFile(path, index_filename=index, reference_filename=reference)
+
+
+def read_bytes(path):
+    """Content of a local file or an s3:// object, gunzipped when the name ends in .gz."""
+    if path.startswith("s3://"):
+        bucket, key = _s3_split(path)
+        data = boto3.client("s3").get_object(Bucket=bucket, Key=key)["Body"].read()
+    else:
+        with open(path, "rb") as f:
+            data = f.read()
+    return gzip.decompress(data) if path.endswith(".gz") else data
 
 
 def parse_region(text):
@@ -114,12 +129,11 @@ def known_positions(path, contig, start, end):
 def read_bed(path):
     """{contig: sorted, merged (overlapping or adjacent) 0-based half-open intervals} of a BED file (may be gzipped)."""
     d = collections.defaultdict(list)
-    with pysam.BGZFile(path) if path.endswith(".gz") else open(path, "rb") as f:
-        for line in f.read().decode().splitlines():
-            if not line.strip() or line.startswith(("#", "track", "browser")):
-                continue
-            c, s, e = line.split()[:3]
-            d[c].append((int(s), int(e)))
+    for line in read_bytes(path).decode().splitlines():
+        if not line.strip() or line.startswith(("#", "track", "browser")):
+            continue
+        c, s, e = line.split()[:3]
+        d[c].append((int(s), int(e)))
     merged = {}
     for c, ivs in d.items():
         out = []
@@ -201,6 +215,7 @@ class Read:
         "rn",
         "dup",
         "read1",
+        "dx",
     )
 
     def five_prime(self, qpos):
@@ -249,7 +264,21 @@ class Read:
         return None
 
 
-def parse_read(aln, ref0, ref):
+def mate_stem(name):
+    """QNAME without a /1 or /2 mate suffix, as unpair_rename_by_strand names the reads listed in rn."""
+    return name[:-2] if name.endswith(("/1", "/2")) else name
+
+
+def pair_orientation(aln, tag="po"):
+    """F1R2 / F2R1 from the pair orientation tag, else from the flags of a paired read (R1 forward = F1R2)."""
+    if aln.has_tag(tag):
+        return aln.get_tag(tag)
+    if aln.is_paired:
+        return "F1R2" if aln.is_read1 != aln.is_reverse else "F2R1"
+    return "?"
+
+
+def parse_read(aln, ref0, ref, po_tag="po"):
     if aln.query_sequence is None or aln.cigartuples is None:
         return None
     if aln.reference_start < ref0 or aln.reference_end > ref0 + len(ref):
@@ -298,7 +327,8 @@ def parse_read(aln, ref0, ref):
     rd.clip5, rd.clip3 = (rclip, lclip) if rd.rev else (lclip, rclip)
     tags = dict(aln.get_tags())
     rd.cs = tags.get("CS")
-    rd.po = tags.get("po")
+    rd.po = pair_orientation(aln, po_tag)
+    rd.dx = tags.get("dx") == 1
     rd.nf = tags.get("nf")
     rd.nr = tags.get("nr")
     rn = tags.get("rn")
@@ -307,6 +337,18 @@ def parse_read(aln, ref0, ref):
 
 
 # ---------------------------------------------------------------- statistics
+
+
+def molecule_class(cons_reads):
+    """The duplex scan's rule (duplex_metrics): duplex when the consensus reads cover both strands (both po
+    values, a read with nf and nr > 0, or dx:i:1), simplex with consensus reads on one strand only."""
+    if not cons_reads:
+        return "no consensus"
+    if len({r.po for r in cons_reads} & {"F1R2", "F2R1"}) == 2 or any(
+        r.dx or ((r.nf or 0) > 0 and (r.nr or 0) > 0) for r in cons_reads
+    ):
+        return "duplex"
+    return "simplex"
 
 
 def fam_bin(n):
@@ -354,12 +396,14 @@ class HmerCalibration:
             return a >= 0 and b <= len(clean) and bool(clean[a:b].all())
 
         h_all, e_all = self.hmers[fam], self.errors[fam]
-        for h in range(hid[lo] + 1, hid[hi - 1]):
-            if ok(rpos[starts[h]] - 1, rpos[last[h]] + 1):
-                h_all[hq[h]] += 1
+        # errors are charged only to hmers in the denominator
+        eligible = {h for h in range(hid[lo] + 1, hid[hi - 1]) if ok(rpos[starts[h]] - 1, rpos[last[h]] + 1)}
+        for h in eligible:
+            h_all[hq[h]] += 1
         for (kind, p, val), _, q in events:
+            h = None
             if kind == "I" and lo < q < hi - 1 and ok(p - 1, p):
-                e_all[hq[hid[q]]] += 1
+                h = hid[q]
             elif kind == "D" and lo < q < hi and ok(p - 1, p + val):
                 b = ref[p - ref0]
                 if seq[q - 1] == b:
@@ -368,6 +412,7 @@ class HmerCalibration:
                     h = hid[q]
                 else:
                     h = hid[q - 1] if hq[hid[q - 1]] <= hq[hid[q]] else hid[q]
+            if h in eligible:
                 e_all[hq[h]] += 1
 
 
@@ -491,15 +536,20 @@ class Analysis:
         # consensus reads
         cons = []
         passed = collections.Counter()  # CS -> passed-through raw reads in the consensus CRAM
+        passed_core = set()  # CS of passed-through reads overlapping the region
         for aln in cons_file.fetch(contig, w0, w1):
             if aln.is_secondary or aln.is_supplementary or aln.is_unmapped:
                 continue
-            rd = parse_read(aln, ref0, ref)
-            if rd is None or not rd.cs:
+            rd = parse_read(aln, ref0, ref, a.pair_orientation_tag)
+            if rd is None:
                 continue
+            if not rd.cs:
+                rd.cs = "read:" + aln.query_name  # no CS: its own molecule, as in the duplex scan
             if not rd.rn:
                 # raw read passed through into the consensus CRAM (e.g. a duplex singleton): not a consensus
                 passed[rd.cs] += 1
+                if any(s < end and e > start for s, e in aln.get_blocks()):
+                    passed_core.add(rd.cs)
                 continue
             cons.append(rd)
         print(
@@ -510,15 +560,26 @@ class Analysis:
         # germline mask: events seen in many molecules
         ev_mols = collections.defaultdict(set)
         cov = np.zeros(w1 - ref0 + 4000, np.int32)
-        span = {}
+        mol_blocks = collections.defaultdict(list)
         for rd in cons:
             for key, _, _ in rd.events():
                 ev_mols[key].add(rd.cs)
-            s = span.get(rd.cs)
-            span[rd.cs] = (min(s[0], rd.start), max(s[1], rd.end)) if s else (rd.start, rd.end)
-        for s, e in span.values():
-            cov[s - ref0] += 1
-            cov[e - ref0] -= 1
+            mol_blocks[rd.cs].extend((r0, r0 + ln) for r0, _, ln in rd.blocks)
+        # molecules covering a base: the union of the aligned blocks of the molecule's reads (not the gap
+        # between non-overlapping mates)
+        for blocks in mol_blocks.values():
+            cur = None
+            for s, e in sorted(blocks):
+                if cur and s <= cur[1]:
+                    cur[1] = max(cur[1], e)
+                    continue
+                if cur:
+                    cov[cur[0] - ref0] += 1
+                    cov[cur[1] - ref0] -= 1
+                cur = [s, e]
+            if cur:
+                cov[cur[0] - ref0] += 1
+                cov[cur[1] - ref0] -= 1
         cov = np.cumsum(cov)
         recurrent = {
             k
@@ -548,7 +609,7 @@ class Analysis:
                     need.add((n[:-1], n.endswith("1")))
 
         # raw reads
-        mols = collections.defaultdict(lambda: {"slots": collections.Counter(), "start": 1 << 40, "end": 0})
+        mols = collections.defaultdict(lambda: {"slots": collections.Counter(), "overlap": False})
         raw_by_key = {}
         raw_sample = []
         thr = int(a.raw_sample * 1000)
@@ -557,17 +618,19 @@ class Analysis:
                 continue
             if not aln.has_tag("CS"):
                 continue
-            cs, po = aln.get_tag("CS"), aln.get_tag("po") if aln.has_tag("po") else "?"
+            cs, po = aln.get_tag("CS"), pair_orientation(aln, a.pair_orientation_tag)
             m = mols[cs]
             m["slots"][f"{po}-{'R' if aln.is_reverse else 'F'}"] += 1
-            m["start"] = min(m["start"], aln.reference_start)
-            m["end"] = max(m["end"], aln.reference_end)
-            key = (aln.query_name, aln.is_reverse)
-            sampled = zlib.crc32(aln.query_name.encode()) % 1000 < thr
+            if not m["overlap"]:
+                m["overlap"] = any(s < end and e > start for s, e in aln.get_blocks())
+            stem = mate_stem(aln.query_name)
+            key = (stem, aln.is_reverse)
+            sampled = zlib.crc32(stem.encode()) % 1000 < thr
             if key in need or sampled:
-                rd = parse_read(aln, ref0, ref)
+                rd = parse_read(aln, ref0, ref, a.pair_orientation_tag)
                 if rd is None:
                     continue
+                rd.name = stem
                 if key in need:
                     raw_by_key[key] = rd
                 if sampled:
@@ -587,8 +650,9 @@ class Analysis:
         for cs, lst in cons_by_mol.items():
             if any(r0 < end and r0 + ln > start for rd, _ in lst for r0, _, ln in rd.blocks):
                 core.add(cs)
+        core |= passed_core
         for cs, m in mols.items():
-            if cs not in cons_by_mol and m["start"] < end and m["end"] > start:
+            if cs not in cons_by_mol and cs not in passed and m["overlap"]:
                 core.add(cs)
         core -= self.seen
         self.seen |= core
@@ -597,11 +661,13 @@ class Analysis:
         # + its passed-through reads; the raw read count for a molecule without consensus reads
         for cs in core:
             lst = cons_by_mol.get(cs)
-            if lst:
-                self.mol_fam[cs] = sum(rd.fam for rd, _ in lst) + passed[cs]
+            if lst or passed[cs]:
+                self.mol_fam[cs] = sum(rd.fam for rd, _ in lst or ()) + passed[cs]
             else:
                 self.mol_fam[cs] = sum(mols[cs]["slots"].values())
         mfam = {cs: fam_bin(self.mol_fam[cs]) for cs in core}
+
+        mol_class = {cs: molecule_class([r for r, _ in cons_by_mol.get(cs, [])]) for cs in core}
 
         # 1. representations
         for cs in core:
@@ -619,6 +685,7 @@ class Analysis:
             self.mol_rows.append(
                 {
                     "family": self.mol_fam[cs],
+                    "class": mol_class[cs],
                     "raw_reads_F1R2": n1,
                     "raw_reads_F2R1": n2,
                     "raw_slots": sum(1 for s in SLOTS if m["slots"].get(s)),
@@ -660,10 +727,6 @@ class Analysis:
                             rb, ab = rb.translate(COMP), ab.translate(COMP)
                         self.spectrum[f"{rb}>{ab}"] += 1
 
-        mol_class = {}
-        for cs in core:
-            pos_ = {r.po for r, _ in cons_by_mol.get(cs, [])}
-            mol_class[cs] = "duplex" if len(pos_) == 2 else "simplex"
         # hmer calibration (section 2): with a truth set every event in a clean position is an error
         clean = clean_mask(a, contig, ref0, len(ref))
         truth = bool(a.truth_vcf)
@@ -901,7 +964,8 @@ def fig_html(fig):
 def render_example(row, ev, rd, raws, contig, ref0, ref, flank=20):
     """Multiple alignment of the consensus read and its raw reads around [ev]."""
     kind, pos, val = ev
-    lo, hi = pos - flank, pos + flank + 1
+    # stay inside the fetched reference (contig ends)
+    lo, hi = max(pos - flank, ref0), min(pos + flank + 1, ref0 + len(ref))
     hl = set(range(pos, pos + (val if kind == "D" else 1)))
     raws = sorted(raws, key=lambda x: (x.rev, x.start))[:40]
     reads = [rd] + raws
@@ -1015,6 +1079,30 @@ def qc_nav(numbers=QC_NUMBERS):
 QC_NAV = qc_nav()
 
 
+def _empty_qc_sections(an, args, numbers):
+    """No consensus read in the regions: a no-data note per section, and a summary of counts only."""
+    note = (
+        '<div class="note">No consensus reads in the analysed regions '
+        f"({html.escape(regions_label(args.regions))}), so there is nothing to show.</div>"
+    )
+    parts = [
+        f'<section id="s{n}"><h2>{n}. {html.escape(name)}</h2>{note}</section>'
+        for n, name in zip(numbers, QC_SECTIONS, strict=True)
+    ]
+    summary = {
+        "regions": len(args.regions),
+        "molecules": len(an.mol_rows),
+        "molecules_with_consensus": 0,
+        "duplex_molecules": 0,
+        "simplex_molecules": 0,
+        "duplex_avg_family_size": None,
+        "simplex_avg_family_size": None,
+        "consensus_reads": 0,
+        "passed_through_raw_reads": an.passed_through,
+    }
+    return parts, summary
+
+
 def qc_sections(an, args, numbers=QC_NUMBERS):  # noqa: C901, PLR0915
     """HTML of the 5 QC sections (see QC_SECTIONS, numbered ``numbers``) and the JSON summary of an analysis."""
     n1, n2, n3, n4, n5 = numbers
@@ -1022,14 +1110,15 @@ def qc_sections(an, args, numbers=QC_NUMBERS):  # noqa: C901, PLR0915
     mol = pd.DataFrame(an.mol_rows)
     reads = pd.DataFrame(an.read_rows)
     events = pd.DataFrame(an.event_rows)
+    if reads.empty or not (reads["source"] == "consensus").any():
+        return _empty_qc_sections(an, args, numbers)
 
     # -------- 1. representations
     # Molecule classes come from the consensus output (as in the error, mate and duplex sections):
     # duplex = consensus reads on both strands, simplex = on one strand. The raw input explains why a
     # molecule ends up in a class.
     def cons_class(r):
-        n = (r.cons_F1R2 > 0) + (r.cons_F2R1 > 0)
-        return ["no consensus", "simplex", "duplex"][n]
+        return r["class"]
 
     def strand_input(n):
         return "absent" if n == 0 else "1 read" if n == 1 else "2+ reads"
@@ -1097,10 +1186,10 @@ def qc_sections(an, args, numbers=QC_NUMBERS):  # noqa: C901, PLR0915
         kpi(f"{an.passed_through:,}", "passed-through raw reads inside the consensus CRAM (excluded)"),
         "</div>",
     ]
-    tab = pd.crosstab(withc["consensus class"], withc["cons_slots"]).loc[["duplex", "simplex"]]
+    tab = pd.crosstab(withc["consensus class"], withc["cons_slots"]).reindex(index=["duplex", "simplex"], fill_value=0)
     tab = tab.reindex(columns=[1, 2, 3, 4], fill_value=0)
     tab.columns = [f"{c} representation{'s' if c > 1 else ''}" for c in tab.columns]
-    pct = tab.div(tab.sum(axis=1), axis=0) * 100
+    pct = tab.div(tab.sum(axis=1).replace(0, 1), axis=0) * 100
     fig = go.Figure()
     for c in pct.columns:
         fig.add_bar(
@@ -1455,6 +1544,26 @@ def qc_sections(an, args, numbers=QC_NUMBERS):  # noqa: C901, PLR0915
     return parts, summary
 
 
+def json_safe(obj):
+    """[obj] with numpy scalars made native and NaN / infinity made None, for strict JSON (allow_nan=False)."""
+    if isinstance(obj, dict):
+        return {str(k): json_safe(v) for k, v in obj.items()}
+    if isinstance(obj, list | tuple):
+        return [json_safe(v) for v in obj]
+    if isinstance(obj, np.generic):
+        obj = obj.item()
+    if isinstance(obj, float) and not np.isfinite(obj):
+        return None
+    if obj is pd.NA or obj is pd.NaT:
+        return None
+    return obj
+
+
+def write_json(obj, path):
+    with open(path, "w") as f:
+        json.dump(json_safe(obj), f, indent=1, default=str, allow_nan=False)
+
+
 def regions_label(regions):
     return ", ".join(regions[:5]) + (f" ... ({len(regions)} regions)" if len(regions) > 5 else "")
 
@@ -1481,8 +1590,7 @@ def build_report(an, args, out):
     )
     with open(out, "w") as f:
         f.write(page_html(f"Consensus QC \u2014 {args.sample or ''}", sub, QC_NAV, parts))
-    with open(out.rsplit(".", 1)[0] + ".json", "w") as f:
-        json.dump(summary, f, indent=1, default=str)
+    write_json(summary, out.rsplit(".", 1)[0] + ".json")
 
 
 def calibration_html(an, args):
@@ -1506,6 +1614,8 @@ def calibration_html(an, args):
         )
     srcs = [x for x in ("raw", "consensus") if (ctab.source == x).any()]
     titles = {"raw": "raw reads", "consensus": "consensus"}
+    # axes reach the highest reported / measured Q shown (at least Q62)
+    qmax = float(np.nanmax([62, *ccurve["reported Q"], *ccurve["measured Q"], *(chist.hi if len(chist) else [])])) + 3
     fig = make_subplots(
         rows=2,
         cols=len(srcs),
@@ -1562,8 +1672,8 @@ def calibration_html(an, args):
             )
             shown.add(fb)
         fig.add_scatter(
-            x=[0, 62],
-            y=[0, 62],
+            x=[0, qmax],
+            y=[0, qmax],
             mode="lines",
             line={"dash": "dot", "color": "gray"},
             showlegend=False,
@@ -1571,10 +1681,10 @@ def calibration_html(an, args):
             row=2,
             col=col,
         )
-        fig.update_xaxes(range=[0, 62], title_text="reported Q (min over hmer)", row=2, col=col)
-        fig.update_xaxes(range=[0, 62], showticklabels=False, row=1, col=col)
+        fig.update_xaxes(range=[0, qmax], title_text="reported Q (min over hmer)", row=2, col=col)
+        fig.update_xaxes(range=[0, qmax], showticklabels=False, row=1, col=col)
         fig.update_yaxes(range=[0, 100], row=1, col=col)
-        fig.update_yaxes(range=[0, 55], row=2, col=col)
+        fig.update_yaxes(range=[0, qmax], row=2, col=col)
     fig.update_yaxes(title_text="% of hmers", row=1, col=1)
     fig.update_yaxes(title_text="measured Q (indel errors per hmer)", row=2, col=1)
     fig.update_layout(
@@ -1587,7 +1697,8 @@ def calibration_html(an, args):
     note = (
         '<div class="note">Ultima base qualities describe the hmer length. The reported quality of an hmer is the '
         "minimum base quality over the hmer; an error is an insertion (charged to the hmer of the inserted base) or "
-        "a deletion (charged to the neighbouring hmer of the deleted base). Measured Q = "
+        "a deletion (charged to the neighbouring hmer of the deleted base). Reported Q of a bin or family = "
+        "&minus;10&middot;log10(mean reported error probability of its hmers); measured Q = "
         "&minus;10&middot;log10(max(errors, 0.5) / hmers) in reported-Q bins "
         f"{', '.join(f'{a}-{b - 1}' for a, b in zip(CALIB_Q_EDGES[:-1], CALIB_Q_EDGES[1:], strict=True))}; "
         "a bin is shown if it has at least 1,000 hmers and 0.5% of the family's hmers. Family = raw reads of the "
@@ -1655,7 +1766,7 @@ def calib_tables(an, min_hmers=1000, min_share=0.005):
                             "source": src,
                             "family": fb,
                             "Q bin": f"{a}-{b - 1}",
-                            "reported Q": float((q[a:b] * hh).sum() / hh.sum()),
+                            "reported Q": phred((hh * 10 ** (-q[a:b] / 10)).sum() / hh.sum()),
                             "measured Q": phred(max(ee.sum(), 0.5) / hh.sum()),
                             "hmers": int(hh.sum()),
                             "errors": int(ee.sum()),
@@ -1712,6 +1823,11 @@ def add_qc_arguments(p, *, standalone=True):
     p.add_argument("--min-vaf", type=float, default=0.2)
     p.add_argument("--raw-sample", type=float, default=0.05, help="fraction of raw read pairs for the baseline")
     p.add_argument("--margin", type=int, default=2000)
+    p.add_argument(
+        "--pair-orientation-tag",
+        default="po",
+        help="tag with the pair orientation (F1R2/F2R1); without it on a read, the orientation comes from its flags",
+    )
     p.add_argument("--max-examples", type=int, default=40)
 
 

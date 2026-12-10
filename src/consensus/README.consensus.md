@@ -316,7 +316,8 @@ summary (`<out>.json`):
    a consensus read is possible);
 2. mismatch / indel rates (% and Phred Q) of the consensus and of a sample of the raw reads, by family size and position,
    and the hmer quality calibration: reported hmer quality (min base quality over the hmer) vs the
-   measured indel error rate, by family size, raw reads vs consensus;
+   measured indel error rate, by family size, raw reads vs consensus (a bin's reported Q is the Phred of its
+   mean error probability);
 3. disagreement between the mates of a consensus pair;
 4. disagreement between the duplex consensus reads;
 5. consensus errors that are not supported by the raw reads of the family, with examples.
@@ -324,7 +325,10 @@ summary (`<out>.json`):
 Germline variants are masked with `--known-sites` and recurrent events. For a sample
 with a truth set (e.g. HG002), the calibration counts only hmers inside `--hcr` and `--targets`
 and more than `--truth-pad` bases from a `--truth-vcf` variant, and every indel there is
-an error. Inputs may be local paths or `s3://` URIs (streamed with presigned URLs).
+an error. Inputs (alignments and BEDs, optionally gzipped) may be local paths or `s3://` URIs (streamed with
+presigned URLs). The pair orientation is read from `--pair-orientation-tag` (default `po`), else from the
+read1/reverse flags. Molecules are duplex when both orientations are present, a read has `nf` and `nr` > 0,
+or it is marked `dx`. The JSON is strict (NaN/inf written as `null`).
 If kaleido is installed the figures also get static SVG copies.
 
 ```bash

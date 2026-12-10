@@ -485,16 +485,19 @@ def summarize(df: pd.DataFrame) -> pd.Series:
 # HTML report assembly
 # --------------------------------------------------------------------------- #
 def _clip_histogram(hist: dict, quantile: float = 0.99) -> tuple[list[int], list[float], int]:
-    """Histogram bins up to the ``quantile`` of the values; the tail is summed into the last bin.
+    """Histogram bins up to the ``quantile`` of the non-zero values; the tail is summed into the last bin.
 
-    Returns ``(x, counts, cap)``; ``cap`` is the last bin (shown as "cap+").
+    Zero (e.g. uncovered bases of a depth histogram) is kept as a bin but left out of the quantile, so a mostly
+    uncovered region does not fold every covered base into one bar. Returns ``(x, counts, cap)``; ``cap`` is the
+    last bin (shown as "cap+").
     """
     items = sorted((int(k), v) for k, v in hist.items() if v)
     if not items:
         return [], [], 0
-    total = sum(v for _, v in items)
+    positive = [(k, v) for k, v in items if k > 0]
+    total = sum(v for _, v in positive)
     cum, cap = 0, items[-1][0]
-    for k, v in items:
+    for k, v in positive:
         cum += v
         if cum >= quantile * total:
             cap = k
@@ -534,11 +537,13 @@ def build_histogram_figure(  # noqa: PLR0913
         starts = sorted(binned)
         total = sum(counts)
         y = [100 * binned[s] / total if percent else binned[s] for s in starts]
+        # the last bar holds the folded tail: an open range
+        labels = [f"{s}-{s + width - 1}" if width > 1 else str(s) for s in starts[:-1]] + [f"{starts[-1]}+"]
         fig.add_bar(
             x=[s + (width - 1) / 2 for s in starts],
             y=y,
             width=width,
-            customdata=[f"{s}-{s + width - 1}" if width > 1 else str(s) for s in starts],
+            customdata=labels,
             hovertemplate="%{customdata}: %{y:,.4g}<extra>" + _CATEGORY_LABEL[category] + "</extra>",
             name=_CATEGORY_LABEL[category],
             marker_color=_CATEGORY_COLOR[category],
@@ -648,8 +653,18 @@ def _sources_note(error_section: int | None) -> str:
     )
 
 
-def _num(value: object, fmt: str) -> str:
-    return "-" if value is None or pd.isna(value) else format(value, fmt)
+def _num(value: object, fmt: str, suffix: str = "") -> str:
+    return "-" if value is None or pd.isna(value) else format(value, fmt) + suffix
+
+
+def _consensus_reads(r: pd.Series) -> float | None:
+    """Consensus reads written by the tool: per-strand + duplex consensus (older versions), else merged sets."""
+    parts = [r.get(f"consensus_{k}") for k in ("single_strand_consensus", "duplex_consensus")]
+    parts = [p for p in parts if p is not None and not pd.isna(p)]
+    if parts:
+        return sum(parts)
+    merged = r.get("consensus_dup_sets_merged")
+    return None if merged is None or pd.isna(merged) else merged
 
 
 def _ratio(num: object, den: object) -> float | None:
@@ -668,8 +683,8 @@ def _run_summary_html(df: pd.DataFrame) -> str:
         molecules = sum(r.get(f"{c}_n_molecules") or 0 for c in (dup, sim, pt))
         has_log = not pd.isna(r.get("consensus_total_reads", np.nan))
         fused = r.get("consensus_dup_set_members") if has_log else None
-        consensus_reads = r.get("consensus_single_strand_consensus") if has_log else None
-        if consensus_reads is None or pd.isna(consensus_reads):
+        consensus_reads = _consensus_reads(r) if has_log else None
+        if consensus_reads is None:
             consensus_reads = r.get("PF_Barcode_reads")
         aligned = r.get("PCT_PF_Reads_aligned")
         scan_bp = r.get("duplex_scan_bp")
@@ -687,7 +702,7 @@ def _run_summary_html(df: pd.DataFrame) -> str:
             ),
             consensus_qc.kpi(_num(consensus_reads, ",.0f"), "consensus reads"),
             consensus_qc.kpi(_num(_ratio(fused, consensus_reads), ".1f"), "raw reads per consensus read"),
-            consensus_qc.kpi(_num(aligned, ".2f") + "%", "consensus reads aligned"),
+            consensus_qc.kpi(_num(aligned, ".2f", "%"), "consensus reads aligned"),
         ]
         molecule_kpis = [
             consensus_qc.kpi(region_mb, "analysis regions (Mbp)"),
@@ -708,8 +723,8 @@ def _run_summary_html(df: pd.DataFrame) -> str:
             consensus_qc.kpi(
                 _num(r.get(f"{dup}_avg_family_size"), ".1f"), "family size - duplex (raw reads per molecule)"
             ),
-            consensus_qc.kpi(_num(r.get(f"{dup}_mean_depth"), ",.1f") + "x", "duplex depth (molecules per base)"),
-            consensus_qc.kpi(_num(r.get(f"{sim}_mean_depth"), ",.1f") + "x", "simplex depth (molecules per base)"),
+            consensus_qc.kpi(_num(r.get(f"{dup}_mean_depth"), ",.1f", "x"), "duplex depth (molecules per base)"),
+            consensus_qc.kpi(_num(r.get(f"{sim}_mean_depth"), ",.1f", "x"), "simplex depth (molecules per base)"),
         ]
         block = []
         if len(scanned) > 1:
@@ -730,6 +745,8 @@ def _run_summary_html(df: pd.DataFrame) -> str:
                     )
                 )
             )
+        # a read-capped scan has no depth distribution
+        if hists and any(hists.get("depth", {}).values()):
             block.append(
                 consensus_qc.fig_html(
                     build_histogram_figure(
@@ -1026,17 +1043,14 @@ def run(argv: list[str]) -> pd.DataFrame:
         if not any(s.cram for s in samples):
             raise SystemExit("--raw needs a sample with a consensus CRAM")
         qc_parts, qc_summary, subtitle = run_qc(args, samples)
-    with open(os.path.splitext(args.output)[0] + ".json", "w") as f:
-        json.dump(
-            {
-                "samples": metrics.to_dict(orient="records"),
-                "histograms": metrics.attrs.get(_HISTOGRAMS_KEY, {}),
-                "qc": qc_summary,
-            },
-            f,
-            indent=1,
-            default=str,
-        )
+    consensus_qc.write_json(
+        {
+            "samples": metrics.to_dict(orient="records"),
+            "histograms": metrics.attrs.get(_HISTOGRAMS_KEY, {}),
+            "qc": qc_summary,
+        },
+        os.path.splitext(args.output)[0] + ".json",
+    )
 
     generate_report(
         metrics, args.output, title=args.title, include_summary=args.summary, qc_parts=qc_parts, subtitle=subtitle

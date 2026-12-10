@@ -63,6 +63,17 @@ def test_errors_outside_clean_mask_are_not_counted():
     assert 0 < hmers.sum() < 15
 
 
+def test_error_of_a_hmer_left_out_of_the_denominator_is_not_counted():
+    seq = "ACGTACGAAAAACGTACGTAC"
+    qual = [40] * len(seq)
+    qual[9] = 20
+    clean = np.ones(len(REF), bool)
+    clean[10] = False  # last base of the A hmer: the hmer leaves the denominator, the insertion anchor stays clean
+    hmers, errors = calibrate(aligned(seq, "7M1I13M", qual), clean)
+    assert hmers[20] == 0
+    assert errors.sum() == 0
+
+
 def write_bed(path, lines, *, gz=False):
     text = "".join(f"{x}\n" for x in lines)
     if gz:
@@ -105,7 +116,8 @@ def test_clean_mask_intersects_beds_and_pads_truth_variants(tmp_path):
 def _molecule_fixture(tmp_path):
     """Consensus + raw BAMs of 4 molecules around chr1:[1000, 2000), each read a perfect copy of the reference:
     m1 duplex (family 3+3+2+2 = 10), m2 simplex (4+4), m3 simplex with only its forward read in the region (3+3),
-    m4 outside the region."""
+    m4 outside the region, m5 simplex (2+2) outside the region but with a passed-through raw read (no rn) in it,
+    so family 2+2+1 = 5. m2's raw reads carry /1 and /2 mate suffixes, which rn names do not have."""
     rng = np.random.default_rng(1)
     ref = "".join(rng.choice(list("ACGT"), 5000))
     fasta = tmp_path / "ref.fa"
@@ -132,6 +144,7 @@ def _molecule_fixture(tmp_path):
         ("m2", "F1R2", 1500, 1600, 4, False),
         ("m3", "F1R2", 1950, 2100, 3, False),
         ("m4", "F1R2", 3000, 3100, 2, False),
+        ("m5", "F1R2", 2600, 2700, 2, False),
     ]
     cons, raw = [], []
     for cs, po, fpos, rpos, n, dx in strands:
@@ -140,7 +153,11 @@ def _molecule_fixture(tmp_path):
             rn = ",".join(f"{q}{int(rev)}" for q in names)
             tags = [("CS", cs), ("po", po), ("rn", rn), ("nf", 0 if rev else n), ("nr", n if rev else 0)]
             cons.append(read(f"{cs}{po}", pos, rev, tags + ([("dx", 1)] if dx else [])))
-            raw.extend(read(q, pos, rev, [("CS", cs), ("po", po)]) for q in names)
+            mate = ("/2" if rev else "/1") if cs == "m2" else ""
+            raw.extend(read(q + mate, pos, rev, [("CS", cs), ("po", po)]) for q in names)
+    passed = read("m5F2R1_0", 1200, rev=False, tags=[("CS", "m5"), ("po", "F2R1")])
+    cons.append(passed)
+    raw.append(passed)
     paths = []
     for name, reads in (("cons.bam", cons), ("raw.bam", raw)):
         path = str(tmp_path / name)
@@ -162,19 +179,50 @@ def test_qc_and_duplex_scan_count_the_same_molecules_and_families(tmp_path, regi
     intervals = list(map(cqc.parse_region, regions))
     per = duplex_metrics.collect_family_metrics_from_strand_tags(cons, intervals, None)["per_category"]
     assert per.loc["duplex", "n_molecules"] == 1
-    assert per.loc["simplex", "n_molecules"] == 2
+    assert per.loc["simplex", "n_molecules"] == 3
     assert per.loc["duplex", "avg_family_size"] == 10
-    assert per.loc["simplex", "avg_family_size"] == 7
+    assert per.loc["simplex", "avg_family_size"] == pytest.approx(19 / 3)
 
     args = SimpleNamespace(
         consensus=cons, consensus_index=None, raw=raw, raw_index=None, reference=fasta, regions=list(regions),
         contigs=None, known_sites=None, truth_vcf=None, hcr=None, targets=None, truth_pad=10, min_molecules=2,
-        min_vaf=0.2, raw_sample=1.0, margin=2000, max_examples=5, sample="s",
+        min_vaf=0.2, raw_sample=1.0, margin=2000, max_examples=5, sample="s", pair_orientation_tag="po",
     )  # fmt: skip
-    _, summary = cqc.qc_sections(cqc.run_analysis(args), args)
+    an = cqc.run_analysis(args)
+    _, summary = cqc.qc_sections(an, args)
     assert summary["duplex_molecules"] == per.loc["duplex", "n_molecules"]
     assert summary["simplex_molecules"] == per.loc["simplex", "n_molecules"]
     assert summary["duplex_avg_family_size"] == per.loc["duplex", "avg_family_size"]
     assert summary["simplex_avg_family_size"] == per.loc["simplex", "avg_family_size"]
-    # all consensus reads of the counted molecules, including m3's reverse read outside the region
-    assert summary["consensus_reads"] == per.loc["duplex", "n_reads"] + per.loc["simplex", "n_reads"] == 8
+    # all consensus reads of the counted molecules, including m3's reverse and m5's reads outside the region
+    assert summary["consensus_reads"] == per.loc["duplex", "n_reads"] + per.loc["simplex", "n_reads"] == 10
+    assert summary["passed_through_raw_reads"] == per.loc["passed_through", "n_reads"] == 1
+    # raw mates pair up by name stem, m2's /1 and /2 included: m1 3 + 2, m2 4, m3 3, m5 2
+    assert sum(r["class"] == "raw" for r in an.mate_rows) == 14
+
+
+@pytest.mark.parametrize("region", ["chr1:1551-1560", "chr1:4401-4500"])
+def test_qc_of_a_region_with_one_class_or_no_consensus(tmp_path, region):
+    """Only simplex molecules (m2), or no consensus reads at all: the sections still render."""
+    fasta, cons, raw = _molecule_fixture(tmp_path)
+    args = SimpleNamespace(
+        consensus=cons, consensus_index=None, raw=raw, raw_index=None, reference=fasta, regions=[region],
+        contigs=None, known_sites=None, truth_vcf=None, hcr=None, targets=None, truth_pad=10, min_molecules=2,
+        min_vaf=0.2, raw_sample=1.0, margin=2000, max_examples=5, sample="s", pair_orientation_tag="po",
+    )  # fmt: skip
+    parts, summary = cqc.qc_sections(cqc.run_analysis(args), args)
+    assert len(parts) == len(cqc.QC_SECTIONS)
+    assert summary["duplex_molecules"] == 0
+    assert summary["simplex_molecules"] == (1 if region == "chr1:1551-1560" else 0)
+
+
+def test_json_summary_has_no_nan(tmp_path):
+    import json
+
+    path = tmp_path / "s.json"
+    cqc.write_json({"a": float("nan"), "b": [np.float64(np.inf), np.int64(3)], "c": {1: np.nan}}, path)
+    assert json.loads(path.read_text(), parse_constant=lambda c: pytest.fail(c)) == {
+        "a": None,
+        "b": [None, 3],
+        "c": {"1": None},
+    }
