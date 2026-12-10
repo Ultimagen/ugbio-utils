@@ -1000,7 +1000,7 @@ def render_example(row, ev, rd, raws, contig, ref0, ref, flank=20):
                     cls.append("mm")
                 for br, bq, ln in r.blocks:
                     if br <= p < br + ln:
-                        title = f"Q{r.qual[bq + p - br]}"
+                        title = f"Q{r.qual[bq + p - br]}" if r.has_qual else "no base quality"
             elif p in dels:
                 ch, cls = "-", ["del"]
             else:
@@ -1021,14 +1021,14 @@ def render_example(row, ev, rd, raws, contig, ref0, ref, flank=20):
         kind
     ]
     lines = [
-        f'<div class="ex"><div class="exh"><b>{contig}:{pos + 1}</b> {html.escape(desc)} &mdash; '
-        f"consensus read {html.escape(rd.name)} ({rd.slot}, nf={rd.nf}, nr={rd.nr}), "
+        f'<div class="ex"><div class="exh"><b>{html.escape(contig)}:{pos + 1}</b> {html.escape(desc)} &mdash; '
+        f"consensus read {html.escape(rd.name)} ({html.escape(rd.slot)}, nf={rd.nf}, nr={rd.nr}), "
         f"{row['five_prime']} bases from the 5' end, {row['three_prime']} from the 3' end; "
         f"{row['covering']} of {row['sources']} raw reads cover it, {row['supporting']} carry it</div><pre>"
     ]
     w = 34
     lines.append(f"{'reference':<{w}}{''.join(refrow)}")
-    lines.append(f"{('consensus ' + rd.slot):<{w}}{cells(rd)}")
+    lines.append(f"{html.escape('consensus ' + rd.slot):<{w}}{cells(rd)}")
     for r in raws:
         lab = f"{r.name} {'R' if r.rev else 'F'}{' dup' if r.dup else ''}"
         lines.append(f"{html.escape(lab[: w - 1]):<{w}}{cells(r)}")
