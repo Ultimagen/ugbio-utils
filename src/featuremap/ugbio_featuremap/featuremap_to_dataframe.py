@@ -2569,8 +2569,10 @@ def main(argv: list[str] | None = None) -> None:
          --in sample.vcf.gz --out sample.parquet --jobs 4 --drop-format GT AD
     """
     parser = argparse.ArgumentParser(description="Convert feature-map VCF → Parquet", allow_abbrev=True)
-    parser.add_argument("--input", required=True, help="Input VCF/BCF (bgzipped ok)")
-    parser.add_argument("--output", required=True, help="Output Parquet file")
+    # --in / --out are explicit aliases (documented usage, called by MRDFeatureMap): relying on prefix
+    # abbreviation breaks as soon as another flag shares the prefix (e.g. --indel-snv-balance-fraction).
+    parser.add_argument("--input", "--in", dest="input", required=True, help="Input VCF/BCF (bgzipped ok)")
+    parser.add_argument("--output", "--out", dest="output", required=True, help="Output Parquet file")
     parser.add_argument("--jobs", type=int, default=DEFAULT_JOBS, help="Parallel jobs (0 = auto)")
     parser.add_argument("--drop-info", nargs="*", default=[], help="INFO tags to drop")
     parser.add_argument("--drop-format", nargs="*", default=["GT", "AD", "X_TCM"], help="FORMAT tags to drop")

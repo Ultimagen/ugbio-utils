@@ -1725,3 +1725,16 @@ def test_merge_without_downsample_keeps_all_rows_in_order(tmp_path: Path) -> Non
     out = tmp_path / "merged.parquet"
     _merge_parquet_files_lazy(files, str(out))
     assert pl.read_parquet(out).equals(expected)
+
+
+@pytest.mark.parametrize(("in_flag", "out_flag"), [("--in", "--out"), ("--input", "--output")])
+def test_cli_in_out_aliases_are_unambiguous(monkeypatch, in_flag: str, out_flag: str) -> None:
+    """MRDFeatureMap calls ``featuremap_to_dataframe --in X --out Y``; new flags sharing the
+    ``--in`` prefix (e.g. ``--indel-snv-balance-fraction``) must not make that ambiguous."""
+    seen = {}
+    monkeypatch.setattr(featuremap_to_dataframe, "vcf_to_parquet", lambda **kw: seen.update(kw))
+    featuremap_to_dataframe.main(
+        [in_flag, "x.vcf.gz", out_flag, "x.parquet", "--jobs", "2", "--drop-format", "AD", "GT"]
+    )
+    assert seen["vcf"] == "x.vcf.gz"
+    assert seen["out"] == "x.parquet"
