@@ -1109,7 +1109,7 @@ def call_copy_number(calls: pd.DataFrame, bins: pd.DataFrame) -> pd.DataFrame:
         The calls with cn_mean from their own bins.
     """
     calls = calls.copy()
-    ok = bins["callable"].to_numpy() & bins["cn_raw"].notna().to_numpy()
+    ok = bins["callable"].to_numpy() & np.isfinite(bins["cn_raw"].to_numpy())
     for chrom, idx in calls.groupby("chrom").groups.items():
         on = (bins["chrom"] == chrom).to_numpy() & ok
         starts, cn = bins["start"].to_numpy()[on], bins["cn_raw"].to_numpy()[on]

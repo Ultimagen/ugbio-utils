@@ -358,6 +358,27 @@ class TestCallCopyNumber:
         dup = calls.assign(direction="DUP", cn_mean=3.0)
         assert dc.call_copy_number(dup, bins.assign(cn_raw=[1.5] * 5)).cn_mean.iloc[0] == 3.0
 
+    def test_infinite_bins_are_ignored(self):
+        calls = pd.DataFrame(
+            {
+                "chrom": ["chr1"],
+                "start": [1000],
+                "end": [1500],
+                "direction": ["DUP"],
+                "baseline": [2.0],
+                "cn_mean": [3.0],
+            }
+        )
+        bins = pd.DataFrame(
+            {
+                "chrom": ["chr1"] * 5,
+                "start": range(1000, 1500, 100),
+                "callable": [True] * 5,
+                "cn_raw": [4.0, 4.0, np.inf, 4.0, 4.0],
+            }
+        )
+        assert dc.call_copy_number(calls, bins).cn_mean.iloc[0] == 4.0
+
 
 class TestOutput:
     def test_no_call_gives_a_vcf_without_records(self, tmp_path, monkeypatch):
