@@ -358,3 +358,56 @@ def test_merge_trinuc_freq_single_shard(tmp_path):
     assert parts[0] == "A[A>C]A"
     assert int(parts[2]) == 4383
     assert abs(float(parts[3]) - 1.0) < 1e-6  # single trinuc = freq 1.0
+
+
+def _unified_shard(seed, n_filters=6):
+    """Unified-format shard with all 2^n_filters combination patterns."""
+    filters = {"raw": {"name": "raw", "type": "raw", "funnel": 1000 + seed}}
+    for i in range(n_filters):
+        entry = {"name": f"f{i}", "type": "quality", "field": f"F{i}", "op": "ge", "value": i, "funnel": 900 - i + seed}
+        entry["pass"] = 950 - i + seed
+        filters[f"f{i}"] = entry
+    combos = {format(k, f"0{n_filters}b"): k + seed for k in range(2**n_filters)}
+    section = {"filters": filters, "combinations": combos, "combinations_total": sum(combos.values())}
+    return {"filters_full_output": section, "filters_random_sample": json.loads(json.dumps(section))}
+
+
+def test_merge_pass_only_in_later_shard(tmp_path):
+    shard1 = tmp_path / "shard1.json"
+    shard1.write_text(json.dumps({"filters": {"cov": {"name": "cov", "funnel": 10}}, "combinations_total": 10}))
+    shard2 = tmp_path / "shard2.json"
+    shard2.write_text(
+        json.dumps({"filters": {"cov": {"name": "cov", "funnel": 5, "pass": 7}}, "combinations_total": 5})
+    )
+
+    output = tmp_path / "merged.json"
+    merge_snvfind_stats([shard1, shard2], output)
+
+    result = json.loads(output.read_text())
+    assert result["filters"]["cov"] == {"name": "cov", "funnel": 15, "pass": 7}
+    assert result["combinations"] == {}
+    assert result["combinations_total"] == 15
+
+
+def test_merge_many_unified_shards_sums_exactly(tmp_path):
+    n_shards, n_filters = 50, 6
+    paths = []
+    for i in range(n_shards):
+        path = tmp_path / f"shard{i}.json"
+        path.write_text(json.dumps(_unified_shard(i, n_filters)))
+        paths.append(path)
+
+    output = tmp_path / "merged.json"
+    merge_snvfind_stats(paths, output)
+    result = json.loads(output.read_text())
+
+    seeds = sum(range(n_shards))
+    for key in ("filters_full_output", "filters_random_sample"):
+        section = result[key]
+        assert section["filters"]["raw"]["funnel"] == 1000 * n_shards + seeds
+        assert section["filters"]["f2"]["funnel"] == (900 - 2) * n_shards + seeds
+        assert section["filters"]["f2"]["pass"] == (950 - 2) * n_shards + seeds
+        assert section["filters"]["f2"]["field"] == "F2"
+        assert list(section["combinations"]) == [format(k, f"0{n_filters}b") for k in range(2**n_filters)]
+        assert section["combinations"]["000101"] == 5 * n_shards + seeds
+        assert section["combinations_total"] == sum(section["combinations"].values())
