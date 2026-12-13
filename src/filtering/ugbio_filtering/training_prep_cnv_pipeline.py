@@ -21,8 +21,9 @@ Every call of at least min_len inside the benchmark BED is labelled with truvari
 unmatched -> 0 (pctovl 0.5, pctsize 0.5, pctseq 0, duplications matched to insertions).
 
 Tandem repeat expansions: the truth often writes one as an insertion somewhere inside the repeat, while the call
-spans the whole repeat, so truvari misses it. An unmatched duplication is therefore also labelled 1 when an unused
-truth insertion lies inside it (+-500 bp) and is at least half its length (one insertion per call).
+spans the whole repeat, so truvari misses it. An unmatched duplication is therefore also labelled 1 when a truth
+insertion truvari left unmatched (inside the benchmark BED) lies inside it (+-500 bp) and is at least half its length
+(one insertion record per call).
 
 Writes <prefix>.train.h5 and <prefix>.test.h5, split by chromosome, with the INFO columns the filter reads and "label".
 Samples with known events (e.g. cell lines) are prepared the same way from their pieces (split_cnv_into_pieces writes
@@ -87,7 +88,6 @@ def read_insertions(truth_vcf: str, min_len: int = MIN_INSERTION_LEN) -> dict[st
 def match_dups_inside(
     dups: list[tuple[tuple, str, int, int]],
     insertions: dict[str, list[tuple[int, int]]],
-    used: set[tuple[str, int]],
 ) -> dict[tuple, tuple[str, int]]:
     """
     Match duplications to truth insertions inside them, one-to-one.
@@ -97,9 +97,8 @@ def match_dups_inside(
     dups : list of (key, chrom, start, length)
         Duplications to match (those truvari left unmatched); start is the VCF position.
     insertions : dict
-        read_insertions output.
-    used : set of (chrom, pos)
-        Truth insertions already matched (by truvari); they are not matched again.
+        read_insertions output: the truth insertions still free (truvari's unmatched truth records, inside the
+        benchmark regions). Each record is matched at most once, also when several share a position (haplotypes).
 
     Returns
     -------
@@ -113,16 +112,17 @@ def match_dups_inside(
         end = start + length
         lo = bisect.bisect_left(chrom_insertions, (start - DUP_SLACK, -1))
         hi = bisect.bisect_right(chrom_insertions, (end + DUP_SLACK, math.inf))
-        for pos, ins_len in chrom_insertions[lo:hi]:
-            if ins_len >= DUP_MIN_INSERTION_FRACTION * length and (chrom, pos) not in used:
-                pairs.append((max(start - pos, pos - end, 0), key, (chrom, pos)))
+        for i in range(lo, hi):
+            pos, ins_len = chrom_insertions[i]
+            if ins_len >= DUP_MIN_INSERTION_FRACTION * length:
+                pairs.append((max(start - pos, pos - end, 0), key, (chrom, i)))
     pairs.sort(key=lambda x: x[0])
     matched: dict[tuple, tuple[str, int]] = {}
-    taken = set(used)
-    for _, key, insertion in pairs:
-        if key not in matched and insertion not in taken:
-            matched[key] = insertion
-            taken.add(insertion)
+    taken = set()
+    for _, key, (chrom, i) in pairs:
+        if key not in matched and (chrom, i) not in taken:
+            matched[key] = (chrom, insertions[chrom][i][0])
+            taken.add((chrom, i))
     return matched
 
 
@@ -139,7 +139,7 @@ def read_calls(call_vcf: str) -> pd.DataFrame:
 def label_calls(call_vcf: str, truth_vcf: str, benchmark_bed: str, workdir: str, min_len: int = 500) -> pd.DataFrame:
     """
     Label every call of at least min_len inside the benchmark BED against the truth with truvari bench, then the
-    duplications truvari left unmatched against the truth insertions inside them (match_dups_inside).
+    duplications truvari left unmatched against the unmatched truth insertions inside them (match_dups_inside).
 
     Parameters
     ----------
@@ -179,9 +179,8 @@ def label_calls(call_vcf: str, truth_vcf: str, benchmark_bed: str, workdir: str,
                 dups.append(((r.chrom, r.pos, r.id), r.chrom, r.pos, r.stop - r.pos))
     labels = pd.DataFrame(rows, columns=[*KEY_COLUMNS, "label"]).drop_duplicates(KEY_COLUMNS)
     if dups:
-        with pysam.VariantFile(os.path.join(bench, "tp-base.vcf.gz")) as vcf:
-            used = {(r.chrom, r.pos) for r in vcf}
-        matched = match_dups_inside(dups, read_insertions(truth_vcf), used)
+        # truvari's unmatched truth records (fn): inside the benchmark regions, none already matched to a call
+        matched = match_dups_inside(dups, read_insertions(os.path.join(bench, "fn.vcf.gz")))
         flip = pd.Series(list(zip(labels["chrom"], labels["pos"], labels["id"], strict=True))).isin(matched).to_numpy()
         labels.loc[flip, "label"] = 1
         logger.info(f"duplications matched to truth insertions inside them: {len(matched)} of {len(dups)} unmatched")
