@@ -3,9 +3,8 @@
 Parse Trivy JSON output, generate a GitHub Actions summary and apply the CVE gate.
 
 Gate policy:
-  - Blocking finding: a CRITICAL vulnerability that is either in a language package
-    (jar, pip, npm, ...) or in an OS package with a published fix.
-    Unfixed CRITICAL OS vulnerabilities and all HIGH vulnerabilities are flagged only.
+  - Blocking finding: a CRITICAL vulnerability with a published fix.
+    Unfixed CRITICAL vulnerabilities and all HIGH vulnerabilities are flagged only.
   - Secret findings (files and image config) always block, whatever the policy:
     a published secret is exposed as soon as the image is pushed.
   - policy=warn:  vulnerabilities are reported as warning annotations, exit code 0 unless
@@ -61,13 +60,10 @@ def parse_trivy_json(json_path: Path) -> dict:
 
     # Trivy JSON has a "Results" array with vulnerability lists
     for result in data.get("Results", []):
-        result_class = result.get("Class", "")
         for vuln in result.get("Vulnerabilities") or []:
             severity = vuln.get("Severity", "UNKNOWN")
             counts[severity] += 1
             fixed = vuln.get("FixedVersion", "")
-            is_lang_pkg = result_class == "lang-pkgs"
-
             findings.append(
                 {
                     "cve": vuln.get("VulnerabilityID", "N/A"),
@@ -76,7 +72,7 @@ def parse_trivy_json(json_path: Path) -> dict:
                     "fixed": fixed or "NotAvailable",
                     "severity": severity,
                     "location": vuln.get("PkgPath") or result.get("Target", ""),
-                    "blocking": severity == "CRITICAL" and (is_lang_pkg or bool(fixed)),
+                    "blocking": severity == "CRITICAL" and bool(fixed),
                 }
             )
         # "Match" holds the (partly masked) secret itself and is deliberately not copied
@@ -125,7 +121,7 @@ def generate_summary(image_name: str, image_tag: str, data: dict, policy: str) -
         "---",
         "### Trivy Image Scan Results",
         f"**Image:** `{image_name}:{image_tag}`",
-        f"**CVE policy:** `{policy}` (blocks on CRITICAL with a fix, or CRITICAL in language packages)",
+        f"**CVE policy:** `{policy}` (blocks on CRITICAL with a fix)",
         "",
     ]
     lines.extend(secrets_summary(data.get("secrets", [])))

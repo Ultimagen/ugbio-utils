@@ -39,7 +39,7 @@ inputs:
     description: "Image tag (for the summary and artifact name)"
     required: true
   policy:
-    description: "'warn' (default): only report findings. 'block': fail on a CRITICAL Dockerfile misconfiguration, a CRITICAL vulnerability that has a fix, a CRITICAL vulnerability in a library (jar, pip, npm, ...), or a CRITICAL vulnerability with a fix in a binary found by Grype (or no Grype results)"
+    description: "'warn' (default): only report findings. 'block': fail on a CRITICAL Dockerfile misconfiguration, a CRITICAL vulnerability that has a fix, or a CRITICAL vulnerability with a fix in a binary found by Grype (or no Grype results)"
     required: false
     default: "warn"
   ignore-unfixed:

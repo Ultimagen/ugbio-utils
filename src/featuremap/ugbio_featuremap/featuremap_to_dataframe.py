@@ -49,6 +49,7 @@ import logging
 import multiprocessing as _mp
 import os
 import re
+import resource
 import shutil
 import subprocess
 import tempfile
@@ -1417,6 +1418,66 @@ def _attach_sample_weight(output_path: str, pre_counts: dict[str, int]) -> None:
     shutil.move(tmp, output_path)
 
 
+_ROW_INDEX_COL = "__fm2df_row_idx"
+
+
+def _sample_parquet_files_streaming(
+    parquet_files: list[str],
+    row_counts: list[int],
+    output_path: str,
+    downsample_reads: int,
+    downsample_seed: int | None,
+) -> None:
+    """
+    Uniformly sample ``downsample_reads`` rows from the vertical concatenation of ``parquet_files``.
+
+    Selects the same rows as ``pl.concat([pl.read_parquet(f) for f in parquet_files]).sample(n, seed=seed)``
+    but never materialises the full concatenation: peak memory is one part-file, the sample, and a
+    row-index buffer of 4 bytes per input row (8 bytes above 2**32 rows).
+
+    The global row indices are drawn with ``Series.sample`` on an index range of the same length,
+    which uses the same RNG path as ``DataFrame.sample`` (so the same rows are selected; the index
+    dtype does not affect the selection). A bounded-memory sampler (e.g. reservoir) is deliberately
+    not used, because it would select different rows than ``DataFrame.sample`` for the same seed.
+    Each part-file is then filtered to its selected rows. The sampled rows are written in input
+    (row-index) order, so the output does not depend on how a given polars version orders the rows
+    returned by ``sample`` (polars 1.42 returns them sorted by index, other versions in random order).
+    """
+    if downsample_reads == 0:
+        pl.scan_parquet(parquet_files[0]).head(0).collect().write_parquet(output_path)
+        return
+
+    total_rows = sum(row_counts)
+    index_dtype = pl.UInt32 if total_rows < 2**32 else pl.UInt64
+    selected_idx = (
+        pl.int_range(0, total_rows, dtype=index_dtype, eager=True)
+        .sample(n=downsample_reads, seed=downsample_seed)
+        .sort()
+        .cast(pl.UInt64)
+    )
+
+    picked: list[pl.DataFrame] = []
+    offset = 0
+    for parquet_file, n_rows in zip(parquet_files, row_counts, strict=True):
+        lo = selected_idx.search_sorted(offset, side="left")
+        hi = selected_idx.search_sorted(offset + n_rows, side="left")
+        if hi > lo:
+            # Match on the part-local row index (starts at 0) so the global offset never has to fit the
+            # polars index dtype (UInt32 in the standard build), even when the total exceeds 2**32 rows.
+            local_idx = selected_idx.slice(lo, hi - lo) - offset
+            picked.append(
+                pl.scan_parquet(parquet_file)
+                .with_row_index(_ROW_INDEX_COL)
+                .with_columns(pl.col(_ROW_INDEX_COL).cast(pl.UInt64))
+                .filter(pl.col(_ROW_INDEX_COL).is_in(local_idx.implode()))
+                .collect()
+            )
+        offset += n_rows
+
+    # part-files are visited in order and filtering preserves row order -> output is in row-index order
+    pl.concat(picked, how="vertical").drop(_ROW_INDEX_COL).write_parquet(output_path)
+
+
 def _merge_parquet_files_lazy(  # noqa: PLR0913
     parquet_files: list[str],
     output_path: str,
@@ -1436,6 +1497,8 @@ def _merge_parquet_files_lazy(  # noqa: PLR0913
     Sampling itself is unchanged: the stratum tag is an extra column and every sampler selects
     rows by seed, independent of the column set. See :func:`_merge_parquet_files_dispatch` for the strategies.
     """
+    if downsample_reads is not None and downsample_reads < 0:
+        raise ValueError(f"downsample_reads must be >= 0, got {downsample_reads}")
     _validate_duplex_oversample_priority(duplex_oversample_priority)
     if per_class_counts_json and parquet_files:
         _write_per_class_counts(parquet_files, per_class_counts_json)
@@ -1477,6 +1540,10 @@ def _merge_parquet_files_dispatch(  # noqa: PLR0912, PLR0915, C901
     """
     Merge multiple Parquet files using Polars lazy evaluation for memory efficiency (downsample dispatch).
 
+    Peak memory is a single part-file (plus the sample when downsampling). The only allocation that
+    grows with the total number of rows is the downsampling row-index buffer of 4 bytes per input row
+    (about 1 GiB per 250M rows), instead of the full rows as before.
+
     Parameters
     ----------
     parquet_files : list[str]
@@ -1493,7 +1560,14 @@ def _merge_parquet_files_dispatch(  # noqa: PLR0912, PLR0915, C901
         hmer-indel rows (X_IC in {"ins", "del"}) make up this fraction of the output,
         instead of the default uniform downsample. No-op if unset, if the X_IC column is
         absent, if there are no indel rows, or if the dataset fits within downsample_reads.
+
+    Raises
+    ------
+    ValueError
+        If ``downsample_reads`` is negative (part-files are left untouched).
     """
+    if downsample_reads is not None and downsample_reads < 0:
+        raise ValueError(f"downsample_reads must be >= 0, got {downsample_reads}")
     # Duplex priority-preserve downsample: opt-in (duplex_oversample_priority set) and only when it can
     # change the result. Short-circuits to the paths below (byte-identical) when: no priority requested,
     # no downsample target, the CS molecule column is absent (non-duplex run), or the dataset already fits.
@@ -1554,23 +1628,9 @@ def _merge_parquet_files_dispatch(  # noqa: PLR0912, PLR0915, C901
         empty_df.write_parquet(output_path)
         return
 
-    if len(parquet_files) == 1:
+    if len(parquet_files) == 1 and downsample_reads is None:
         log.debug(f"Single part file, moving to output: {output_path}")
-        if downsample_reads is None:
-            shutil.move(parquet_files[0], output_path)
-        else:
-            dataframe_size = pl.scan_parquet(parquet_files[0]).select(pl.len()).collect().item()
-            if dataframe_size <= downsample_reads:
-                log.debug(
-                    f"Dataset has {dataframe_size} rows, which is <= requested {downsample_reads} - keeping all rows"
-                )
-                shutil.move(parquet_files[0], output_path)
-            else:
-                log.info(f"Sampling {downsample_reads} rows from {dataframe_size} total rows")
-                pl.read_parquet(parquet_files[0]).sample(n=downsample_reads, seed=downsample_seed).write_parquet(
-                    output_path
-                )
-            Path(parquet_files[0]).unlink(missing_ok=True)
+        shutil.move(parquet_files[0], output_path)
         return
 
     log.info(f"Merging {len(parquet_files)} Parquet part-file(s) into final output")
@@ -1581,41 +1641,28 @@ def _merge_parquet_files_dispatch(  # noqa: PLR0912, PLR0915, C901
 
     if downsample_reads is None:
         # Stream all part-files straight to disk (memory-bounded).
-        merged_lazy = pl.concat([pl.scan_parquet(f) for f in parquet_files], how="vertical")
         log.debug(f"Writing merged Parquet to: {output_path}")
-        merged_lazy.sink_parquet(output_path)
+        pl.concat([pl.scan_parquet(f) for f in parquet_files], how="vertical").sink_parquet(output_path)
     else:
-        # Memory-bounded downsampling: never materialize the full merged frame (it can be
-        # hundreds of millions of rows when filters are permissive, which OOMs a plain
-        # `concat().collect()`). Instead sample each part-file independently at the global
-        # keep-fraction (uniform across the genome since every region is sampled at the same
-        # rate), concatenate the small survivors, then exact-trim to `downsample_reads`.
-        part_lengths = [pl.scan_parquet(f).select(pl.len()).collect().item() for f in parquet_files]
-        total_rows = sum(part_lengths)
-        if log.isEnabledFor(logging.DEBUG):
-            log.debug(f"Individual Parquet file sizes (rows): {', '.join(map(str, part_lengths))}")
-
+        # Row counts come from Parquet metadata, no data is read.
+        row_counts = [pl.scan_parquet(f).select(pl.len()).collect().item() for f in parquet_files]
+        log.debug(f"Individual Parquet file sizes (rows): {', '.join(map(str, row_counts))}")
+        total_rows = sum(row_counts)
         if total_rows <= downsample_reads:
-            log.debug(f"Dataset has {total_rows} rows, which is <= requested {downsample_reads} - keeping all rows")
-            pl.concat([pl.scan_parquet(f) for f in parquet_files], how="vertical").sink_parquet(output_path)
+            log.info(f"Dataset has {total_rows} rows, which is <= requested {downsample_reads} - keeping all rows")
+            if len(parquet_files) == 1:
+                shutil.move(parquet_files[0], output_path)
+            else:
+                pl.concat([pl.scan_parquet(f) for f in parquet_files], how="vertical").sink_parquet(output_path)
         else:
-            log.info(f"Sampling {downsample_reads} rows from {total_rows} total rows (per-part-file, memory-bounded)")
-            # Oversample slightly per part-file so the concatenated survivors comfortably exceed
-            # the target despite Bernoulli variance; the final exact-trim yields exactly the target.
-            keep_frac = min(1.0, (downsample_reads / total_rows) * 1.05 + 1000.0 / total_rows)
-            sampled_parts = [
-                pl.read_parquet(f).sample(fraction=keep_frac, seed=_part_seed(downsample_seed, i))
-                for i, f in enumerate(parquet_files)
-            ]
-            merged_df = pl.concat(sampled_parts, how="vertical")
-            if merged_df.height > downsample_reads:
-                merged_df = merged_df.sample(n=downsample_reads, seed=downsample_seed)
-            merged_df.write_parquet(output_path)
+            log.info(f"Sampling {downsample_reads} rows from {total_rows} total rows")
+            _sample_parquet_files_streaming(parquet_files, row_counts, output_path, downsample_reads, downsample_seed)
 
     for f in parquet_files:
         Path(f).unlink(missing_ok=True)
 
-    log.debug(f"Successfully merged {len(parquet_files)} part-file(s)")
+    peak_rss_gib = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss / 1024**2  # ru_maxrss is KiB on Linux
+    log.debug(f"Successfully merged {len(parquet_files)} part-file(s) (peak RSS so far: {peak_rss_gib:.1f} GiB)")
 
 
 def _build_explicit_schema(cols: list[str], info_meta: dict, fmt_meta: dict) -> dict[str, pl.PolarsDataType]:
