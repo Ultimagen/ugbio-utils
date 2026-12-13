@@ -1010,6 +1010,44 @@ class TestLoadData:
             with pytest.raises(ValueError, match="different columns"):
                 trainer._load_data("/fake/pos.parquet", "/fake/neg.parquet")
 
+    def test_string_ref_alt_cast_to_master_allele_enums(self):
+        """REF/ALT written as plain strings must load exactly as the old single-base Enums (same categories/codes)."""
+        from ugbio_featuremap.featuremap_to_dataframe import ALT_ALLELE_CATS, REF_ALLELE_CATS
+
+        trainer = self._make_trainer_stub()
+        ref_enum, alt_enum = pl.Enum(REF_ALLELE_CATS + [""]), pl.Enum(ALT_ALLELE_CATS + [""])
+        base = {CHROM: ["chr1", "chr1", "chr2"], POS: [1, 2, 3], REF: ["A", "N", "G"], "ALT": ["C", "T", "A"]}
+        as_str = pl.DataFrame(base)
+        as_enum = as_str.with_columns(pl.col(REF).cast(ref_enum), pl.col("ALT").cast(alt_enum))
+
+        def load(df):
+            pos = df.with_columns(pl.lit(value=True).alias(LABEL_COL))
+            neg = df.with_columns(pl.lit(value=False).alias(LABEL_COL))
+            with (
+                patch.object(trainer, "_read_positive_df", return_value=pos),
+                patch.object(trainer, "_read_negative_df", return_value=neg),
+            ):
+                return trainer._load_data("/fake/pos.parquet", "/fake/neg.parquet")
+
+        got, expected = load(as_str), load(as_enum)
+        assert got.schema[REF] == ref_enum and got.schema["ALT"] == alt_enum
+        assert got.equals(expected)
+        pd_got = got.select(REF, "ALT").to_pandas()
+        assert list(pd_got[REF].cat.categories) == list(ref_enum.categories)
+        assert list(pd_got["ALT"].cat.categories) == list(alt_enum.categories)
+
+    def test_multibase_allele_rejected(self):
+        trainer = self._make_trainer_stub()
+        indel = pl.DataFrame({CHROM: ["chr1"], POS: [1], REF: ["CC"], "ALT": ["C"]})
+        pos = indel.with_columns(pl.lit(value=True).alias(LABEL_COL))
+        neg = indel.with_columns(pl.lit(value=False).alias(LABEL_COL))
+        with (
+            patch.object(trainer, "_read_positive_df", return_value=pos),
+            patch.object(trainer, "_read_negative_df", return_value=neg),
+        ):
+            with pytest.raises(pl.exceptions.InvalidOperationError):
+                trainer._load_data("/fake/pos.parquet", "/fake/neg.parquet")
+
     def test_sample_weight_only_on_positive_is_dropped(self):
         """featuremap_to_dataframe's downsample adds sample_weight to the positive set only; it must not fail."""
         trainer = self._make_trainer_stub()

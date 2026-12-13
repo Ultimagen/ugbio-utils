@@ -33,6 +33,7 @@ import pandas as pd
 import polars as pl
 import xgboost as xgb
 from ugbio_core.logger import logger
+from ugbio_featuremap.featuremap_to_dataframe import ALT_ALLELE_CATS, REF_ALLELE_CATS
 from ugbio_featuremap.featuremap_utils import FeatureMapFields
 from ugbio_featuremap.filter_dataframe import (
     KEY_FILTERS,
@@ -77,6 +78,7 @@ SAMPLE_WEIGHT_COL = "sample_weight"
 CHROM = FeatureMapFields.CHROM.value
 POS = FeatureMapFields.POS.value
 REF = FeatureMapFields.REF.value
+ALT = FeatureMapFields.ALT.value
 X_ALT = FeatureMapFields.X_ALT.value
 X_HMER_REF = FeatureMapFields.X_HMER_REF.value
 X_HMER_ALT = FeatureMapFields.X_HMER_ALT.value
@@ -638,6 +640,26 @@ def _parse_user_metadata(metadata_tokens: list[str] | None) -> dict[str, str]:
 
 
 # ───────────────────────── core logic ─────────────────────────────────────
+def _allele_enum(cats: list[str]) -> pl.Enum:
+    return pl.Enum(cats + ([] if "" in cats else [""]))
+
+
+def _allele_columns_as_enum(df: pl.DataFrame) -> pl.DataFrame:
+    """Cast plain-string REF / ALT back to the single-base allele Enums.
+
+    featuremap_to_dataframe writes REF/ALT as strings (multi-base indel alleles), but this XGBoost model is
+    SNV-only and needs them categorical. The categories (and order) are the ones featuremap_to_dataframe used
+    to emit, so the categorical codes -- and hence the trained model and its encoding metadata -- are unchanged.
+    A multi-base allele fails the strict cast (indels are not supported by this trainer).
+    """
+    casts = [
+        pl.col(col).fill_null("").cast(_allele_enum(cats), strict=True).alias(col)
+        for col, cats in ((REF, REF_ALLELE_CATS), (ALT, ALT_ALLELE_CATS))
+        if col in df.columns and df.schema[col] == pl.Utf8
+    ]
+    return df.with_columns(casts) if casts else df
+
+
 class SRSNVTrainer:
     def __init__(self, args: argparse.Namespace):
         logger.debug("Initializing SRSNVTrainer")
@@ -921,6 +943,7 @@ class SRSNVTrainer:
         neg_df = self._read_negative_df(neg_path)
         pos_df = pos_df.drop(SAMPLE_WEIGHT_COL, strict=False)
         neg_df = neg_df.drop(SAMPLE_WEIGHT_COL, strict=False)
+        pos_df, neg_df = _allele_columns_as_enum(pos_df), _allele_columns_as_enum(neg_df)
 
         # assert that both dataframes have the same columns
         if set(pos_df.columns) != set(neg_df.columns):
