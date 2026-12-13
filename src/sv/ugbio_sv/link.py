@@ -211,7 +211,6 @@ class Linker:
         self.records = [r for r in records if r.mate_id is None or r.mate_id in names]
         self.by_name = {r.id: r for r in self.records}
         self.filters = {r.id: "" for r in self.records}
-        self.local_linked_by: dict[str, str] = {}
 
     # ----- helpers -----
     def passes_final_filters(self, rec: Record, *, include_existing: bool = True, has_pair: bool = False) -> bool:
@@ -682,7 +681,6 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         default=None,
         help=f"Minimum QUAL of a linked breakpoint (single breakends: x1000/350). Default {MIN_QUAL}",
     )
-    p.add_argument("--scriptdir", help="Accepted for compatibility with the R script; unused")
     return p.parse_args(argv)
 
 

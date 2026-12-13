@@ -107,10 +107,6 @@ def synthetic(tmp_path):
         reads.append(
             _record(header, f"refR{i}", 0, DEL_END - 60 + i, "120M", _ref(seq, DEL_END - 60 + i, DEL_END + 59 + i))
         )
-    for i in range(0, 5000, 50):  # background coverage for the library metrics, away from the event
-        if DEL_START - 300 < 1 + i < DEL_END + 300:
-            continue
-        reads.append(_record(header, f"bg{i}", 0, 1 + i, "100M", _ref(seq, 1 + i, 100 + i)))
     reads_bam = tmp_path / "reads.bam"
     _write_bam(reads_bam, header, reads)
 

@@ -2,7 +2,7 @@
 
 The annotation needs the read lengths and, for paired-end libraries, the insert size distribution: concordant pairs
 give the REFPAIR reference support and the allele fraction leaves REFPAIR out for events shorter than the fragments.
-The chimeric and improper pair rates feed the pipeline's read quality gate.
+The chimeric read rate feeds the pipeline's read quality gate.
 """
 
 from __future__ import annotations
@@ -37,19 +37,14 @@ class LibraryMetrics:
     # CollectInsertSizeMetrics (FR orientation, trimmed to median + 10 MAD by finalise)
     insert_sizes: dict[int, int] = field(default_factory=dict)
     insert_sizes_trimmed: bool = False
-    # CollectAlignmentSummaryMetrics (PCT_CHIMERAS, PCT_PF_READS_IMPROPER_PAIRS) for the QC gate
+    # CollectAlignmentSummaryMetrics (PCT_CHIMERAS) for the QC gate
     pf_reads_aligned: int = 0
-    pf_reads_improper_pairs: int = 0
     chimeras: int = 0
     chimeras_denominator: int = 0
 
     @property
     def pct_chimeras(self) -> float:
         return self.chimeras / self.chimeras_denominator if self.chimeras_denominator else 0.0
-
-    @property
-    def pct_improper_pairs(self) -> float:
-        return self.pf_reads_improper_pairs / self.pf_reads_aligned if self.pf_reads_aligned else 0.0
 
     # ------------------------------------------------------------------ collection
     def add_read(self, read: pysam.AlignedSegment) -> None:
@@ -92,10 +87,7 @@ class LibraryMetrics:
     def _add_alignment_summary(self, read: pysam.AlignedSegment, flag: int) -> None:
         """CollectAlignmentSummaryMetrics, for a mapped primary PF record."""
         self.pf_reads_aligned += 1
-        paired = flag & _PAIRED
-        if paired and not flag & _PROPER_PAIR:
-            self.pf_reads_improper_pairs += 1
-        if paired and not flag & _MATE_UNMAPPED:
+        if flag & _PAIRED and not flag & _MATE_UNMAPPED:
             try:
                 mate_mq = read.get_tag("MQ")
             except KeyError:
@@ -120,7 +112,6 @@ class LibraryMetrics:
             "reads",
             "read_pairs",
             "pf_reads_aligned",
-            "pf_reads_improper_pairs",
             "chimeras",
             "chimeras_denominator",
         ):
@@ -148,38 +139,15 @@ class LibraryMetrics:
         payload = dict(self.__dict__)
         payload["insert_sizes"] = {str(k): v for k, v in self.insert_sizes.items()}
         payload["pct_chimeras"] = self.pct_chimeras
-        payload["pct_pf_reads_improper_pairs"] = self.pct_improper_pairs
         Path(path).write_text(json.dumps(payload, indent=1))
 
     @staticmethod
     def from_json(path: str | Path) -> LibraryMetrics:
         payload = json.loads(Path(path).read_text())
         payload.pop("pct_chimeras", None)
-        payload.pop("pct_pf_reads_improper_pairs", None)
         payload["insert_sizes"] = {int(k): v for k, v in payload.get("insert_sizes", {}).items()}
         known = {f.name for f in fields(LibraryMetrics)}
         return LibraryMetrics(**{k: v for k, v in payload.items() if k in known})
-
-    @staticmethod
-    def from_gridss_working_dir(prefix: str) -> LibraryMetrics:
-        """Load GRIDSS CollectGridssMetrics outputs (``<prefix>.idsv_metrics`` and ``.insert_size_metrics``)."""
-        m = LibraryMetrics()
-        idsv = _read_picard_table(prefix + ".idsv_metrics")[0]
-
-        def _int(key):
-            return int(idsv[key]) if idsv.get(key) not in (None, "") else None
-
-        m.reads = _int("READS") or 0
-        m.max_read_length = _int("MAX_READ_LENGTH") or 0
-        m.max_read_mapped_length = _int("MAX_READ_MAPPED_LENGTH") or 0
-        m.read_pairs = _int("READ_PAIRS") or 0
-        m.min_proper_pair_fragment_length = _int("MIN_PROPER_PAIR_FRAGMENT_LENGTH")
-        m.max_proper_pair_fragment_length = _int("MAX_PROPER_PAIR_FRAGMENT_LENGTH")
-        insert_path = Path(prefix + ".insert_size_metrics")
-        if insert_path.exists():
-            m.insert_sizes = _read_picard_histogram(insert_path)
-        m.insert_sizes_trimmed = True
-        return m
 
 
 def _pair_orientation_fr(read: pysam.AlignedSegment) -> bool:
@@ -225,42 +193,6 @@ def _deviation_histogram(hist: dict[int, int], median: float) -> dict[float, int
         d = abs(k - median)
         dev[d] = dev.get(d, 0) + v
     return dev
-
-
-def _read_picard_table(path: str | Path) -> list[dict[str, str]]:
-    lines = [ln.rstrip("\n") for ln in Path(path).read_text().splitlines()]
-    rows: list[dict[str, str]] = []
-    header = None
-    for ln in lines:
-        if ln.startswith("## METRICS CLASS"):
-            header = None
-            continue
-        if not ln or ln.startswith("#"):
-            if header is not None and not ln:
-                break
-            continue
-        fields = ln.split("\t")
-        if header is None:
-            header = fields
-        else:
-            rows.append(dict(zip(header, fields + [""] * (len(header) - len(fields)), strict=False)))
-    return rows
-
-
-def _read_picard_histogram(path: Path) -> dict[int, int]:
-    hist: dict[int, int] = {}
-    in_hist = False
-    for ln in path.read_text().splitlines():
-        if ln.startswith("## HISTOGRAM"):
-            in_hist = True
-            continue
-        if in_hist:
-            if not ln.strip():
-                break
-            fields = ln.split("\t")
-            if fields[0].isdigit():
-                hist[int(fields[0])] = int(fields[1])
-    return hist
 
 
 def assembly_quality(rp: int, rpq: float, sc: int, scq: float, local_mapq: int, remote_mapq: int | None) -> float:

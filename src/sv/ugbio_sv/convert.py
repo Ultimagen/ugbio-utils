@@ -37,22 +37,6 @@ NEW_INFO = (
 )
 
 
-def _in_interval(rec: Record, interval: tuple[str, int, int] | None) -> bool:
-    if interval is None:
-        return True
-    chrom, start, end = interval
-    return rec.chrom == chrom and rec.pos <= end and rec.pos + max(len(rec.ref), 1) - 1 >= start
-
-
-def _parse_interval(text: str | None) -> tuple[str, int, int] | None:
-    if not text:
-        return None
-    m = re.match(r"^(chr[^:]+):(\d+)-(\d+)$", text)
-    if not m:
-        raise ValueError(f"--interval must be chrN:start-end, got {text}")
-    return m.group(1), int(m.group(2)), int(m.group(3))
-
-
 def _select_left_breakends(records: list[Record], svtype: list[str | None]) -> set[int]:
     """Indices of the right breakends of DEL/INS/DUP to drop; clears MATEID of the kept left ones."""
     rows = [i for i, rec in enumerate(records) if svtype[i] in ("DEL", "INS", "DUP") and rec.info_values("MATEID")]
@@ -164,8 +148,6 @@ def convert(header: Header, records: list[Record], reference: pysam.FastaFile | 
 
 def run(args: argparse.Namespace) -> str:
     header, records = read_vcf(args.input_vcf)
-    interval = _parse_interval(args.interval)
-    records = [r for r in records if _in_interval(r, interval)]
     for key, number, typ, description in NEW_INFO:
         header.add_info(key, number, typ, description)
     reference = pysam.FastaFile(args.reference) if args.reference else None
@@ -185,8 +167,6 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     p.add_argument("--input_vcf", required=True, help="Linked (germline) or GRIPSS (somatic) VCF")
     p.add_argument("--output_vcf", required=True, help="Output VCF without the .bgz suffix (writes .bgz + .tbi)")
     p.add_argument("--reference", default="", help="Reference FASTA (indexed); needed for short deletions")
-    p.add_argument("--interval", default=None, help="Convert only chrN:start-end")
-    p.add_argument("--n_jobs", type=int, default=1, help="Accepted for compatibility with the R script; unused")
     return p.parse_args(argv)
 
 

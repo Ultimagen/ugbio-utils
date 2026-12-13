@@ -100,9 +100,7 @@ class IntervalSet:
 
 
 # ---------------------------------------------------------------------------------------------- calls
-def load_calls(
-    vcf_path: str, tid_of: dict[str, int], regions: IntervalSet | None, min_qual: float | None, context: int = 0
-) -> list[Call]:
+def load_calls(vcf_path: str, tid_of: dict[str, int], regions: IntervalSet | None, context: int = 0) -> list[Call]:
     """Load candidate calls; keep whole events whose lowest breakend starts in ``regions``.
 
     Events with a breakend within ``context`` bases of a kept call are loaded too, with ``owned=False``: they compete
@@ -111,8 +109,6 @@ def load_calls(
     calls: list[Call] = []
     with pysam.VariantFile(vcf_path) as vcf:
         for i, rec in enumerate(vcf):
-            if min_qual is not None and (rec.qual is None or rec.qual <= min_qual):
-                continue
             bs = parse_breakend(rec, tid_of)
             if bs is None:
                 continue
@@ -395,20 +391,6 @@ class Annotation:
         self.info: dict[str, object] = {}
         self.fmt: list[dict[str, object]] = [{} for _ in range(n_samples)]
         self.filters: list[str] = []
-
-
-def _sum_per_category(evs: list[Evidence], n: int, value) -> list[float]:
-    out = [0.0] * n
-    for e in evs:
-        out[e.category] += value(e)
-    return out
-
-
-def _count_per_category(evs: list[Evidence], n: int) -> list[int]:
-    out = [0] * n
-    for e in evs:
-        out[e.category] += 1
-    return out
 
 
 def _by_best_breakpoint(e: Evidence):
@@ -920,12 +902,7 @@ def run(args: argparse.Namespace) -> None:  # noqa: C901, PLR0912, PLR0915
     names = list(fasta.references)
     tid_of = {n: i for i, n in enumerate(names)}
     n_contigs = len(names)
-    config = Config(
-        breakpoint_low_quality=args.breakpoint_low_quality,
-        breakend_low_quality=args.breakend_low_quality,
-        required_read_and_assembly_breakpoint_overlap=args.required_read_and_assembly_breakpoint_overlap,
-        min_mapq=args.min_mapq,
-    )
+    config = Config()
     regions = IntervalSet.from_bed(args.regions, tid_of, n_contigs) if args.regions else None
     blacklist = IntervalSet.from_bed(args.blacklist, tid_of, n_contigs)
     inputs = args.input
@@ -935,10 +912,7 @@ def run(args: argparse.Namespace) -> None:  # noqa: C901, PLR0912, PLR0915
     sample_metrics: list[LibraryMetrics | None] = []
     for i, path in enumerate(inputs):
         if metrics_files:
-            mf = metrics_files[i]
-            sample_metrics.append(
-                LibraryMetrics.from_json(mf) if mf.endswith(".json") else LibraryMetrics.from_gridss_working_dir(mf)
-            )
+            sample_metrics.append(LibraryMetrics.from_json(metrics_files[i]))
         elif is_paired_end(path, args.reference):
             # REFPAIR needs the library insert size distribution
             raise ValueError(f"{path} is paired-end: give its --metrics (from sv_collect_metrics)")
@@ -951,7 +925,7 @@ def run(args: argparse.Namespace) -> None:  # noqa: C901, PLR0912, PLR0915
     concordances = [PairConcordance(m) if m is not None and m.read_pairs else None for m in sample_metrics]
     max_fragment = max((c.max_concordant_fragment_size for c in concordances if c is not None), default=0)
     pad = config.breakend_margin + READ_WINDOW_PAD + max_fragment
-    calls = load_calls(args.input_vcf, tid_of, regions, args.min_candidate_qual, context=2 * pad if regions else 0)
+    calls = load_calls(args.input_vcf, tid_of, regions, context=2 * pad if regions else 0)
     logger.info("%d candidate calls (%d owned)", len(calls), sum(c.owned for c in calls))
     windows = call_windows(calls, pad, n_contigs)
 
@@ -1037,17 +1011,10 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     p.add_argument(
         "--metrics",
         action="append",
-        help="Per-input metrics JSON (sv_collect_metrics) or GRIDSS metrics prefix; required for paired-end inputs",
+        help="Per-input metrics JSON (sv_collect_metrics); required for paired-end inputs",
     )
     p.add_argument("--regions", help="BED of the shard; events are owned by the shard containing their lowest breakend")
     p.add_argument("--blacklist", help="BED of regions to ignore evidence from")
-    p.add_argument(
-        "--min_candidate_qual", type=float, default=None, help="Skip candidates with QUAL <= this (prefilter)"
-    )
-    p.add_argument("--breakpoint_low_quality", type=float, default=120.0)
-    p.add_argument("--breakend_low_quality", type=float, default=120.0)
-    p.add_argument("--required_read_and_assembly_breakpoint_overlap", type=int, default=5)
-    p.add_argument("--min_mapq", type=int, default=20)
     p.add_argument("--threads", type=int, default=1, help="htslib decompression threads (per process)")
     p.add_argument(
         "--processes",
@@ -1103,7 +1070,7 @@ def run_parallel(args: argparse.Namespace) -> None:
     with pysam.FastaFile(args.reference) as fasta:
         names, lengths = list(fasta.references), list(fasta.lengths)
     tid_of = {n: i for i, n in enumerate(names)}
-    calls = load_calls(args.input_vcf, tid_of, None, args.min_candidate_qual)
+    calls = load_calls(args.input_vcf, tid_of, None)
     by_id = {c.id: c for c in calls}
     order = {c.id: c.order for c in calls}
     chunks = chunk_regions([owner_position(c, by_id) for c in calls], lengths, CHUNKS_PER_PROCESS * args.processes)

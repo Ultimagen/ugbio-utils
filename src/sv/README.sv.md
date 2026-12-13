@@ -17,7 +17,7 @@ BASSR/BASRP) and its fragment count (VF/BVF). The sample reads are not evidence;
 | Tool | Purpose |
 |---|---|
 | `sv_annotate` | Annotate candidate calls with assembly support, reference coverage, homology, allele fraction and GRIDSS filters |
-| `sv_collect_metrics` | Collect the library metrics `sv_annotate` needs (insert size, read length) and the chimeric/discordant rates of the QC gate, as JSON |
+| `sv_collect_metrics` | Collect the library metrics `sv_annotate` needs (insert size, read length) and the chimeric read rate of the QC gate, as JSON |
 | `sv_link` | Link breakends into events and apply the final germline filters (Python port of GRIDSS `link_breakpoints.R`) |
 | `sv_convert` | Convert a linked (germline) or GRIPSS (somatic) VCF to DEL/INS/DUP/BND records (Python port of `convert_vcf_format.R`) |
 
@@ -47,8 +47,7 @@ sv_annotate \
 ```
 
 - `--input` is repeatable, tumor first. Inputs whose read groups have the same sample name share one sample column.
-- `--metrics` is given once per `--input`: either a JSON written by `sv_collect_metrics` or the prefix of the GRIDSS
-  `CollectGridssMetrics` files. Paired-end inputs need it (insert size distribution for REFPAIR); single-end inputs
+- `--metrics` is given once per `--input`: the JSON written by `sv_collect_metrics`. Paired-end inputs need it (insert size distribution for REFPAIR); single-end inputs
   don't.
 - The BAM/CRAM files must be aligned to `--reference` (same contigs in the same order).
 - `sv_collect_metrics` gives the same values as GRIDSS `CollectGridssMetrics`. `--processes N` splits the genome into
@@ -62,7 +61,7 @@ sv_link --input sample.ann.vcf.gz --fulloutput sample_linked.vcf --ref Homo_sapi
 sv_convert --input_vcf sample_linked.vcf.bgz --output_vcf sample.vcf --reference Homo_sapiens_assembly38.fasta
 ```
 
-`sv_link` and `sv_convert` take the arguments of the R scripts and write the same `<output>.bgz` + `.tbi`. Their
+`sv_link` and `sv_convert` take the main arguments of the R scripts and write the same `<output>.bgz` + `.tbi`. Their
 output is identical to the R output (records and header), including the known R quirks, which are kept on purpose
 and marked "R quirk" in the code. One quirk is fixed: in the ALT of two joined single breakends `sv_link` writes the
 contig name, where R writes a number made from it (`chr23` for chrX, chrY and chrM). They need no R or Bioconductor and run in seconds to a few minutes on a WGS sample.

@@ -57,12 +57,8 @@ def bam(tmp_path):
 def _args(**kw):
     base = {
         "interval": None,
-        "regions": None,
-        "block_stride": 1,
-        "block_size": 1_000_000,
         "processes": 1,
         "chunk_size": 1_000,
-        "max_reads": 0,
         "threads": 1,
         "reference": None,
     }
@@ -101,15 +97,11 @@ def test_interval_matches_a_contig_name_with_colons_first():
 
 
 def test_alignment_summary_table_is_read_by_the_chimeric_rate_check(tmp_path):
-    m = LibraryMetrics(read_pairs=1, pf_reads_aligned=4, pf_reads_improper_pairs=1, chimeras=1, chimeras_denominator=4)
+    m = LibraryMetrics(read_pairs=1, pf_reads_aligned=4, chimeras=1, chimeras_denominator=4)
     cm.write_alignment_summary(m, str(tmp_path / "a"))
     lines = (tmp_path / "a").read_text().splitlines()
     row = dict(zip(lines[1].split("\t"), lines[2].split("\t"), strict=True))
-    assert (row["CATEGORY"], row["PCT_CHIMERAS"], row["PCT_PF_READS_IMPROPER_PAIRS"]) == (
-        "PAIR",
-        "0.250000",
-        "0.250000",
-    )
+    assert (row["CATEGORY"], row["PCT_CHIMERAS"]) == ("PAIR", "0.250000")
 
 
 @pytest.mark.parametrize(
