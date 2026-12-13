@@ -16,7 +16,6 @@ COPY ./src/ ./src/
 
 # build module
 RUN pip install build
-RUN python -m build --outdir $OUT_DIR --wheel ./src/core
 RUN python -m build --outdir $OUT_DIR --wheel ./src/$MODULE_DIR
 
 # Install wheels — C extensions compile here, not in runtime.

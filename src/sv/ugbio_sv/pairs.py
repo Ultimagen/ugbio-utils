@@ -127,3 +127,27 @@ def estimate_fragment_size(a: Alignment) -> int:
     else:
         r2end = a.mate_start + ref_length(mc) - 1 + end_clip(mc)
     return r2end - a.unclipped_start + 1
+
+
+def record_fragment_size(record: pysam.AlignedSegment) -> int:
+    """``estimate_fragment_size(record_alignment(record))`` without building an ``Alignment`` (metrics hot path)."""
+    flag = record.flag
+    # unmapped / mate unmapped, other contig, same strand
+    if flag & 0xC or record.reference_id != record.next_reference_id or bool(flag & 0x10) == bool(flag & 0x20):
+        return 0
+    cigar = record.cigartuples or ()
+    try:
+        mc = parse_cigar(record.get_tag("MC"))
+    except KeyError:
+        mc = None
+    mate_start = record.next_reference_start + 1
+    if flag & 0x10:
+        r2start = mate_start if mc is None else mate_start - start_clip(mc)
+        unclipped_end = record.reference_start + ref_length(cigar) + end_clip(cigar)
+        return unclipped_end - r2start + 1
+    if mc is None:
+        hard = sum(length for op, length in cigar if op == HARD)
+        r2end = mate_start + read_length(cigar) + hard - 1
+    else:
+        r2end = mate_start + ref_length(mc) - 1 + end_clip(mc)
+    return r2end - (record.reference_start + 1 - start_clip(cigar)) + 1

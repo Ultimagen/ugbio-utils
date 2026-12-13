@@ -33,11 +33,13 @@ pysam, numpy and parasail).
 ## Usage
 
 ```bash
+sv_collect_metrics --input tumor.cram --reference Homo_sapiens_assembly38.fasta --processes 8 \
+    --output tumor.sv_metrics.json --alignment_summary_metrics tumor.alignment_summary_metrics
 sv_annotate \
     --input_vcf candidates.vcf.gz \
     --assembly sample.assembly.support.bam \
-    --input tumor.cram --metrics tumor_metrics/tumor.cram \
-    --input normal.cram --metrics normal_metrics/normal.cram \
+    --input tumor.cram --metrics tumor.sv_metrics.json \
+    --input normal.cram --metrics normal.sv_metrics.json \
     --reference Homo_sapiens_assembly38.fasta \
     --blacklist blacklist.bed \
     --processes 8 \
@@ -45,9 +47,12 @@ sv_annotate \
 ```
 
 - `--input` is repeatable, tumor first. Inputs whose read groups have the same sample name share one sample column.
-- `--metrics` is given once per `--input`: either the prefix of the GRIDSS `CollectGridssMetrics` files or a JSON
-  written by `sv_collect_metrics`. Only paired-end libraries need it (insert size distribution for REFPAIR); without
-  it the metrics are estimated from the reads around the calls.
+- `--metrics` is given once per `--input`: either a JSON written by `sv_collect_metrics` or the prefix of the GRIDSS
+  `CollectGridssMetrics` files. Paired-end inputs need it (insert size distribution for REFPAIR); single-end inputs
+  don't.
+- The BAM/CRAM files must be aligned to `--reference` (same contigs in the same order).
+- `sv_collect_metrics` gives the same values as GRIDSS `CollectGridssMetrics`. `--processes N` splits the genome into
+  chunks; `--alignment_summary_metrics` writes PCT_CHIMERAS in the Picard table format, for the pipeline QC gate.
 - `--processes N` splits the genome into chunks and annotates them in parallel. The output is identical to a
   single-process run.
 - `--regions` annotates one shard only. A shard owns the events whose lowest breakend starts inside it.

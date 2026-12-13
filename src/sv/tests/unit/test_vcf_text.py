@@ -7,7 +7,7 @@ The ``o*.vcf`` files in ``resources/r_writevcf`` were written by R (gridss image
 from pathlib import Path
 
 import pytest
-from ugbio_sv.vcf_text import EMPTY, Header, Record, format_record, r_double, read_vcf
+from ugbio_sv.vcf_text import EMPTY, Header, Record, format_record, r_double, read_vcf, sort_like_r, write_vcf
 
 RES = Path(__file__).parent.parent / "resources" / "r_writevcf"
 
@@ -55,7 +55,9 @@ def test_header_order_matches_r_writevcf(source, expected, filter_last, date_lin
         header.add_info("N", "1", "Integer", "n")
         header.add_filter("Q", "q")
     lines = header.r_lines(filter_last=filter_last, today="20261209")
-    assert lines == [s.rstrip("\n") for s in (RES / expected).open() if s.startswith("##")]
+    with (RES / expected).open() as fh:
+        expected_lines = [s.rstrip("\n") for s in fh if s.startswith("##")]
+    assert lines == expected_lines
     assert lines[date_line] == "##fileDate=20261209"
 
 
@@ -105,3 +107,30 @@ def test_info_order_override():
 def test_contigs_in_header_order():
     header = Header.from_lines(["##contig=<ID=chr2,length=1>", "##contig=<ID=chrX,length=1>"], "#CHROM")
     assert header.contigs == ["chr2", "chrX"]
+
+
+def _contig_header(samples: str = "") -> Header:
+    lines = ["##fileformat=VCFv4.2", "##contig=<ID=chr2,length=1000>", "##contig=<ID=chr1,length=1000>"]
+    return Header.from_lines(lines, "#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO" + samples)
+
+
+def test_sort_like_r_contig_header_order_then_start_end_stable():
+    recs = [
+        Record.parse(t.replace(" ", "\t"))
+        for t in (
+            "chr1 5 a A T . PASS .",
+            "chr2 9 b A T . PASS .",
+            "chrZ 1 c A T . PASS .",
+            "chr2 9 d A T . PASS .",
+            "chr2 3 e AC T . PASS .",
+            "chr2 3 f A T . PASS .",
+        )
+    ]
+    assert [r.id for r in sort_like_r(_contig_header(), recs)] == ["f", "e", "b", "d", "a", "c"]
+
+
+@pytest.mark.parametrize(("samples", "columns"), [("", 8), ("\tS1\tS2", 11)])
+def test_write_vcf_format_column_only_with_samples(tmp_path, samples, columns):
+    path = write_vcf(str(tmp_path / "o.vcf"), _contig_header("\tFORMAT" + samples if samples else ""), [], index=False)
+    chrom_line = next(line for line in Path(path).read_text().splitlines() if line.startswith("#CHROM"))
+    assert len(chrom_line.split("\t")) == columns

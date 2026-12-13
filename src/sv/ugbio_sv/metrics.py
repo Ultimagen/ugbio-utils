@@ -14,10 +14,13 @@ from pathlib import Path
 
 import pysam
 from ugbio_sv.geometry import end_clip, start_clip
-from ugbio_sv.pairs import estimate_fragment_size, record_alignment
+from ugbio_sv.pairs import record_fragment_size
 
 HQ_MAPQ = 20  # Picard AlignmentSummaryMetricsCollector MAPPING_QUALITY_THRESHOLD
 CHIMERA_MAX_INSERT = 100000  # Picard ChimeraUtil.DEFAULT_INSERT_SIZE_LIMIT
+# SAM flags
+_PAIRED, _PROPER_PAIR, _UNMAPPED, _MATE_UNMAPPED, _READ1 = 0x1, 0x2, 0x4, 0x8, 0x40
+_SECONDARY, _QCFAIL, _DUPLICATE, _SUPPLEMENTARY = 0x100, 0x200, 0x400, 0x800
 
 
 @dataclass
@@ -51,40 +54,52 @@ class LibraryMetrics:
     # ------------------------------------------------------------------ collection
     def add_read(self, read: pysam.AlignedSegment) -> None:
         """Accumulate one record with the semantics of the GRIDSS / Picard metric collectors."""
-        primary = not read.is_secondary and not read.is_supplementary
-        if primary and not read.is_qcfail:
-            self._add_alignment_summary(read)
-        if read.is_duplicate:
+        flag = read.flag
+        primary = not flag & (_SECONDARY | _SUPPLEMENTARY)
+        unmapped = flag & _UNMAPPED
+        if primary and not flag & _QCFAIL and not unmapped:
+            self._add_alignment_summary(read, flag)
+        if flag & _DUPLICATE:
             return
-        cigar = read.cigartuples
         # CollectIdsvMetrics
         self.max_read_length = max(self.max_read_length, read.query_length or 0)
-        if not read.is_unmapped and cigar:
-            span = (read.reference_end + end_clip(cigar)) - (read.reference_start + 1 - start_clip(cigar)) + 1
-            self.max_read_mapped_length = max(self.max_read_mapped_length, span)
-        if primary:
-            if read.is_paired:
-                if read.is_proper_pair:
-                    fs = abs(estimate_fragment_size(record_alignment(read)))
-                    self.max_proper_pair_fragment_length = max(self.max_proper_pair_fragment_length or fs, fs)
-                    self.min_proper_pair_fragment_length = min(self.min_proper_pair_fragment_length or fs, fs)
-                if read.is_read1:
-                    self.read_pairs += 1
-                elif not read.is_unmapped and not read.mate_is_unmapped and read.template_length != 0:
-                    # CollectInsertSizeMetrics uses the second of pair; GRIDSS uses the FR histogram
-                    if _pair_orientation_fr(read):
-                        size = abs(read.template_length)
-                        self.insert_sizes[size] = self.insert_sizes.get(size, 0) + 1
-            self.reads += 1
-
-    def _add_alignment_summary(self, read: pysam.AlignedSegment) -> None:
-        if read.is_unmapped:
+        if not unmapped:
+            cigar = read.cigartuples
+            if cigar:
+                span = read.reference_end - read.reference_start + start_clip(cigar) + end_clip(cigar)
+                self.max_read_mapped_length = max(self.max_read_mapped_length, span)
+        if not primary:
             return
+        self.reads += 1
+        if flag & _PAIRED:
+            self._add_pair(read, flag)
+
+    def _add_pair(self, read: pysam.AlignedSegment, flag: int) -> None:
+        """CollectIdsvMetrics pair fields and the CollectInsertSizeMetrics histogram, for a primary paired record."""
+        if flag & _PROPER_PAIR:
+            fs = abs(record_fragment_size(read))
+            if self.max_proper_pair_fragment_length is None or fs > self.max_proper_pair_fragment_length:
+                self.max_proper_pair_fragment_length = fs
+            if self.min_proper_pair_fragment_length is None or fs < self.min_proper_pair_fragment_length:
+                self.min_proper_pair_fragment_length = fs
+        if flag & _READ1:
+            self.read_pairs += 1
+        elif not flag & (_UNMAPPED | _MATE_UNMAPPED) and read.template_length != 0 and _pair_orientation_fr(read):
+            # CollectInsertSizeMetrics uses the second of pair; GRIDSS uses the FR histogram
+            size = abs(read.template_length)
+            self.insert_sizes[size] = self.insert_sizes.get(size, 0) + 1
+
+    def _add_alignment_summary(self, read: pysam.AlignedSegment, flag: int) -> None:
+        """CollectAlignmentSummaryMetrics, for a mapped primary PF record."""
         self.pf_reads_aligned += 1
-        if read.is_paired and not read.is_proper_pair:
+        paired = flag & _PAIRED
+        if paired and not flag & _PROPER_PAIR:
             self.pf_reads_improper_pairs += 1
-        if read.is_paired and not read.mate_is_unmapped:
-            mate_mq = read.get_tag("MQ") if read.has_tag("MQ") else None
+        if paired and not flag & _MATE_UNMAPPED:
+            try:
+                mate_mq = read.get_tag("MQ")
+            except KeyError:
+                mate_mq = None
             if mate_mq is None or (mate_mq >= HQ_MAPQ and read.mapping_quality >= HQ_MAPQ):
                 self.chimeras_denominator += 1
                 if (

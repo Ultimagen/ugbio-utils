@@ -20,6 +20,7 @@ from __future__ import annotations
 
 import argparse
 import bisect
+import itertools
 import logging
 import os
 import sys
@@ -286,6 +287,23 @@ def call_windows(calls: list[Call], pad: int, n_contigs: int) -> IntervalSet:
     return IntervalSet.from_intervals(raw, n_contigs)
 
 
+def check_contig_order(path: str, bam_contigs: tuple[str, ...], names: list[str]) -> None:
+    """Evidence keeps the BAM/CRAM reference ids, so contig ``i`` of the file must be contig ``i`` of the FASTA."""
+    for i, contig in enumerate(bam_contigs):
+        expected = names[i] if i < len(names) else None
+        if contig != expected:
+            raise ValueError(
+                f"{path}: contig {i} is {contig!r} in the header but {expected!r} in the reference; "
+                "the BAM/CRAM must be aligned to the --reference FASTA (same contigs in the same order)"
+            )
+
+
+def is_paired_end(path: str, reference: str, n_records: int = 10000) -> bool:
+    """Whether any of the first ``n_records`` records is paired."""
+    with pysam.AlignmentFile(path, reference_filename=reference) as bam:
+        return any(read.is_paired for read in itertools.islice(bam.fetch(until_eof=True), n_records))
+
+
 def scan_file(  # noqa: PLR0913
     path: str,
     reference: str,
@@ -295,11 +313,10 @@ def scan_file(  # noqa: PLR0913
     factory: EvidenceFactory | None = None,
     concordance: PairConcordance | None = None,
     collect_coverage: bool,
-    metrics: LibraryMetrics | None,
     threads: int,
     filter_duplicates: bool = True,
 ) -> SampleScan:
-    """One pass over ``path`` in ``windows``: assembly evidence (with ``factory``), coverage and/or metrics."""
+    """One pass over ``path`` in ``windows``: assembly evidence (with ``factory``) and/or coverage."""
     pad = concordance.max_concordant_fragment_size if concordance is not None else 0
     scan = SampleScan(
         path,
@@ -310,13 +327,12 @@ def scan_file(  # noqa: PLR0913
         pad=pad,
     )
     with pysam.AlignmentFile(path, reference_filename=reference, threads=threads) as bam:
+        check_contig_order(path, bam.references, names)
         for tid in windows.contigs():
             chrom = names[tid]
             for start, end in windows.intervals(tid):
                 cov = _CoverageBuilder(concordance)
                 for read in bam.fetch(chrom, start - 1, end):
-                    if metrics is not None:
-                        metrics.add_read(read)
                     if read.is_unmapped:
                         continue
                     if collect_coverage and not (filter_duplicates and read.is_duplicate):
@@ -606,28 +622,42 @@ class CallBuilder:
         ann.imprecise = not exact
 
     def share_mate_support(self, annotations: list[Annotation]) -> int:
-        """Give the weaker breakend of each breakpoint the assembly support of its mate; returns the number raised.
+        """Give both breakends of each breakpoint, per sample, the stronger assembly support of the two sides.
 
         A breakpoint is one event, but its assemblies are often anchored on one side only. GRIDSS covers the other
         side with split reads; with assembly-only support that side would get QUAL 0 and fail, and GRIPSS drops the
-        whole breakpoint. Both breakends of an event are owned by the same shard, so their mates are in the list.
+        whole breakpoint. Each sample takes the side with its higher FORMAT QUAL (the tumor may be assembled on one
+        side and the normal on the other); INFO totals are summed again and QUAL is at least the stronger side's.
+        Both breakends of an event are owned by the same shard, so their mates are in the list. Returns the number
+        of breakends changed.
         """
         by_id = {a.call.id: a for a in annotations if a.call.is_breakpoint}
-        raised = 0
-        for ann in by_id.values():
-            mate = by_id.get(ann.call.mate_id)
-            if mate is None or mate.qual <= ann.qual:
+        changed = 0
+        done: set[str] = set()
+        for a in by_id.values():
+            b = by_id.get(a.call.mate_id)
+            if b is None or a.call.id in done:
                 continue
-            ann.qual = mate.qual
-            for key in MATE_SHARED_INFO:
-                ann.info[key] = mate.info[key]
-            for f, mf in zip(ann.fmt, mate.fmt, strict=True):
-                for key in MATE_SHARED_FORMAT:
-                    f[key] = mf[key]
-            ann.filters.clear()
-            self._filters(ann, ann.call)
-            raised += 1
-        return raised
+            done.update((a.call.id, b.call.id))
+            shared = []
+            for fa, fb in zip(a.fmt, b.fmt, strict=True):
+                stronger = fb if (fb["QUAL"], b.qual) > (fa["QUAL"], a.qual) else fa
+                shared.append({key: stronger[key] for key in MATE_SHARED_FORMAT})
+            qual = max(a.qual, b.qual, sum(s["QUAL"] for s in shared))
+            for ann in (a, b):
+                if ann.qual == qual and all(
+                    f[key] == s[key] for f, s in zip(ann.fmt, shared, strict=True) for key in MATE_SHARED_FORMAT
+                ):
+                    continue
+                ann.qual = qual
+                for f, s in zip(ann.fmt, shared, strict=True):
+                    f.update(s)
+                for key in MATE_SHARED_INFO:
+                    ann.info[key] = sum(f[key] for f in ann.fmt)
+                ann.filters.clear()
+                self._filters(ann, ann.call)
+                changed += 1
+        return changed
 
     def _filters(self, ann: Annotation, call: Call) -> None:
         """GRIDSS filters reachable with the Ultima configuration (calling unassembled calls, no bias filters)."""
@@ -903,14 +933,17 @@ def run(args: argparse.Namespace) -> None:  # noqa: C901, PLR0912, PLR0915
     if metrics_files and len(metrics_files) != len(inputs):
         raise ValueError("--metrics must be given once per --input")
     sample_metrics: list[LibraryMetrics | None] = []
-    for i in range(len(inputs)):
+    for i, path in enumerate(inputs):
         if metrics_files:
             mf = metrics_files[i]
             sample_metrics.append(
                 LibraryMetrics.from_json(mf) if mf.endswith(".json") else LibraryMetrics.from_gridss_working_dir(mf)
             )
+        elif is_paired_end(path, args.reference):
+            # REFPAIR needs the library insert size distribution
+            raise ValueError(f"{path} is paired-end: give its --metrics (from sv_collect_metrics)")
         else:
-            sample_metrics.append(None)
+            sample_metrics.append(None)  # single-end: the reference support needs no library metrics
 
     with pysam.VariantFile(args.input_vcf) as template:
         columns, categories = sample_categories(template.header, inputs, args.reference)
@@ -930,7 +963,6 @@ def run(args: argparse.Namespace) -> None:  # noqa: C901, PLR0912, PLR0915
         names,
         factory=EvidenceFactory(config, ref, tid_of, blacklist),
         collect_coverage=False,
-        metrics=None,
         threads=args.threads,
     )
     evidence: list[Evidence] = list(asm_scan.evidence.values())
@@ -939,25 +971,13 @@ def run(args: argparse.Namespace) -> None:  # noqa: C901, PLR0912, PLR0915
     # reference coverage (REF/REFPAIR) from the sample reads
     scans: list[SampleScan] = []
     for i, path in enumerate(inputs):
-        metrics = sample_metrics[i]
-        if metrics is None:
-            # first pass: library metrics (paired-end insert sizes) from the reads around the calls
-            metrics = LibraryMetrics()
-            scan_file(
-                path, args.reference, windows, names, collect_coverage=False, metrics=metrics, threads=args.threads
-            )
-            metrics.finalise()
-        concordance = (
-            concordances[i] if concordances[i] is not None or not metrics.read_pairs else PairConcordance(metrics)
-        )
         scan = scan_file(
             path,
             args.reference,
             windows,
             names,
-            concordance=concordance,
+            concordance=concordances[i],
             collect_coverage=True,
-            metrics=None,
             threads=args.threads,
             filter_duplicates=config.filter_duplicates,
         )
@@ -988,7 +1008,7 @@ def run(args: argparse.Namespace) -> None:  # noqa: C901, PLR0912, PLR0915
         annotations.append(ann)
     for scan in scans:
         scan.close()
-    logger.info("%d breakends raised to the support of their mate", builder.share_mate_support(annotations))
+    logger.info("%d breakends took support from their mate", builder.share_mate_support(annotations))
     for ann in annotations:
         annotate_allele_fraction(ann, rp_threshold)
 
@@ -1015,7 +1035,9 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     p.add_argument("--reference", required=True, help="Reference FASTA (indexed)")
     p.add_argument("--output_vcf", required=True)
     p.add_argument(
-        "--metrics", action="append", help="Per-input metrics JSON (sv_collect_metrics) or GRIDSS metrics prefix"
+        "--metrics",
+        action="append",
+        help="Per-input metrics JSON (sv_collect_metrics) or GRIDSS metrics prefix; required for paired-end inputs",
     )
     p.add_argument("--regions", help="BED of the shard; events are owned by the shard containing their lowest breakend")
     p.add_argument("--blacklist", help="BED of regions to ignore evidence from")
@@ -1072,15 +1094,12 @@ def run_parallel(args: argparse.Namespace) -> None:
     """Annotate genome chunks in ``args.processes`` worker processes and merge them into ``args.output_vcf``.
 
     Every chunk loads the calls whose event it owns (``--regions`` semantics) and scans the reads around them, so the
-    records are the same as from a single process run, provided ``--metrics`` are given (otherwise each chunk
-    estimates the library metrics from its own reads).
+    records are the same as from a single process run.
     """
     import tempfile  # noqa: PLC0415
     from concurrent.futures import ProcessPoolExecutor  # noqa: PLC0415
     from multiprocessing import get_context  # noqa: PLC0415
 
-    if not args.metrics:
-        logger.warning("--processes without --metrics: library metrics are estimated per chunk")
     with pysam.FastaFile(args.reference) as fasta:
         names, lengths = list(fasta.references), list(fasta.lengths)
     tid_of = {n: i for i, n in enumerate(names)}

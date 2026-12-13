@@ -27,7 +27,8 @@ logger = logging.getLogger("sv_convert")
 MIN_EVENT_SIZE = 30
 MAX_SHORT_DEL = 329
 INS_JOIN = "NNNNNNNNNN"
-_BRACKET_LOCATION = re.compile(r"\[(chr){0,1}[0-9XY]+:[0-9]+\[|\](chr){0,1}[0-9XY]+:[0-9]+\]")
+# R matches only (chr)[0-9XY]+ contigs; since sv_link names the contig in joined ALTs, any contig is matched
+_BRACKET_LOCATION = re.compile(r"\[[^\[\]]+:[0-9]+\[|\][^\[\]]+:[0-9]+\]")
 NEW_INFO = (
     ("END", "1", "Integer", "End position of the variant described in this record"),
     ("SVLEN", ".", "Integer", "Difference in length between REF and ALT alleles"),
@@ -168,12 +169,13 @@ def run(args: argparse.Namespace) -> str:
     for key, number, typ, description in NEW_INFO:
         header.add_info(key, number, typ, description)
     reference = pysam.FastaFile(args.reference) if args.reference else None
+    widths = {id(r): len(r.ref) for r in records}  # R sorts on the input ranges, not on the converted REF
     out = convert(header, records, reference)
     # INFO keys in header order, with SVTYPE (re-added by the R script) and the new keys at the end
     new_keys = ["SVTYPE"] + [k for k, *_ in NEW_INFO]
     order = [k for k in header.info if k not in new_keys] + new_keys
     # convert_vcf_format.R sets options(scipen = 999): numbers are written in fixed notation
-    path = write_vcf(args.output_vcf, header, out, info_order=order, scipen=999)
+    path = write_vcf(args.output_vcf, header, out, info_order=order, scipen=999, widths=widths)
     logger.info("%d of %d records written to %s", len(out), len(records), path)
     return path
 

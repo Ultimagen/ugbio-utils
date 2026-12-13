@@ -1,4 +1,4 @@
-"""CallBuilder.share_mate_support: the weaker breakend of a breakpoint takes the assembly support of its mate."""
+"""CallBuilder.share_mate_support: per sample, both breakends of a breakpoint take the stronger side's support."""
 
 from types import SimpleNamespace
 
@@ -39,3 +39,29 @@ def test_equal_sides_breakends_and_missing_mates_unchanged():
     assert _builder().share_mate_support([a, b, single, orphan]) == 0
     assert orphan.qual == 0.0
     assert orphan.filters == ["LOW_QUAL"]
+
+
+def _two_sample(call_id, mate_id, tumor, normal):
+    """``tumor`` / ``normal``: (FORMAT QUAL, ASSR, VF)."""
+    fmt = [{"QUAL": q, "ASSR": assr, "ASRP": 0, "VF": vf} for q, assr, vf in (tumor, normal)]
+    return SimpleNamespace(
+        call=SimpleNamespace(id=call_id, mate_id=mate_id, is_breakpoint=True),
+        qual=sum(f["QUAL"] for f in fmt),
+        info={key: sum(f[key] for f in fmt) for key in ("ASSR", "ASRP", "VF")},
+        fmt=fmt,
+        filters=[],
+    )
+
+
+def test_each_sample_takes_its_stronger_side():
+    # tumor assembled on the low side, normal on the high side: the normal support must not be dropped
+    low = _two_sample("bp_o", "bp_h", tumor=(500.0, 10, 10), normal=(0.0, 0, 0))
+    high = _two_sample("bp_h", "bp_o", tumor=(100.0, 2, 2), normal=(200.0, 4, 4))
+    assert _builder().share_mate_support([low, high]) == 2
+    for ann in (low, high):
+        assert ann.fmt == [
+            {"QUAL": 500.0, "ASSR": 10, "ASRP": 0, "VF": 10},
+            {"QUAL": 200.0, "ASSR": 4, "ASRP": 0, "VF": 4},
+        ]
+        assert ann.info == {"ASSR": 14, "ASRP": 0, "VF": 14}
+        assert ann.qual == 700.0

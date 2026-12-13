@@ -85,7 +85,9 @@ NEW_FILTERS = (
     ("cohortMinSize", "Variant is smaller than the minimum event size considered for this cohort"),
     ("qual", "Variant quality score"),
 )
-_PARTNER_ALT = re.compile(r"^([^\]\[]*)[\]\[]([^:]+):([0-9]+)([\]\[])([^\]\[]*)$")
+# the partner contig may contain ':' (e.g. HLA-DRB1*10:01:01): the last ':' before the position separates it.
+# R (libgridss.R align_breakpoints) uses [^:]+ and writes NA into ALT for those contigs.
+_PARTNER_ALT = re.compile(r"^([^\]\[]*)[\]\[]([^\]\[]+):([0-9]+)([\]\[])([^\]\[]*)$")
 _COMPLEMENT = str.maketrans("ACGTMRWSYKVHDBNacgtmrwsykvhdbn", "TGCAKYWSRMBDHVNtgcakywsrmbdhvn")
 _EDIT_MATRIX = None
 
@@ -566,10 +568,9 @@ class Linker:
                 continue
             a, b = idx
             mate[a], mate[b] = linked[b].id, linked[a].id
-            if linked[a].chrom != linked[b].chrom:
-                raise ValueError(f"linked breakends {linked[a].id} and {linked[b].id} are on different chromosomes")
-            # The R script writes a number made from the contig name here (chrX, chrY and chrM all become chr23);
-            # the contig name is written instead (approved by Maya, 2026-12-10).
+            # The R script writes a number made from the contig name here (chrX, chrY and chrM all become chr23)
+            # and stops when the two numbers differ; the contig names are written instead, so breakends linked
+            # across chromosomes are joined too (approved by Maya, 2026-12-10).
             alts[a] = f"{linked[a].alt}{INS_JOIN}{linked[b].alt}[{linked[b].chrom}:{linked[b].pos}["
             alts[b] = f"]{linked[a].chrom}:{linked[a].pos}]{linked[a].alt}{INS_JOIN}{linked[b].alt}"
         for k, rec in enumerate(linked):

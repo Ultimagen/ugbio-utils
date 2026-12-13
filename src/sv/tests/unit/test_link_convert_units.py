@@ -197,3 +197,25 @@ def test_sum_qual_index_quirk():
     ]
     linker._insertion_qual_and_filters(recs, events)  # noqa: SLF001
     assert [r.qual for r in recs] == ["100", "0", "700"]
+
+
+def test_single_breakends_linked_across_chromosomes_are_joined():
+    """R stops here (stopifnot on the contig numbers); the port joins them with the contig names."""
+    recs = [_rec("chr1 1000 a A A. 500 PASS SVTYPE=BND"), _rec("chr2 2000 b A A. 500 PASS SVTYPE=BND")]
+    header = Header.from_lines([*HEADER.lines, '##INFO=<ID=EVENT,Number=1,Type=String,Description="x">'], "#CHROM")
+    link.Linker(header, recs, None)._join_linked_breakends(recs, {"a": "bebeins1", "b": "bebeins1"})  # noqa: SLF001
+    assert [r.alt for r in recs] == ["A.NNNNNNNNNNA.[chr2:2000[", "]chr1:1000]A.NNNNNNNNNNA."]
+
+
+def test_align_breakpoint_with_colon_in_partner_contig():
+    """HLA contig names contain ':' (R gives NA there); the partner position is the digits after the last ':'."""
+    o = _rec("chr1 1000 bo A A[HLA-DRB1*16:02:01:5000[ 100 PASS CIPOS=0,4;MATEID=bh;SVTYPE=BND")
+    h = _rec("HLA-DRB1*16:02:01 5000 bh A ]chr1:1000]A 100 PASS CIPOS=0,4;MATEID=bo;SVTYPE=BND")
+    link.Linker(HEADER, [o, h], None).align_breakpoints()
+    assert (o.pos, o.alt) == (1002, "N[HLA-DRB1*16:02:01:5002[")
+    assert (h.pos, h.alt) == (5002, "]chr1:1002]N")
+
+
+@pytest.mark.parametrize("alt", ["ACGTAC[chr1:1001[", "ACGTAC[chrUn_KI270742v1:1001[", "]HLA-A*01:01:01:1001]ACGTAC"])
+def test_convert_insertion_alt_drops_any_partner_location(alt):
+    assert convert._insertion(_rec(f"chr1 1000 a A {alt} 1 PASS SVTYPE=BND"))[0] == "ACGTAC"  # noqa: SLF001

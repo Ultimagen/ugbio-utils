@@ -8,6 +8,7 @@ reported position.
 
 from __future__ import annotations
 
+import re
 from dataclasses import dataclass
 
 FWD = "f"
@@ -16,6 +17,8 @@ BWD = "b"
 # pysam CIGAR operation codes
 M, INS, DEL, REF_SKIP, SOFT, HARD, PAD, EQUAL, DIFF = range(9)
 CIGAR_CHARS = "MIDNSHP=X"
+_CIGAR_OP = {c: i for i, c in enumerate(CIGAR_CHARS)}
+_CIGAR_ELEMENT = re.compile(r"(\d+)([MIDNSHP=X])")
 _CONSUMES_READ = {M, INS, SOFT, EQUAL, DIFF}
 _CONSUMES_REF = {M, DEL, REF_SKIP, EQUAL, DIFF}
 _ALIGNED = {M, EQUAL, DIFF}
@@ -23,15 +26,10 @@ _INDEL_OR_SKIP = {INS, DEL, REF_SKIP}
 
 
 def parse_cigar(cigar: str) -> list[tuple[int, int]]:
-    ops = []
-    num = 0
-    for ch in cigar:
-        if ch.isdigit():
-            num = num * 10 + ord(ch) - 48
-        else:
-            ops.append((CIGAR_CHARS.index(ch), num))
-            num = 0
-    return ops
+    """CIGAR string to (op, length) tuples; the SAM unknown CIGAR ``*`` gives an empty list."""
+    if cigar == "*":
+        return []
+    return [(_CIGAR_OP[op], int(n)) for n, op in _CIGAR_ELEMENT.findall(cigar)]
 
 
 def ref_length(cigar: list[tuple[int, int]]) -> int:

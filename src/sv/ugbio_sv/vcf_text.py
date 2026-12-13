@@ -360,6 +360,18 @@ def read_vcf(path: str) -> tuple[Header, list[Record]]:
     return Header.from_lines(meta, chrom_line), records
 
 
+def sort_like_r(header: Header, records: list[Record], widths: dict[int, int] | None = None) -> list[Record]:
+    """R ``sort(VCF)``: by contig (header order, then unknown contigs by appearance), start, end; stable.
+
+    The range width is the REF length, or ``widths[id(record)]`` (R keeps the ranges read from the input when
+    ``ref(vcf)`` is replaced)."""
+    order = {c: i for i, c in enumerate(header.contigs)}
+    for rec in records:
+        order.setdefault(rec.chrom, len(order))
+    widths = widths or {}
+    return sorted(records, key=lambda r: (order[r.chrom], r.pos, r.pos + widths.get(id(r), len(r.ref)) - 1))
+
+
 def write_vcf(
     path: str,
     header: Header,
@@ -369,15 +381,20 @@ def write_vcf(
     index: bool = True,
     scipen: int = 0,
     filter_last: bool = False,
+    widths: dict[int, int] | None = None,
 ) -> str:
     """Write like R ``writeVcf(vcf, path, index=TRUE)``: ``<path>.bgz`` + ``.tbi``. Returns the written path.
 
-    ``filter_last``: see ``Header.r_lines``."""
+    ``filter_last``: see ``Header.r_lines``. With ``index``, records are sorted first, as R ``writeVcf`` does
+    (``widths``: see ``sort_like_r``)."""
+    if index:
+        records = sort_like_r(header, records, widths)
     plain = path
     with open(plain, "w") as out:
         for line in header.r_lines(filter_last=filter_last):
             out.write(line + "\n")
-        out.write("\t".join(["#CHROM", "POS", "ID", "REF", "ALT", "QUAL", "FILTER", "INFO", "FORMAT", *header.samples]))
+        columns = ["#CHROM", "POS", "ID", "REF", "ALT", "QUAL", "FILTER", "INFO"]
+        out.write("\t".join(columns + (["FORMAT", *header.samples] if header.samples else [])))
         out.write("\n")
         for rec in records:
             out.write(format_record(rec, header, info_order, scipen) + "\n")
