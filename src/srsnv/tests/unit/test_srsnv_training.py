@@ -26,6 +26,7 @@ from ugbio_srsnv.srsnv_training import (
     POS,
     PROB_ORIG,
     REF,
+    SAMPLE_WEIGHT_COL,
     SNVQ,
     X_ALT,
     X_HMER_ALT,
@@ -1008,6 +1009,24 @@ class TestLoadData:
         ):
             with pytest.raises(ValueError, match="different columns"):
                 trainer._load_data("/fake/pos.parquet", "/fake/neg.parquet")
+
+    def test_sample_weight_only_on_positive_is_dropped(self):
+        """featuremap_to_dataframe's downsample adds sample_weight to the positive set only; it must not fail."""
+        trainer = self._make_trainer_stub()
+        base = {CHROM: ["chr1", "chr1"], POS: [1, 2], REF: pl.Series(["A", "C"]).cast(pl.Categorical)}
+        pos_result = pl.DataFrame(base).with_columns(
+            pl.lit(value=True).alias(LABEL_COL), pl.lit(2.0, dtype=pl.Float32).alias(SAMPLE_WEIGHT_COL)
+        )
+        neg_result = pl.DataFrame(base).with_columns(pl.lit(value=False).alias(LABEL_COL))
+
+        with (
+            patch.object(trainer, "_read_positive_df", return_value=pos_result),
+            patch.object(trainer, "_read_negative_df", return_value=neg_result),
+        ):
+            result = trainer._load_data("/fake/pos.parquet", "/fake/neg.parquet")
+
+        assert result.height == 4
+        assert SAMPLE_WEIGHT_COL not in result.columns
 
 
 # ──────────────────────── _feature_columns ──────────────────────

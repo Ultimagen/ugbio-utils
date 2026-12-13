@@ -71,6 +71,9 @@ from ugbio_srsnv.srsnv_utils import (
 
 FOLD_COL = "fold_id"
 LABEL_COL = "label"
+# featuremap_to_dataframe adds a per-row importance weight when its downsample drops rows (only the
+# downsampled positive set gets it). It is consumed by the DeepSRSNV recalibration, not by this trainer.
+SAMPLE_WEIGHT_COL = "sample_weight"
 CHROM = FeatureMapFields.CHROM.value
 POS = FeatureMapFields.POS.value
 REF = FeatureMapFields.REF.value
@@ -916,6 +919,8 @@ class SRSNVTrainer:
         """Read, validate and concatenate positive/negative dataframes."""
         pos_df = self._read_positive_df(pos_path)
         neg_df = self._read_negative_df(neg_path)
+        pos_df = pos_df.drop(SAMPLE_WEIGHT_COL, strict=False)
+        neg_df = neg_df.drop(SAMPLE_WEIGHT_COL, strict=False)
 
         # assert that both dataframes have the same columns
         if set(pos_df.columns) != set(neg_df.columns):
