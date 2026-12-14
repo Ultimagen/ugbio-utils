@@ -10,10 +10,10 @@ For every candidate breakpoint/breakend (GRIDSS IdentifyVariants VCF) this:
    GRIDSS filters,
 4. adds reference coverage from the sample reads (REF/REFPAIR), inexact homology (IHOMPOS) and allele fraction (AF).
 
-The output keeps the subset of the GRIDSS VCF schema that the downstream linking (link_breakpoints.R), GRIPSS and
+The output keeps the subset of the GRIDSS VCF schema that the downstream linking (sv_link), GRIPSS and
 format conversion steps read. The direct read support fields they read (SR, IC, RP, BSC) are written as 0.
-A shard (``--regions``) owns the events whose lowest breakend starts inside it, so both sides of a breakpoint are
-always annotated together; shard outputs must be concatenated and sorted.
+With ``--processes``, each genome chunk owns the events whose lowest breakend starts inside it, so both sides of a
+breakpoint are always annotated together.
 """
 
 from __future__ import annotations
@@ -442,7 +442,7 @@ def make_support_cigar(blocks: list[tuple[int, int]], bs: Breakend) -> str:  # n
     return "".join(f"{n}{op}" for n, op in elems)
 
 
-# direct read support fields read downstream (GRIPSS, link_breakpoints.R); there is no direct read evidence
+# direct read support fields read downstream (GRIPSS, sv_link); there is no direct read evidence
 ZERO_READ_SUPPORT = ("SR", "IC", "RP", "BSC")
 # breakpoint support copied from the stronger breakend to its mate (CallBuilder.share_mate_support)
 MATE_SHARED_INFO = ("ASSR", "ASRP", "VF")
@@ -610,7 +610,7 @@ class CallBuilder:
         side with split reads; with assembly-only support that side would get QUAL 0 and fail, and GRIPSS drops the
         whole breakpoint. Each sample takes the side with its higher FORMAT QUAL (the tumor may be assembled on one
         side and the normal on the other); INFO totals are summed again and QUAL is at least the stronger side's.
-        Both breakends of an event are owned by the same shard, so their mates are in the list. Returns the number
+        Both breakends of an event are owned by the same chunk, so their mates are in the list. Returns the number
         of breakends changed.
         """
         by_id = {a.call.id: a for a in annotations if a.call.is_breakpoint}
@@ -903,7 +903,8 @@ def run(args: argparse.Namespace) -> None:  # noqa: C901, PLR0912, PLR0915
     tid_of = {n: i for i, n in enumerate(names)}
     n_contigs = len(names)
     config = Config()
-    regions = IntervalSet.from_bed(args.regions, tid_of, n_contigs) if args.regions else None
+    chunk_bed = getattr(args, "chunk_bed", None)  # set by run_parallel for each chunk
+    regions = IntervalSet.from_bed(chunk_bed, tid_of, n_contigs) if chunk_bed else None
     blacklist = IntervalSet.from_bed(args.blacklist, tid_of, n_contigs)
     inputs = args.input
     metrics_files = args.metrics or []
@@ -1013,14 +1014,13 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         action="append",
         help="Per-input metrics JSON (sv_collect_metrics); required for paired-end inputs",
     )
-    p.add_argument("--regions", help="BED of the shard; events are owned by the shard containing their lowest breakend")
     p.add_argument("--blacklist", help="BED of regions to ignore evidence from")
     p.add_argument("--threads", type=int, default=1, help="htslib decompression threads (per process)")
     p.add_argument(
         "--processes",
         type=int,
         default=1,
-        help="annotate genome chunks in this many processes (ignored with --regions)",
+        help="annotate genome chunks in this many processes",
     )
     p.add_argument("--verbose", action="store_true")
     return p.parse_args(argv)
@@ -1060,8 +1060,8 @@ def _run_chunk(args: argparse.Namespace) -> str:
 def run_parallel(args: argparse.Namespace) -> None:
     """Annotate genome chunks in ``args.processes`` worker processes and merge them into ``args.output_vcf``.
 
-    Every chunk loads the calls whose event it owns (``--regions`` semantics) and scans the reads around them, so the
-    records are the same as from a single process run.
+    Every chunk loads the calls whose event it owns (lowest breakend inside the chunk) and scans the reads around
+    them, so the records are the same as from a single process run.
     """
     import tempfile  # noqa: PLC0415
     from concurrent.futures import ProcessPoolExecutor  # noqa: PLC0415
@@ -1086,7 +1086,7 @@ def run_parallel(args: argparse.Namespace) -> None:
                     fh.write(f"{names[tid]}\t{start - 1}\t{end}\n")
             jobs.append(
                 argparse.Namespace(
-                    **{**vars(args), "regions": bed, "output_vcf": os.path.join(tmp, f"chunk{i}.vcf"), "processes": 1}
+                    **{**vars(args), "chunk_bed": bed, "output_vcf": os.path.join(tmp, f"chunk{i}.vcf"), "processes": 1}
                 )
             )
         with ProcessPoolExecutor(max_workers=args.processes, mp_context=get_context("spawn")) as pool:
@@ -1124,7 +1124,7 @@ def main(argv: list[str] | None = None) -> None:
     logging.basicConfig(
         level=logging.DEBUG if args.verbose else logging.INFO, format="%(asctime)s %(name)s %(message)s"
     )
-    if args.processes > 1 and not args.regions:
+    if args.processes > 1:
         run_parallel(args)
     else:
         run(args)

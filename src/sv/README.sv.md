@@ -4,13 +4,20 @@ Structural variant (SV) tools for the Ultima SV pipeline.
 
 `sv_annotate` replaces GRIDSS `AnnotateVariants`. It takes the candidate calls from GRIDSS `IdentifyVariants`, the
 assembly BAM with the read support tags written by `sv_rematch`, and the sample CRAMs, and writes a VCF in the GRIDSS
-format, so the downstream steps (`link_breakpoints.R`, GRIPSS, `convert_vcf_format.R`) run on it. It covers germline
+format, so the downstream steps (`sv_link` or GRIPSS, then `sv_convert`) run on it. It covers germline
 and somatic (tumor/normal) calling, single-end and paired-end reads.
 
 The support of a call comes only from the assemblies: the reads `sv_rematch` aligned across the break of a contig
-give its quality (min of the summed alignment scores and MAPQ x reads), its per-sample support (ASSR/ASRP,
-BASSR/BASRP) and its fragment count (VF/BVF). The sample reads are not evidence; they give the reference support
-(REF, and REFPAIR for paired-end) and so the allele fraction.
+give its quality (the sum of their qualities from the `eq` tag, capped at MAPQ x reads for the local and the remote
+alignment of the contig), its per-sample support (ASSR/ASRP, BASSR/BASRP) and its fragment count (VF/BVF). The
+sample reads are not evidence; they give the reference support (REF, and REFPAIR for paired-end) and so the allele
+fraction.
+
+The assemblies of a breakpoint are often anchored on one side only. GRIDSS covers the other side with split reads;
+here that side would get QUAL 0, and GRIPSS would drop the whole breakpoint. So the two breakends of a breakpoint
+share their support: for each sample, both take the side with the higher FORMAT QUAL (the tumor may be assembled on
+one side and the normal on the other). INFO ASSR/ASRP/VF are summed again over the samples, and QUAL is at least the
+stronger side's.
 
 ## Tools
 
@@ -47,14 +54,15 @@ sv_annotate \
 ```
 
 - `--input` is repeatable, tumor first. Inputs whose read groups have the same sample name share one sample column.
-- `--metrics` is given once per `--input`: the JSON written by `sv_collect_metrics`. Paired-end inputs need it (insert size distribution for REFPAIR); single-end inputs
-  don't.
+- `--metrics` is given once per `--input`: the JSON written by `sv_collect_metrics`. Paired-end inputs need it
+  (insert size distribution for REFPAIR); single-end inputs don't.
 - The BAM/CRAM files must be aligned to `--reference` (same contigs in the same order).
-- `sv_collect_metrics` gives the same values as GRIDSS `CollectGridssMetrics`. `--processes N` splits the genome into
-  chunks; `--alignment_summary_metrics` writes PCT_CHIMERAS in the Picard table format, for the pipeline QC gate.
-- `--processes N` splits the genome into chunks and annotates them in parallel. The output is identical to a
-  single-process run.
-- `--regions` annotates one shard only. A shard owns the events whose lowest breakend starts inside it.
+- `--processes N` splits the genome into chunks and annotates them in parallel. A chunk owns the events whose lowest
+  breakend starts inside it, so the output is identical to a single-process run.
+
+`sv_collect_metrics` gives the same values as GRIDSS `CollectGridssMetrics` (read and pair counts, read lengths,
+insert size histogram, PCT_CHIMERAS). `--processes N` splits the genome into chunks and counts each read once.
+`--alignment_summary_metrics` writes PCT_CHIMERAS in the Picard table format, for the pipeline QC gate.
 
 ```bash
 sv_link --input sample.ann.vcf.gz --fulloutput sample_linked.vcf --ref Homo_sapiens_assembly38.fasta --min_qual 300
@@ -64,7 +72,8 @@ sv_convert --input_vcf sample_linked.vcf.bgz --output_vcf sample.vcf --reference
 `sv_link` and `sv_convert` take the main arguments of the R scripts and write the same `<output>.bgz` + `.tbi`. Their
 output is identical to the R output (records and header), including the known R quirks, which are kept on purpose
 and marked "R quirk" in the code. One quirk is fixed: in the ALT of two joined single breakends `sv_link` writes the
-contig name, where R writes a number made from it (`chr23` for chrX, chrY and chrM). They need no R or Bioconductor and run in seconds to a few minutes on a WGS sample.
+contig name, where R writes a number made from it (`chr23` for chrX, chrY and chrM). They need no R or
+Bioconductor and run in seconds to a few minutes on a WGS sample.
 
 ## Output fields
 
