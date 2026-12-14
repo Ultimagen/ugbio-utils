@@ -1,4 +1,4 @@
-"""Per-sample library metrics and the assembly support quality.
+"""Per-sample library metrics (the ``sv_collect_metrics`` JSON).
 
 The annotation needs the read lengths and, for paired-end libraries, the insert size distribution: concordant pairs
 give the REFPAIR reference support and the allele fraction leaves REFPAIR out for events shorter than the fragments.
@@ -25,7 +25,7 @@ _SECONDARY, _QCFAIL, _DUPLICATE, _SUPPLEMENTARY = 0x100, 0x200, 0x400, 0x800
 
 @dataclass
 class LibraryMetrics:
-    """Counts collected over the input reads (or the ``--interval`` regions)."""
+    """Counts collected over the input reads."""
 
     # CollectIdsvMetrics
     reads: int = 0
@@ -193,11 +193,3 @@ def _deviation_histogram(hist: dict[int, int], median: float) -> dict[float, int
         d = abs(k - median)
         dev[d] = dev.get(d, 0) + v
     return dev
-
-
-def assembly_quality(rp: int, rpq: float, sc: int, scq: float, local_mapq: int, remote_mapq: int | None) -> float:
-    qual = rpq + scq
-    qual = min(local_mapq * (rp + sc), qual)
-    if remote_mapq is not None:
-        qual = min(remote_mapq * (rp + sc), qual)
-    return qual

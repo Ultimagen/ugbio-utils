@@ -1,6 +1,6 @@
 """sv_collect_metrics: library metrics for sv_annotate (replaces GRIDSS CollectGridssMetrics).
 
-Collects, in one pass over the reads (optionally restricted to regions):
+Collects, in one pass over the reads:
 
 * read/pair counts, maximum read lengths and proper pair fragment bounds (CollectIdsvMetrics),
 * the FR insert size histogram (CollectInsertSizeMetrics), used for read pair concordance (REFPAIR),
@@ -13,8 +13,8 @@ from __future__ import annotations
 
 import argparse
 import logging
-import re
 import sys
+from itertools import repeat
 
 import pysam
 from ugbio_sv.metrics import LibraryMetrics
@@ -22,78 +22,30 @@ from ugbio_sv.metrics import LibraryMetrics
 logger = logging.getLogger("sv_collect_metrics")
 
 
-# (contig, 0-based start, end, keep_from): reads starting before ``keep_from`` were already counted by the
-# previous region of the contig. None contig: the whole file in order; "*": the unplaced unmapped reads.
-Region = tuple[str | None, int | None, int | None, int | None]
+# (contig, 0-based start, end): a read is counted by the region it starts in, so a read crossing two regions is
+# counted once. Contig None: the whole file in order; "*": the unplaced unmapped reads.
+Region = tuple[str | None, int, int]
 
 
-def parse_interval(interval: str, lengths: dict[str, int]) -> tuple[str, int, int]:
-    """``chr[:start[-end]]`` (1-based, inclusive) to a 0-based half-open interval.
-
-    A whole contig name is matched first: contig names may contain ':' (e.g. ``HLA-DRB1*10:01:01``).
-    """
-    if interval in lengths:
-        return interval, 0, lengths[interval]
-    m = re.match(r"^(?P<chrom>.+):(?P<start>[\d,]+)(?:-(?P<end>[\d,]*))?$", interval)
-    if m is None or m.group("chrom") not in lengths:
-        raise ValueError(f"unknown contig in interval {interval!r}")
-    chrom = m.group("chrom")
-    end = m.group("end")
-    return chrom, int(m.group("start").replace(",", "")) - 1, int(end.replace(",", "")) if end else lengths[chrom]
-
-
-def merge_intervals(intervals: list[tuple[str, int, int]], references: tuple[str, ...]) -> list[Region]:
-    """Sort and merge overlapping or adjacent intervals; set ``keep_from`` so a read spanning two is counted once."""
-    order = {c: i for i, c in enumerate(references)}
-    merged: list[list] = []
-    for chrom, start, end in sorted(intervals, key=lambda r: (order[r[0]], r[1], r[2])):
-        if merged and merged[-1][0] == chrom and start <= merged[-1][2]:
-            merged[-1][2] = max(merged[-1][2], end)
-        else:
-            merged.append([chrom, start, end])
-    out: list[Region] = []
-    for i, (chrom, start, end) in enumerate(merged):
-        prev_end = merged[i - 1][2] if i and merged[i - 1][0] == chrom else None
-        out.append((chrom, start, end, prev_end))
-    return out
-
-
-def plan_regions(args: argparse.Namespace, references: tuple[str, ...], lengths: tuple[int, ...]) -> list[Region]:
-    """The regions to read; with ``--processes`` > 1 they are cut into ``--chunk_size`` pieces."""
-    lengths_of = dict(zip(references, lengths, strict=True))
-    requested = [parse_interval(i, lengths_of) for i in args.interval or []]
-    if requested:
-        regions = merge_intervals(requested, references)
-    elif args.processes <= 1:
-        return [(None, None, None, None)]
-    else:
-        regions = [(chrom, 0, length, None) for chrom, length in zip(references, lengths, strict=True)]
-    if args.processes > 1:
-        regions = split_regions(regions, args.chunk_size)
-    return regions if requested else [*regions, ("*", None, None, None)]
-
-
-def split_regions(regions: list[Region], size: int) -> list[Region]:
-    """Cut regions into pieces of ``size`` bases; a read is counted by the piece it starts in."""
-    out: list[Region] = []
-    for chrom, start, end, keep_from in regions:
-        for piece in range(start, end, size):
-            out.append((chrom, piece, min(end, piece + size), keep_from if piece == start else piece))
-    return out
-
-
-def _batches(regions: list[Region], chunk_size: int) -> list[list[Region]]:
-    """Group consecutive regions into tasks of about ``chunk_size`` bases (many small contigs share a task)."""
-    batches: list[list[Region]] = []
+def plan_tasks(
+    references: tuple[str, ...], lengths: tuple[int, ...], processes: int, chunk_size: int
+) -> list[list[Region]]:
+    """The regions each worker reads: one task over the whole file with one process; otherwise every contig cut into
+    ``chunk_size`` pieces, consecutive small contigs grouped into a task of about ``chunk_size`` bases, and a last
+    task for the unplaced unmapped reads."""
+    if processes <= 1:
+        return [[(None, 0, 0)]]
+    tasks: list[list[Region]] = []
     size = chunk_size
-    for region in regions:
-        span = region[2] - region[1] if region[1] is not None and region[2] is not None else chunk_size
-        if size + span > chunk_size:
-            batches.append([])
-            size = 0
-        batches[-1].append(region)
-        size += span
-    return batches
+    for chrom, length in zip(references, lengths, strict=True):
+        for start in range(0, length, chunk_size):
+            end = min(length, start + chunk_size)
+            if size + end - start > chunk_size:
+                tasks.append([])
+                size = 0
+            tasks[-1].append((chrom, start, end))
+            size += end - start
+    return [*tasks, [("*", 0, 0)]]
 
 
 def collect_regions(
@@ -103,40 +55,32 @@ def collect_regions(
     metrics = LibraryMetrics()
     n = 0
     with pysam.AlignmentFile(path, reference_filename=reference, threads=threads) as bam:
-        for chrom, start, end, keep_from in regions:
+        for chrom, start, end in regions:
             if chrom is None:
                 it = bam.fetch(until_eof=True)
             elif chrom == "*":
                 it = bam.fetch(region="*")
             else:
-                it = bam.fetch(chrom, start, end)
+                it = (read for read in bam.fetch(chrom, start, end) if read.reference_start >= start)
             for read in it:
-                if keep_from is not None and read.reference_start < keep_from:
-                    continue
                 metrics.add_read(read)
                 n += 1
     return metrics, n
 
 
-def _collect_task(task: tuple[str, str | None, list[Region]]) -> tuple[LibraryMetrics, int]:
-    path, reference, regions = task
-    return collect_regions(path, reference, regions)
-
-
 def collect(args: argparse.Namespace) -> LibraryMetrics:
     with pysam.AlignmentFile(args.input, reference_filename=args.reference) as bam:
         references, lengths = bam.references, bam.lengths
-    regions = plan_regions(args, references, lengths)
+    tasks = plan_tasks(references, lengths, args.processes, args.chunk_size)
     if args.processes <= 1:
-        metrics, n = collect_regions(args.input, args.reference, regions, args.threads)
+        metrics, n = collect_regions(args.input, args.reference, tasks[0], args.threads)
     else:
         from concurrent.futures import ProcessPoolExecutor  # noqa: PLC0415
         from multiprocessing import get_context  # noqa: PLC0415
 
-        tasks = [(args.input, args.reference, batch) for batch in _batches(regions, args.chunk_size)]
         metrics, n = LibraryMetrics(), 0
         with ProcessPoolExecutor(max_workers=args.processes, mp_context=get_context("spawn")) as pool:
-            for part, count in pool.map(_collect_task, tasks):
+            for part, count in pool.map(collect_regions, repeat(args.input), repeat(args.reference), tasks):
                 metrics.merge(part)
                 n += count
     metrics.finalise()
@@ -165,11 +109,6 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     ap.add_argument("--input", required=True, help="CRAM/BAM")
     ap.add_argument("--reference", help="reference FASTA (required for CRAM)")
     ap.add_argument("--output", required=True, help="output metrics JSON")
-    ap.add_argument(
-        "--interval",
-        action="append",
-        help="region to collect over: chr, chr:start, chr:start- or chr:start-end, 1-based (repeatable)",
-    )
     ap.add_argument("--threads", type=int, default=1, help="decompression threads (with --processes 1)")
     ap.add_argument("--processes", type=int, default=1, help="worker processes, each reading part of the genome")
     ap.add_argument("--chunk_size", type=int, default=5_000_000, help="bases per task with --processes > 1")

@@ -1,4 +1,4 @@
-"""sv_collect_metrics: --interval, --processes, the alignment summary table and the per-read fragment size."""
+"""sv_collect_metrics: --processes, the alignment summary table and the per-read fragment size."""
 
 import argparse
 
@@ -55,7 +55,6 @@ def bam(tmp_path):
 
 def _args(**kw):
     base = {
-        "interval": None,
         "processes": 1,
         "chunk_size": 1_000,
         "threads": 1,
@@ -72,27 +71,16 @@ def test_processes_and_chunks_give_the_whole_file_metrics(bam):
     assert chunked.__dict__ == whole.__dict__
 
 
-def test_overlapping_intervals_count_each_read_once(bam):
-    one = cm.collect(_args(input=bam, interval=["chr1:1-5000"]))
-    split = cm.collect(_args(input=bam, interval=["chr1:2001-5000", "chr1:1-2050", "chr1:1500-2500"]))
-    assert split.__dict__ == one.__dict__
-
-
-def test_read_overlapping_two_disjoint_intervals_counted_once(bam):
-    # the pair read at 4950-5040 overlaps both intervals
-    m = cm.collect(_args(input=bam, interval=["chr1:5001-5100", "chr1:4901-4960"]))
-    with pysam.AlignmentFile(bam) as f:
-        names = {(r.query_name, r.flag) for s, e in ((4900, 4960), (5000, 5100)) for r in f.fetch("chr1", s, e)}
-    assert m.reads == len(names) == 1
-
-
-def test_interval_matches_a_contig_name_with_colons_first():
-    lengths = dict(CONTIGS)
-    assert cm.parse_interval("HLA-DRB1*16:02:01", lengths) == ("HLA-DRB1*16:02:01", 0, 5000)
-    assert cm.parse_interval("HLA-DRB1*16:02:01:11-20", lengths) == ("HLA-DRB1*16:02:01", 10, 20)
-    assert cm.parse_interval("chr1:1,001-2,000", lengths) == ("chr1", 1000, 2000)
-    with pytest.raises(ValueError, match="unknown contig"):
-        cm.parse_interval("chr3:1-10", lengths)
+def test_tasks_cut_long_contigs_and_group_small_ones():
+    tasks = cm.plan_tasks(("a", "b", "c"), (10, 10, 2500), processes=2, chunk_size=1000)
+    assert tasks == [
+        [("a", 0, 10), ("b", 0, 10)],
+        [("c", 0, 1000)],
+        [("c", 1000, 2000)],
+        [("c", 2000, 2500)],
+        [("*", 0, 0)],
+    ]
+    assert cm.plan_tasks(("a",), (10,), processes=1, chunk_size=1000) == [[(None, 0, 0)]]
 
 
 def test_alignment_summary_table_is_read_by_the_chimeric_rate_check(tmp_path):

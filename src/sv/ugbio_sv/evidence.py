@@ -35,7 +35,6 @@ from ugbio_sv.geometry import (
     start_clip,
     start_soft_clip,
 )
-from ugbio_sv.metrics import assembly_quality
 
 ADAPTERS = ("AGATCGGAAGAG", "ATGGAATTCTCG", "CTGTCTCTTATA")
 MAX_ADAPTER_MICROHOMOLOGY = 6
@@ -710,6 +709,16 @@ class EvidenceFactory:
         rp, rpq, sc, scq = e.assembly.counts_at(e.contig_offset, overlap)
         remote_mapq = None if e.kind == "SC" else e.remote_mapq
         e.qual = assembly_quality(rp, rpq, sc, scq, e.local_mapq, remote_mapq)
+
+
+def assembly_quality(rp: int, rpq: float, sc: int, scq: float, local_mapq: int, remote_mapq: int | None) -> float:
+    """GRIDSS assembly support quality: the summed alignment scores, capped at MAPQ x supporting reads for the local
+    and the remote alignment of the contig."""
+    qual = rpq + scq
+    qual = min(local_mapq * (rp + sc), qual)
+    if remote_mapq is not None:
+        qual = min(remote_mapq * (rp + sc), qual)
+    return qual
 
 
 def _with_overlap(bs: Breakend, overlap: int) -> Breakend:
