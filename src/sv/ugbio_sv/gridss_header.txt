@@ -1,4 +1,3 @@
-##FILTER=<ID=PASS,Description="All filters passed">
 ##FILTER=<ID=INSUFFICIENT_SUPPORT,Description="Does not reach the required threshold quality for calling as specified by 'variantcalling.minScore'">
 ##FILTER=<ID=LOW_QUAL,Description="Low quality call as specified by 'variantcalling.lowQuality'">
 ##FILTER=<ID=REF,Description="Breakpoint corresponds to reference allele">

@@ -730,41 +730,29 @@ INT_FIELDS = {
 }
 
 
-def input_label(path: str, reference: str) -> str:
-    """GRIDSS category label of an input: its read group sample name when unique, else the file name."""
-    with pysam.AlignmentFile(path, reference_filename=reference) as bam:
-        samples = {rg.get("SM") for rg in bam.header.to_dict().get("RG", [])}
-    if len(samples) == 1 and (sm := samples.pop()):
-        return sm
-    return os.path.basename(path)
+def sample_categories(template: pysam.VariantHeader, inputs: list[str], reference: str) -> list[int]:
+    """The sample column of each input: the candidate VCF column named by its read group SM (IdentifyVariants
+    ``SAMPLE_NAMES``). Inputs of one sample share a column."""
+    columns = list(template.samples)
+    categories = []
+    for path in inputs:
+        with pysam.AlignmentFile(path, reference_filename=reference) as bam:
+            samples = sorted({str(rg.get("SM")) for rg in bam.header.to_dict().get("RG", [])})
+        if len(samples) != 1 or samples[0] not in columns:
+            raise ValueError(f"{path}: read group samples {samples}, expected one of the VCF samples {columns}")
+        categories.append(columns.index(samples[0]))
+    return categories
 
 
-def sample_categories(template: pysam.VariantHeader, inputs: list[str], reference: str) -> tuple[list[str], list[int]]:
-    """(sample columns, category of each input). Inputs sharing a label are one sample, as in GRIDSS.
-
-    The columns are named as in the candidate VCF when it has one sample per category (IdentifyVariants
-    ``SAMPLE_NAMES``), else by the labels.
-    """
-    labels = [input_label(path, reference) for path in inputs]
-    columns = list(dict.fromkeys(labels))
-    categories = [columns.index(label) for label in labels]
-    if len(template.samples) == len(columns):
-        columns = list(template.samples)
-    return columns, categories
-
-
-def build_header(template: pysam.VariantHeader, samples: list[str]) -> pysam.VariantHeader:
+def build_header(template: pysam.VariantHeader) -> pysam.VariantHeader:
     header = pysam.VariantHeader()
     for rec in template.records:
         if rec.type in {"CONTIG", "GENERIC"}:
             header.add_record(rec)
-    lines = resources.files("ugbio_sv").joinpath("gridss_header.txt").read_text().splitlines()
-    for line in lines:
-        if line.startswith("##FILTER=<ID=PASS"):
-            continue
+    for line in resources.files("ugbio_sv").joinpath("gridss_header.txt").read_text().splitlines():
         header.add_line(line)
     header.add_line("##source=ugbio_sv sv_annotate")
-    for name in samples:
+    for name in template.samples:
         header.add_sample(name)
     return header
 
@@ -852,8 +840,8 @@ def run(args: argparse.Namespace) -> None:  # noqa: C901, PLR0912, PLR0915
         sample_metrics.append(m)  # paired reads without metrics with pairs fail in SampleCoverage
 
     with pysam.VariantFile(args.input_vcf) as template:
-        columns, categories = sample_categories(template.header, inputs, args.reference)
-        header = build_header(template.header, columns)
+        categories = sample_categories(template.header, inputs, args.reference)
+        header = build_header(template.header)
     concordances = [PairConcordance(m) if m is not None and m.read_pairs else None for m in sample_metrics]
     max_fragment = max((c.max_concordant_fragment_size for c in concordances if c is not None), default=0)
     pad = config.breakend_margin + READ_WINDOW_PAD + max_fragment
@@ -891,7 +879,7 @@ def run(args: argparse.Namespace) -> None:  # noqa: C901, PLR0912, PLR0915
         min_fs = min(c.min_concordant_fragment_size for c in pe)
         rp_threshold = max_fs + (max_fs - min_fs)
 
-    builder = CallBuilder(config, len(columns))
+    builder = CallBuilder(config, len(header.samples))
     annotations = []
     for call in sorted(
         (c for c in calls if c.owned),
@@ -927,7 +915,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     p.add_argument("--input_vcf", required=True, help="Candidate SV calls (GRIDSS IdentifyVariants VCF)")
     p.add_argument("--assembly", required=True, help="Assembly BAM with rematched read support tags")
     p.add_argument(
-        "--input", required=True, action="append", help="Sample CRAM/BAM, in VCF sample order (tumor first). Repeatable"
+        "--input", required=True, action="append", help="Sample CRAM/BAM (VCF column = its read group SM). Repeatable"
     )
     p.add_argument("--reference", required=True, help="Reference FASTA (indexed)")
     p.add_argument("--output_vcf", required=True)

@@ -152,8 +152,9 @@ def _assembly(header, seq, k, start, end, *, n_support=None, one_sided=False, tw
     return _record(header, f"asm{k}", 0, start - 200, "200M200D200M", contig, support)
 
 
-def make_synthetic(tmp_path, *, n_events=1, paired=False, extra_split=0, **assembly):
-    """Deletions at DEL_START + k * EVENT_SPACING; returns the input paths. ``assembly``: see ``_assembly``."""
+def make_synthetic(tmp_path, *, n_events=1, paired=False, extra_split=0, samples=("sample",), **assembly):  # noqa: PLR0913
+    """Deletions at DEL_START + k * EVENT_SPACING; returns the input paths. ``samples``: the candidate VCF columns;
+    ``assembly``: see ``_assembly``."""
     tmp_path.mkdir(parents=True, exist_ok=True)
     del_starts = [DEL_START + k * EVENT_SPACING for k in range(n_events)]
     length = del_starts[-1] + 3000
@@ -163,6 +164,7 @@ def make_synthetic(tmp_path, *, n_events=1, paired=False, extra_split=0, **assem
         {"HD": {"SO": "coordinate"}, "SQ": [{"SN": "chr1", "LN": length}], "RG": [{"ID": "rg", "SM": "sample"}]}
     )
     reads, contigs, lines = [], [], []
+    gt = "\tGT" + "\t." * len(samples)
     for k, start in enumerate(del_starts):
         end = start + DEL_END - DEL_START
         reads += _event_reads(header, seq, k, start, end, paired=paired, extra_split=extra_split)
@@ -170,10 +172,10 @@ def make_synthetic(tmp_path, *, n_events=1, paired=False, extra_split=0, **assem
         lo, hi = start - 1, end + 1
         ref_lo, ref_hi = _ref(seq, lo, lo), _ref(seq, hi, hi)
         lines.append(
-            f"chr1\t{lo}\tev{k}o\t{ref_lo}\t{ref_lo}[chr1:{hi}[\t500\t.\tEVENT=ev{k};MATEID=ev{k}h;SVTYPE=BND\n"
+            f"chr1\t{lo}\tev{k}o\t{ref_lo}\t{ref_lo}[chr1:{hi}[\t500\t.\tEVENT=ev{k};MATEID=ev{k}h;SVTYPE=BND{gt}\n"
         )
         lines.append(
-            f"chr1\t{hi}\tev{k}h\t{ref_hi}\t]chr1:{lo}]{ref_hi}\t500\t.\tEVENT=ev{k};MATEID=ev{k}o;SVTYPE=BND\n"
+            f"chr1\t{hi}\tev{k}h\t{ref_hi}\t]chr1:{lo}]{ref_hi}\t500\t.\tEVENT=ev{k};MATEID=ev{k}o;SVTYPE=BND{gt}\n"
         )
     reads_bam, asm_bam = tmp_path / "reads.bam", tmp_path / "assembly.bam"
     _write_bam(reads_bam, header, reads)
@@ -184,7 +186,8 @@ def make_synthetic(tmp_path, *, n_events=1, paired=False, extra_split=0, **assem
         '##INFO=<ID=EVENT,Number=1,Type=String,Description="event">\n'
         '##INFO=<ID=MATEID,Number=.,Type=String,Description="mate">\n'
         '##INFO=<ID=SVTYPE,Number=1,Type=String,Description="type">\n'
-        "#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\n" + "".join(lines)
+        '##FORMAT=<ID=GT,Number=1,Type=String,Description="genotype">\n'
+        "#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\tFORMAT\t" + "\t".join(samples) + "\n" + "".join(lines)
     )
     return {"fa": fa, "reads": reads_bam, "asm": asm_bam, "vcf": vcf, "out": tmp_path / "annotated.vcf"}
 
@@ -328,6 +331,13 @@ def test_inputs_of_one_sample_share_a_column(synthetic):
             assert r.samples[0]["ASSR"] == N_SPLIT + N_INDEL
 
 
+def test_input_sample_must_be_a_vcf_column(synthetic):
+    s = synthetic
+    other = _with_sample(s["reads"], "other", s["reads"].parent / "other.bam")
+    with pytest.raises(ValueError, match=r"samples \['other'\], expected one of the VCF samples \['sample'\]"):
+        annotate.main(_argv(s, "--input", other, "--output_vcf", str(s["out"])))
+
+
 def _annotate(s, *extra):
     annotate.main(_argv(s, "--input", str(s["reads"]), *extra, "--output_vcf", str(s["out"])))
     with pysam.VariantFile(str(s["out"])) as vcf:
@@ -384,7 +394,7 @@ def _with_sample(path, sample, out):
 
 def test_tumor_and_normal_get_their_own_columns(tmp_path):
     """Split reads are tumor (ec 0) and deletion reads normal (ec 1); each sample gets its own support."""
-    s = make_synthetic(tmp_path, two_samples=True)
+    s = make_synthetic(tmp_path, two_samples=True, samples=("tumor", "normal"))
     tumor = _with_sample(s["reads"], "tumor", tmp_path / "tumor.bam")
     normal = _with_sample(s["reads"], "normal", tmp_path / "normal.bam")
     annotate.main(_argv(s, "--input", tumor, "--input", normal, "--output_vcf", str(s["out"])))

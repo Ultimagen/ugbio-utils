@@ -53,7 +53,7 @@ sv_annotate \
     --output_vcf sample.ann.vcf
 ```
 
-- `--input` is repeatable, tumor first. Inputs whose read groups have the same sample name share one sample column.
+- `--input` is repeatable. Each input goes to the candidate VCF sample column named by its read group sample (SM); inputs of one sample share the column.
 - `--metrics` is given once per `--input`: the JSON written by `sv_collect_metrics`. Paired-end inputs need it
   (insert size distribution for REFPAIR); single-end inputs don't.
 - The BAM/CRAM files must be aligned to `--reference` (same contigs in the same order).
