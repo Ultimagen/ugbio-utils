@@ -75,9 +75,12 @@ linked (germline) or GRIPSS (somatic) VCF. Their arguments have the names of the
 (`link_breakpoints.R`, `convert_vcf_format.R`). An output name ending in `.vcf.gz` is written bgzip-compressed with
 a `.tbi` index; any other name is written as a plain VCF.
 
-On references whose contigs are named `chr...`, their output matches the R output (records and header), apart from
+On references whose contigs are named `chr...`, their output has the records and values of the R output, apart from
 two R bugs that are fixed (marked in the code) and the FILTER definitions `link_breakpoints.R` declares but never
-writes on the germline path, which `sv_link` leaves out.
+writes on the germline path, which `sv_link` leaves out. The VCFs are written with pysam, so some text differs from
+the R output: empty `LOCAL_LINKED_BY` / `REMOTE_LINKED_BY` are left out, an INS END equal to POS is not written,
+floats have 6 significant digits, a FILTER is not repeated, `imprecise;PASS` is written `imprecise`, and the input
+header lines are kept.
 
 They need no R or Bioconductor and run in seconds to a few minutes on a WGS sample.
 

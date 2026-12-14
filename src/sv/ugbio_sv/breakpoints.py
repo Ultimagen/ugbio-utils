@@ -2,7 +2,8 @@
 
 Only the record forms sv_annotate, sv_link and GRIPSS write are supported: breakpoints in breakend notation
 (``A[chr1:100[``, paired through MATEID) and single breakends (``A.`` / ``.A``). Other structural records
-(symbolic alleles, simple indels) raise, so a silent difference from R is not possible.
+(symbolic alleles, simple indels) raise, so a silent difference from R is not possible. Also the VCF writer of
+sv_link and sv_convert.
 """
 
 from __future__ import annotations
@@ -10,7 +11,7 @@ from __future__ import annotations
 import re
 from dataclasses import dataclass
 
-from ugbio_sv.vcf_text import Header, Record
+import pysam
 
 _BND = re.compile(r"(.*)(\[|])(.*)(\[|])(.*)")
 
@@ -32,60 +33,66 @@ class BreakendRange:
     sv_len: int | None
 
 
-def is_structural(rec: Record) -> bool:
-    if rec.alt in (".", "<NON_REF>"):  # R reads ALT "." as NA
+def info_first(rec: pysam.VariantRecord, key: str):
+    """First value of an INFO field (None when absent or not in the header)."""
+    value = rec.info.get(key) if key in rec.header.info else None
+    return value[0] if isinstance(value, tuple) else value
+
+
+def alt(rec: pysam.VariantRecord) -> str:
+    return rec.alts[0] if rec.alts else "."
+
+
+def is_structural(rec: pysam.VariantRecord) -> bool:
+    a = alt(rec)
+    if a in (".", "<NON_REF>"):  # R reads ALT "." as NA
         return False
-    return len(rec.ref) != len(rec.alt) or any(c in rec.alt for c in "<[].")
+    return len(rec.ref) != len(a) or any(c in a for c in "<[].")
 
 
-def _confidence(rec: Record, header: Header) -> tuple[int, int]:
+def _confidence(rec: pysam.VariantRecord) -> tuple[int, int]:
     """(cistartoffset, ciwidth) of a record."""
     ciwidth = 0
-    if header.has_info("HOMSEQ"):
-        seq = rec.info_str("HOMSEQ")
-        if seq is not None and seq != ".":
-            ciwidth = len(seq)
-    if header.has_info("HOMLEN"):
-        homlen = rec.info_int("HOMLEN")
-        if homlen is not None:
-            ciwidth = homlen
-    cistart = 0
-    if header.has_info("CIPOS"):
-        lo, hi = rec.info_int("CIPOS", 0), rec.info_int("CIPOS", 1)
-        if lo is not None:
-            cistart = lo
-        if lo is not None and hi is not None:
-            ciwidth = hi - lo
-    return cistart, ciwidth
+    seq = info_first(rec, "HOMSEQ")
+    if seq is not None and seq != ".":
+        ciwidth = len(seq)
+    homlen = info_first(rec, "HOMLEN")
+    if homlen is not None:
+        ciwidth = homlen
+    cipos = rec.info.get("CIPOS") if "CIPOS" in rec.header.info else None
+    if cipos is None:
+        return 0, ciwidth
+    return cipos[0], cipos[1] - cipos[0]
 
 
-def breakpoint_ranges(header: Header, records: list[Record], *, unpartnered: bool = False) -> list[BreakendRange]:  # noqa: C901, PLR0912
+def breakpoint_ranges(records: list[pysam.VariantRecord], *, unpartnered: bool = False) -> list[BreakendRange]:  # noqa: C901, PLR0912
     """``breakpointRanges(vcf, unpartneredBreakends=unpartnered)`` (``nominalPosition=FALSE``).
 
     With ``unpartnered`` the single breakends are returned, otherwise the breakends of paired breakpoints.
     """
     rows = [i for i, r in enumerate(records) if is_structural(r)]
     names = [records[i].id for i in rows]
-    if len(set(names)) != len(names) or "." in names:
+    if len(set(names)) != len(names) or None in names:
         raise ValueError("breakpoint_ranges needs unique record IDs")
     out: list[BreakendRange] = []
     for i in rows:
         rec = records[i]
-        bracket = "[" in rec.alt or "]" in rec.alt
-        if not bracket and not rec.alt.startswith(".") and not rec.alt.endswith("."):
-            raise NotImplementedError(f"{rec.id}: ALT {rec.alt} is not in breakend notation")
+        a = alt(rec)
+        bracket = "[" in a or "]" in a
+        if not bracket and not a.startswith(".") and not a.endswith("."):
+            raise NotImplementedError(f"{rec.id}: ALT {a} is not in breakend notation")
         if bracket == unpartnered:
             continue
         if bracket:
-            pre, post = _BND.match(rec.alt).group(1, 5)
+            pre, post = _BND.match(a).group(1, 5)
             strand = "-" if pre == "" else "+"
-            partner = rec.info_str("MATEID") if header.has_info("MATEID") else None
+            partner = info_first(rec, "MATEID")
             ins_seq = pre[1:] + post[:-1]  # R takes the REF length as elementNROWS of a character vector, which is 1
         else:
-            strand = "-" if rec.alt.startswith(".") else "+"
+            strand = "-" if a.startswith(".") else "+"
             partner = None
-            ins_seq = rec.alt[1:-1]
-        cistart, ciwidth = _confidence(rec, header)
+            ins_seq = a[1:-1]
+        cistart, ciwidth = _confidence(rec)
         start = rec.pos + cistart
         out.append(
             BreakendRange(
@@ -144,3 +151,21 @@ def simple_event_type(bes: list[BreakendRange], insertion_length_threshold: floa
         else:
             result.append("DUP")
     return result
+
+
+def write_vcf(
+    path: str, header: pysam.VariantHeader, records: list[pysam.VariantRecord], widths: dict[int, int] | None = None
+) -> str:
+    """Write ``records`` sorted as R ``writeVcf(index=TRUE)`` sorts them: by contig (header order), start, end, stable.
+
+    The end is ``start + width - 1``; the width is the REF length, or ``widths[id(record)]`` (sv_convert: R sorts on
+    the input ranges). A ``path`` ending in ``.gz`` is bgzip-compressed and gets a ``.tbi`` index."""
+    widths = widths or {}
+    records = sorted(records, key=lambda r: (r.rid, r.pos, r.pos + widths.get(id(r), len(r.ref)) - 1))
+    compressed = path.endswith(".gz")
+    with pysam.VariantFile(path, "wz" if compressed else "w", header=header) as out:
+        for rec in records:
+            out.write(rec)
+    if compressed:
+        pysam.tabix_index(path, preset="vcf", force=True)
+    return path

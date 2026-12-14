@@ -12,7 +12,7 @@ Port of ``link_breakpoints.R --fulloutput`` and the parts of libgridss.R it runs
 5. a pair of linked single breakends becomes one breakpoint (MATEID, EVENT, joined ALT); linked insertions get the
    summed QUAL and the union of their filters.
 
-The output is the R output (see ``vcf_text``; the header declares only the FILTERs written here) on references
+The output has the records and values of the R output (the header declares only the FILTERs written here) on references
 whose contigs are named ``chr...``: R converts the contig names to UCSC style before reading the reference, so on
 other references it updates no REF and finds no equivalent calls, while this port reads the reference with the names
 as they are. Known R quirks are reproduced on purpose and marked "R quirk"; fixing them changes the output and is a
@@ -37,8 +37,7 @@ from dataclasses import dataclass
 
 import parasail
 import pysam
-from ugbio_sv.breakpoints import BreakendRange, breakpoint_ranges
-from ugbio_sv.vcf_text import EMPTY, Header, Record, r_double, read_vcf, write_vcf
+from ugbio_sv.breakpoints import BreakendRange, alt, breakpoint_ranges, info_first, write_vcf
 
 logger = logging.getLogger("sv_link")
 
@@ -183,27 +182,48 @@ def _distinct(rows: list[LinkRow]) -> list[LinkRow]:
     return out
 
 
+def _mate(rec: pysam.VariantRecord) -> str | None:
+    return info_first(rec, "MATEID")
+
+
+def _filter_text(rec: pysam.VariantRecord) -> str:
+    return ";".join(rec.filter.keys()) or "."
+
+
+def _set_filter(rec: pysam.VariantRecord, text: str) -> None:
+    """R writes e.g. ``imprecise;PASS`` on linked insertions; here PASS is dropped (no reader counts it as PASS)."""
+    rec.filter.clear()
+    for f in [f for f in text.split(";") if f != "PASS"] or ["PASS"]:
+        rec.filter.add(f)
+
+
 class Linker:
     def __init__(
-        self, header: Header, records: list[Record], reference: pysam.FastaFile | None, min_qual: float = MIN_QUAL
+        self,
+        header: pysam.VariantHeader,
+        records: list[pysam.VariantRecord],
+        reference: pysam.FastaFile | None,
+        min_qual: float = MIN_QUAL,
     ):
         self.header = header
         self.reference = reference
         self.min_qual = min_qual
         names = {r.id for r in records}
         # hard filter unpaired breakpoints
-        self.records = [r for r in records if r.mate_id is None or r.mate_id in names]
+        self.records = [r for r in records if _mate(r) is None or _mate(r) in names]
         self.by_name = {r.id: r for r in self.records}
         self.filters = {r.id: "" for r in self.records}
 
     # ----- helpers -----
-    def passes_final_filters(self, rec: Record, *, include_existing: bool = True, has_pair: bool = False) -> bool:
-        if include_existing and rec.filter not in (".", "PASS"):
+    def passes_final_filters(
+        self, rec: pysam.VariantRecord, *, include_existing: bool = True, has_pair: bool = False
+    ) -> bool:
+        if include_existing and any(f != "PASS" for f in rec.filter.keys()):
             return False
-        qual = rec.qual_value()
+        qual = rec.qual
         if qual is None:
             return False
-        if rec.mate_id is None and not has_pair:
+        if _mate(rec) is None and not has_pair:
             return qual >= self.min_qual * SINGLE_BREAKEND_MULTIPLIER
         return qual >= self.min_qual
 
@@ -214,22 +234,24 @@ class Linker:
     def align_breakpoints(self) -> None:
         ref_names = set(self.reference.references) if self.reference is not None else set()
         for rec in self.records:
-            lo, hi = rec.info_int("CIPOS", 0), rec.info_int("CIPOS", 1)
+            cipos = rec.info.get("CIPOS")
+            a = alt(rec)
             # both breakends on the same strand (libgridss .vcfAltToStrandPair "--" / "++"): [p[t and t]p]
-            opposite = rec.alt.startswith("[") or rec.alt.endswith("]")
-            if lo is None or hi is None:
+            opposite = a.startswith("[") or a.endswith("]")
+            if cipos is None:
                 adjust = None
             else:
+                lo, hi = cipos
                 target = lo + (hi - lo) / 2.0
-                is_higher = rec.mate_id is not None and rec.id < rec.mate_id
+                is_higher = _mate(rec) is not None and rec.id < _mate(rec)
                 adjust = math.ceil(target) if is_higher and opposite else math.floor(target)
-            if adjust and ("[" in rec.alt or "]" in rec.alt):
-                m = _PARTNER_ALT.match(rec.alt)
+            if adjust and ("[" in a or "]" in a):
+                m = _PARTNER_ALT.match(a)
                 if m is None:
-                    raise ValueError(f"{rec.id}: cannot parse ALT {rec.alt}")
+                    raise ValueError(f"{rec.id}: cannot parse ALT {a}")
                 pre, chrom, pos, bracket, post = m.groups()
                 partner_pos = int(pos) + (-adjust if opposite else adjust)
-                rec.alt = "N" * len(pre) + bracket + chrom + ":" + str(partner_pos) + bracket + "N" * len(post)
+                rec.alts = ("N" * len(pre) + bracket + chrom + ":" + str(partner_pos) + bracket + "N" * len(post),)
                 rec.pos += adjust
             for key in ("CIPOS", "IHOMPOS"):
                 _shift_info(rec, key, adjust)
@@ -238,11 +260,10 @@ class Linker:
                 rec.ref = self.reference.fetch(rec.chrom, rec.pos - 1, rec.pos).upper()
 
     # ----- 2. allele fraction and filters -----
-    def _af(self, rec: Record, support_key: str, *, include_ref_pair: bool) -> float:
+    def _af(self, rec: pysam.VariantRecord, support_key: str, *, include_ref_pair: bool) -> float:
         g = rec.samples[0]
-        support = _num(g.get(support_key))
-        ref = _num(g.get("REF"))
-        refpair = _num(g.get("REFPAIR")) if include_ref_pair else 0
+        support, ref = g.get(support_key), g.get("REF")
+        refpair = g.get("REFPAIR") if include_ref_pair else 0
         if None in (support, ref, refpair):
             raise ValueError(f"{rec.id}: missing {support_key}/REF/REFPAIR")
         total = support + ref + refpair
@@ -252,11 +273,11 @@ class Linker:
         for b in begr:
             rec = self.records[b.rec]
             af = self._af(rec, "BVF", include_ref_pair=True)
-            rec.info["TAF"] = r_double(r_round(af, 5))
+            rec.info["TAF"] = r_round(af, 5)
             f = ""
             if af < MIN_AF:
                 f += ";af"
-            if rec.info_flag("IMPRECISE"):
+            if "IMPRECISE" in rec.info:
                 f += ";imprecise"
             if "C" * 16 in b.ins_seq or "G" * 16 in b.ins_seq:
                 f += ";LongPolyC"
@@ -273,9 +294,9 @@ class Linker:
         for b in bpgr:
             rec = self.records[b.rec]
             p = by_name[b.partner]
-            rec.info["TAF"] = r_double(af[b.name]) + "," + r_double(af[b.partner])
+            rec.info["TAF"] = (af[b.name], af[b.partner])
             f = ""
-            sb = rec.info_float("SB")
+            sb = rec.info.get("SB")
             if sb is not None and _is_short_deldup(b, p) and max(sb, 1 - sb) > MAX_ALLOWABLE_SHORT_EVENT_STRAND_BIAS:
                 f += ";strand_bias"
             event = _gridss_event_type(b, p)
@@ -286,22 +307,22 @@ class Linker:
 
     def imprecise_filter(self) -> None:
         for rec in self.records:
-            if rec.mate_id is not None:
-                precise = rec.info_int("ASSR") > 0  # R: ASSR + SR + IC; SR/IC are 0 with assembly-only support
+            if _mate(rec) is not None:
+                precise = rec.info["ASSR"] > 0  # R: ASSR + SR + IC; SR/IC are 0 with assembly-only support
             else:
-                precise = rec.info_int("BASSR") > 0  # R: BASSR + BSC; BSC is 0
-            if rec.info_flag("IMPRECISE") or not precise:
+                precise = rec.info["BASSR"] > 0  # R: BASSR + BSC; BSC is 0
+            if "IMPRECISE" in rec.info or not precise:
                 self._add_filter(rec.id, "imprecise")
 
     # ----- 3. links -----
     def assembly_links(self) -> list[LinkRow]:
         rows = []
         for rec in self.records:
-            beid, beidl = rec.info_values("BEID"), rec.info_values("BEIDL")
+            beid, beidl = rec.info.get("BEID", ()), rec.info.get("BEIDL", ())
             if len(beid) != len(beidl):
                 raise ValueError(f"{rec.id}: BEID and BEIDL differ in length")
             # R quirk: .linked_assemblies_fix_indels is computed and then overwritten, so it has no effect
-            if rec.mate_id is None and rec.info_int("AS") + rec.info_int("RAS") + rec.info_int("CAS") < 2:  # noqa: PLR2004
+            if _mate(rec) is None and rec.info["AS"] + rec.info["RAS"] + rec.info["CAS"] < 2:  # noqa: PLR2004
                 continue
             rows.extend(LinkRow(rec.id, f"{a}/{o}") for a, o in zip(beid, beidl, strict=True))
         count = defaultdict(int)
@@ -310,7 +331,7 @@ class Linker:
         rows = [r for r in rows if count[r.linked_by] == 2]  # noqa: PLR2004
         ids = defaultdict(set)
         for r in rows:
-            mate = self.by_name[r.source].mate_id
+            mate = _mate(self.by_name[r.source])
             if mate is not None:
                 ids[r.linked_by] |= {r.source, mate}
         # exclude_self_links: links that do not join two different breakpoints
@@ -331,7 +352,7 @@ class Linker:
         return [r for r in rows if ok[r.linked_by]]
 
     def breakend_insertion_links(self, begr: list[BreakendRange]) -> list[LinkRow]:
-        qual = [self.records[b.rec].qual_value() for b in begr]
+        qual = [self.records[b.rec].qual for b in begr]
         hits = [
             (q, s, qual[q], qual[s])
             for q, s in find_overlaps(begr, begr, LINK_MAXGAP, ignore_strand=True)
@@ -349,14 +370,14 @@ class Linker:
         for r in rows:
             count[r.linked_by] += 1
         for r in rows:
-            r.has_pair = count[r.linked_by] > 1 if self.by_name[r.source].mate_id is None else False
+            r.has_pair = count[r.linked_by] > 1 if _mate(self.by_name[r.source]) is None else False
         return self._passing_groups(rows, use_has_pair=True)
 
     def breakpoint_breakend_insertion_links(
         self, bpgr: list[BreakendRange], begr: list[BreakendRange]
     ) -> list[LinkRow]:
         hits = [
-            (q, s, self.records[bpgr[q].rec].qual_value(), self.records[begr[s].rec].qual_value())
+            (q, s, self.records[bpgr[q].rec].qual, self.records[begr[s].rec].qual)
             for q, s in find_overlaps(bpgr, begr, LINK_MAXGAP, ignore_strand=True)
             if bpgr[q].strand != begr[s].strand
         ]
@@ -375,7 +396,7 @@ class Linker:
         position = {b.name: i for i, b in enumerate(inv)}
         partners = [by_name[b.partner] for b in inv]
         remote = set(find_overlaps(partners, partners, LINK_MAXGAP, ignore_strand=True))
-        qual = [self.records[b.rec].qual_value() for b in inv]
+        qual = [self.records[b.rec].qual for b in inv]
         hits = [
             (q, s, qual[q], qual[s])
             for q, s in find_overlaps(inv, inv, LINK_MAXGAP, ignore_strand=True)
@@ -421,9 +442,9 @@ class Linker:
         keep_group, sum_qual = {}, {}
         for lb, rs in groups.items():
             recs = [self.by_name[r.source] for r in rs]
-            count = [rec.info_int("BVF") if rec.mate_id is None else rec.info_int("VF") for rec in recs]
-            poly_a = any("A" * 16 in rec.alt for rec in recs)
-            sum_qual[lb] = sum(rec.qual_value() for rec in recs) if any(r.has_pair for r in rs) else 0
+            count = [rec.info["BVF"] if _mate(rec) is None else rec.info["VF"] for rec in recs]
+            poly_a = any("A" * 16 in alt(rec) for rec in recs)
+            sum_qual[lb] = sum(rec.qual for rec in recs) if any(r.has_pair for r in rs) else 0
             keep_group[lb] = min(count) >= MIN_RESCUE_PORTION * max(count) or poly_a
         # R quirk: linkQUAL = pmin(QUAL) is not a group minimum, so the 'best QUAL linkage' step keeps every row
         rows = [r for r in rows if keep_group[r.linked_by]]
@@ -435,7 +456,7 @@ class Linker:
     def equivalent_links(self, bpgr: list[BreakendRange], begr: list[BreakendRange], rescue: set[str]) -> list[LinkRow]:  # noqa: C901
         gr = bpgr + begr
         by_name = {b.name: b for b in bpgr}
-        width = {b.name: cigar_reference_width(self.records[b.rec].info_str("SC")) for b in gr}
+        width = {b.name: cigar_reference_width(self.records[b.rec].info.get("SC")) for b in gr}
         anchors = []
         for b in gr:
             w = width[b.partner] if b.partner is not None else width[b.name]
@@ -479,19 +500,19 @@ class Linker:
         return [r for r in rows if count[r.linked_by] == 2]  # noqa: PLR2004
 
     # ----- run -----
-    def run(self) -> list[Record]:  # noqa: C901, PLR0912
+    def run(self) -> list[pysam.VariantRecord]:  # noqa: C901
         header, records = self.header, self.records
         self.align_breakpoints()
         for key, number, typ, description in NEW_INFO:
-            header.add_info(key, number, typ, description)
+            if key not in header.info:
+                header.info.add(key, number, typ, description)
         for key, description in NEW_FILTERS:
-            header.add_filter(key, description)
+            if key not in header.filters:
+                header.filters.add(key, None, None, description)
 
-        for rec in records:
-            rec.info["TAF"] = EMPTY
-        begr = breakpoint_ranges(header, records, unpartnered=True)
+        begr = breakpoint_ranges(records, unpartnered=True)
         self.breakend_filters(begr)
-        bpgr = breakpoint_ranges(header, records)
+        bpgr = breakpoint_ranges(records)
         self.breakpoint_filters(bpgr)
         self.imprecise_filter()
         # transitive_calls: always empty (see module docstring)
@@ -513,25 +534,25 @@ class Linker:
         for r in link_rows + [r for r, _ in events] + eqv_rows:
             linked_by[r.source].append(r.linked_by)
         local = {name: ",".join(v) for name, v in linked_by.items()}
-        for rec in records:
-            rec.info["LOCAL_LINKED_BY"] = local.get(rec.id, EMPTY)
-        for rec in records:
-            rec.info["REMOTE_LINKED_BY"] = local.get(rec.mate_id, EMPTY) if rec.mate_id is not None else EMPTY
+        for rec in records:  # R writes an empty LOCAL_LINKED_BY= / REMOTE_LINKED_BY=; here they are left out
+            if rec.id in local:
+                rec.info["LOCAL_LINKED_BY"] = local[rec.id]
+            if _mate(rec) in local:
+                rec.info["REMOTE_LINKED_BY"] = local[_mate(rec)]
         for rec in records:
             if not self.passes_final_filters(rec, include_existing=False) and rec.id not in rescue:
                 self._add_filter(rec.id, "qual")
         for rec in records:
-            f = self.filters[rec.id].strip(";")
-            rec.filter = "PASS" if f == "" else f
+            _set_filter(rec, self.filters[rec.id].strip(";") or "PASS")
         self._join_linked_breakends(records, local)
         self._insertion_qual_and_filters(records, events)
         return records
 
-    def _join_linked_breakends(self, records: list[Record], local: dict[str, str]) -> None:
+    def _join_linked_breakends(self, records: list[pysam.VariantRecord], local: dict[str, str]) -> None:
         """A pair of single breakends linked together becomes one breakpoint."""
-        linked = [rec for rec in records if rec.mate_id is None and local.get(rec.id, "") != ""]
+        linked = [rec for rec in records if _mate(rec) is None and local.get(rec.id, "") != ""]
         first = [local[rec.id].split(",", 1)[0] for rec in linked]
-        alts = [rec.alt for rec in linked]
+        alts = [alt(rec) for rec in linked]
         mate: list[str | None] = [None] * len(linked)
         groups: dict[str, list[int]] = defaultdict(list)
         for k, lb in enumerate(first):
@@ -544,17 +565,20 @@ class Linker:
             # The R script writes a number made from the contig name here (chrX, chrY and chrM all become chr23)
             # and stops when the two numbers differ; the contig names are written instead, so breakends linked
             # across chromosomes are joined too (BIOIN-3302).
-            alts[a] = f"{linked[a].alt}{INS_JOIN}{linked[b].alt}[{linked[b].chrom}:{linked[b].pos}["
-            alts[b] = f"]{linked[a].chrom}:{linked[a].pos}]{linked[a].alt}{INS_JOIN}{linked[b].alt}"
+            joined = f"{alt(linked[a])}{INS_JOIN}{alt(linked[b])}"
+            alts[a] = f"{joined}[{linked[b].chrom}:{linked[b].pos}["
+            alts[b] = f"]{linked[a].chrom}:{linked[a].pos}]{joined}"
         for k, rec in enumerate(linked):
-            rec.alt = alts[k]
+            rec.alts = (alts[k],)
             if mate[k] is None:
                 rec.info.pop("EVENT", None)  # R quirk: EVENT of a linked breakend without a pair is set to NA
             else:
                 rec.info["EVENT"] = first[k]
                 rec.info["MATEID"] = mate[k]
 
-    def _insertion_qual_and_filters(self, records: list[Record], events: list[tuple[LinkRow, float]]) -> None:  # noqa: C901
+    def _insertion_qual_and_filters(  # noqa: C901
+        self, records: list[pysam.VariantRecord], events: list[tuple[LinkRow, float]]
+    ) -> None:
         """Linked insertions: QUAL of both sides summed, FILTER the union of both sides."""
         summed = [r.source for r, q in events if q != 0]
         first = {}
@@ -563,12 +587,12 @@ class Linker:
         for rec in records:
             if rec.id in first:
                 # R quirk: the index into the sum_qual != 0 rows is used on all rows of event_link_df
-                rec.qual = r_double(events[first[rec.id]][1])
+                rec.qual = events[first[rec.id]][1]
         by_name = {rec.id: rec for rec in records}
         union: dict[str, list[str]] = defaultdict(list)
         for r, q in events:
             if q != 0:
-                union[r.linked_by].append(by_name[r.source].filter)
+                union[r.linked_by].append(_filter_text(by_name[r.source]))
         for lb in sorted(union):
             parts = []
             for f in dict.fromkeys(union[lb]):
@@ -578,23 +602,17 @@ class Linker:
                 value = "PASS"
             for r, _ in events:
                 if r.linked_by == lb:
-                    by_name[r.source].filter = value
+                    _set_filter(by_name[r.source], value)
 
 
-def _shift_info(rec: Record, key: str, adjust: int | None) -> None:
-    values = rec.info_values(key)
-    if not values:
+def _shift_info(rec: pysam.VariantRecord, key: str, adjust: int | None) -> None:
+    values = rec.info.get(key)
+    if values is None:
         return
     if adjust is None:
         rec.info.pop(key)  # value - NA is NA
         return
-    rec.info[key] = ",".join(str(int(v) - adjust) for v in values)
-
-
-def _num(value: str | None) -> float | None:
-    if value is None or value == ".":
-        return None
-    return float(value)
+    rec.info[key] = tuple(v - adjust for v in values)
 
 
 def _is_short_deldup(b: BreakendRange, p: BreakendRange) -> bool:
@@ -613,11 +631,11 @@ def _gridss_event_type(b: BreakendRange, p: BreakendRange) -> str:
 
 
 def run(args: argparse.Namespace) -> str:
-    header, records = read_vcf(args.input)
+    with pysam.VariantFile(args.input) as vcf:
+        header, records = vcf.header, list(vcf)
     reference = pysam.FastaFile(args.ref)
-    linker = Linker(header, records, reference, args.min_qual)
-    out = linker.run()
-    path = write_vcf(args.fulloutput, header, out, filter_last=True)  # R sets fixed(header)$FILTER
+    out = Linker(header, records, reference, args.min_qual).run()
+    path = write_vcf(args.fulloutput, header, out)
     logger.info("%d records written to %s", len(out), path)
     return path
 
