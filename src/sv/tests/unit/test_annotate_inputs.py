@@ -1,8 +1,8 @@
-"""sv_annotate input checks (contig order, hard clipped contigs) and genome chunks for --processes."""
+"""sv_annotate input checks (contig order, hard clipped contigs, header) and genome chunks for --processes."""
 
 import pysam
 import pytest
-from ugbio_sv.annotate import check_contig_order, chunk_regions
+from ugbio_sv.annotate import build_header, check_contig_order, chunk_regions
 from ugbio_sv.evidence import ReadContext
 
 
@@ -37,3 +37,11 @@ def test_hard_clipped_contig_is_an_error():
     contig.cigarstring, contig.query_sequence = "10H50M", "A" * 50
     with pytest.raises(ValueError, match="asm1: hard clipped assembly contigs are not supported"):
         ReadContext(contig)
+
+
+def test_input_vcf_must_define_the_written_fields():
+    template = pysam.VariantHeader()
+    template.add_line('##INFO=<ID=SVTYPE,Number=1,Type=String,Description="x">')
+    with pytest.raises(ValueError, match="does not define .*INFO/MATEID") as err:
+        build_header(template)
+    assert "INFO/SVTYPE" not in str(err.value)

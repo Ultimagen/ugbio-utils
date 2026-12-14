@@ -6,6 +6,7 @@ variant adds read pairs that span each breakpoint without covering it (REFPAIR).
 """
 
 import random
+from pathlib import Path
 
 import pysam
 import pytest
@@ -152,6 +153,13 @@ def _assembly(header, seq, k, start, end, *, n_support=None, one_sided=False, tw
     return _record(header, f"asm{k}", 0, start - 200, "200M200D200M", contig, support)
 
 
+# INFO/FORMAT/FILTER definitions of a GRIDSS candidate VCF (sv_annotate copies the ones it writes)
+with pysam.VariantFile(
+    str(Path(__file__).parent.parent / "resources" / "sv_link_fixture" / "fixture.ann.vcf.gz")
+) as _f:
+    FIELD_DEFINITIONS = "".join(str(r) for r in _f.header.records if r.type in ("INFO", "FORMAT", "FILTER"))
+
+
 def make_synthetic(tmp_path, *, n_events=1, paired=False, extra_split=0, samples=("sample",), **assembly):  # noqa: PLR0913
     """Deletions at DEL_START + k * EVENT_SPACING; returns the input paths. ``samples``: the candidate VCF columns;
     ``assembly``: see ``_assembly``."""
@@ -182,11 +190,7 @@ def make_synthetic(tmp_path, *, n_events=1, paired=False, extra_split=0, samples
     _write_bam(asm_bam, header, contigs)
     vcf = tmp_path / "candidates.vcf"
     vcf.write_text(
-        f"##fileformat=VCFv4.2\n##contig=<ID=chr1,length={length}>\n"
-        '##INFO=<ID=EVENT,Number=1,Type=String,Description="event">\n'
-        '##INFO=<ID=MATEID,Number=.,Type=String,Description="mate">\n'
-        '##INFO=<ID=SVTYPE,Number=1,Type=String,Description="type">\n'
-        '##FORMAT=<ID=GT,Number=1,Type=String,Description="genotype">\n'
+        f"##fileformat=VCFv4.2\n##contig=<ID=chr1,length={length}>\n{FIELD_DEFINITIONS}"
         "#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\tFORMAT\t" + "\t".join(samples) + "\n" + "".join(lines)
     )
     return {"fa": fa, "reads": reads_bam, "asm": asm_bam, "vcf": vcf, "out": tmp_path / "annotated.vcf"}

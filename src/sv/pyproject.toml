@@ -23,9 +23,6 @@ sv_annotate = "ugbio_sv.annotate:main"
 sv_convert = "ugbio_sv.convert:main"
 sv_link = "ugbio_sv.link:main"
 
-[tool.setuptools.package-data]
-ugbio_sv = ["*.txt"]
-
 [build-system]
 requires = [
     "setuptools>=61.0",

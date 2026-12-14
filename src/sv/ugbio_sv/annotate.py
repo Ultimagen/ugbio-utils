@@ -29,7 +29,6 @@ import logging
 import os
 import sys
 from collections import defaultdict
-from importlib import resources
 
 import numpy as np
 import parasail
@@ -743,13 +742,24 @@ def sample_categories(template: pysam.VariantHeader, inputs: list[str], referenc
     return categories
 
 
+# The fields written; their definitions are copied from the candidate VCF (GRIDSS IdentifyVariants declares them all)
+HEADER_FIELDS = {
+    "FILTER": "INSUFFICIENT_SUPPORT LOW_QUAL REF SINGLE_SUPPORT SMALL_EVENT",
+    "FORMAT": "AF ASRP ASSR BAQ BASRP BASSR BQ BVF GT QUAL REF REFPAIR VF",
+    "INFO": "AS ASRP ASSR BASRP BASSR BEID BEIDL BVF CAS CIPOS CIRPOS EVENT HOMLEN HOMSEQ IHOMPOS IMPRECISE MATEID RAS "
+    "REF REFPAIR SB SC SVTYPE VF",
+}
+
+
 def build_header(template: pysam.VariantHeader) -> pysam.VariantHeader:
+    fields = {(kind, key) for kind, keys in HEADER_FIELDS.items() for key in keys.split()}
     header = pysam.VariantHeader()
     for rec in template.records:
-        if rec.type in {"CONTIG", "GENERIC"}:
+        if rec.type in {"CONTIG", "GENERIC"} or (rec.type, rec.get("ID")) in fields:
             header.add_record(rec)
-    for line in resources.files("ugbio_sv").joinpath("gridss_header.txt").read_text().splitlines():
-        header.add_line(line)
+            fields.discard((rec.type, rec.get("ID")))
+    if fields:
+        raise ValueError(f"the input VCF header does not define {' '.join(f'{k}/{i}' for k, i in sorted(fields))}")
     header.add_line("##source=ugbio_sv sv_annotate")
     for name in template.samples:
         header.add_sample(name)
