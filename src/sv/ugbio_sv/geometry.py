@@ -56,6 +56,7 @@ def start_clip(cigar: list[tuple[int, int]]) -> int:
 
 
 def end_clip(cigar: list[tuple[int, int]]) -> int:
+    """Soft + hard clipped bases at the end of the alignment."""
     n = 0
     for op, length in reversed(cigar):
         if op in (SOFT, HARD):
@@ -63,24 +64,6 @@ def end_clip(cigar: list[tuple[int, int]]) -> int:
         else:
             break
     return n
-
-
-def start_soft_clip(cigar: list[tuple[int, int]]) -> int:
-    for op, length in cigar:
-        if op == SOFT:
-            return length
-        if op != HARD:
-            return 0
-    return 0
-
-
-def end_soft_clip(cigar: list[tuple[int, int]]) -> int:
-    for op, length in reversed(cigar):
-        if op == SOFT:
-            return length
-        if op != HARD:
-            return 0
-    return 0
 
 
 def is_indel_or_skip(op: int) -> bool:

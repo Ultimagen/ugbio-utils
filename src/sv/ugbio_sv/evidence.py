@@ -25,14 +25,12 @@ from ugbio_sv.geometry import (
     Breakend,
     Breakpoint,
     end_clip,
-    end_soft_clip,
     is_indel_or_skip,
     parse_cigar,
     read_length,
     read_length_with_hard_clips,
     ref_length,
     start_clip,
-    start_soft_clip,
 )
 
 SUPPORT_READ = 0
@@ -344,9 +342,9 @@ class EvidenceFactory:
             has_fwd = any(e.bs.local.direction == FWD for e in split)
             has_bwd = any(e.bs.local.direction == BWD for e in split)
             raw_cigar = record.cigartuples
-            if not has_fwd and end_soft_clip(raw_cigar) > 0:
+            if not has_fwd and end_clip(raw_cigar) > 0:
                 out.append(self._soft_clip(ctx, FWD))
-            if not has_bwd and start_soft_clip(raw_cigar) > 0:
+            if not has_bwd and start_clip(raw_cigar) > 0:
                 out.append(self._soft_clip(ctx, BWD))
         out.extend(self._indels(ctx))
         result = []
@@ -558,7 +556,7 @@ class EvidenceFactory:
 
     def _soft_clip(self, ctx: ReadContext, direction: str) -> Evidence | None:
         rl = ctx.record.query_length
-        start, end = start_soft_clip(ctx.cigar), end_soft_clip(ctx.cigar)
+        start, end = start_clip(ctx.cigar), end_clip(ctx.cigar)
         if direction == BWD:
             return self._make("SC", ctx, Breakend.at(ctx.tid, BWD, ctx.pos), start, rl - end, 0, start)
         loc = Breakend.at(ctx.tid, FWD, ctx.record.reference_end)
@@ -592,11 +590,11 @@ class EvidenceFactory:
             Breakend.at(ctx.tid, FWD, ctx.pos + ref_length(pre) - 1),
             Breakend.at(ctx.tid, BWD, record.reference_end - ref_length(post) + 1),
         )
-        pre_start = start_soft_clip(pre)
+        pre_start = start_clip(pre)
         pre_end = pre_read
         unmapped_start, unmapped_end = pre_end, pre_end + indel_read
         post_start = unmapped_end
-        post_end = unmapped_end + post_read - end_soft_clip(post)
+        post_end = unmapped_end + post_read - end_clip(post)
         side = f"{i}"
         left = self._make(
             "IC",
