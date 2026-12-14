@@ -69,14 +69,13 @@ sv_link --input sample.ann.vcf.gz --fulloutput sample_linked.vcf.gz --ref Homo_s
 sv_convert --input_vcf sample_linked.vcf.gz --output_vcf sample.vcf.gz --reference Homo_sapiens_assembly38.fasta
 ```
 
-`sv_link` and `sv_convert` take the main arguments of the R scripts; a `.vcf.gz` output is bgzipped and indexed.
-On references whose contigs are named `chr...`, their output is identical to the R output (records and header),
-including the known R quirks, which are kept on purpose and marked "R quirk" in the code. Two quirks are fixed:
+`sv_link` links the breakends of a germline annotated VCF and applies the final filters; `sv_convert` converts a
+linked (germline) or GRIPSS (somatic) VCF. Their arguments have the names of the R scripts they replace
+(`link_breakpoints.R`, `convert_vcf_format.R`). An output name ending in `.vcf.gz` is written bgzip-compressed with
+a `.tbi` index; any other name is written as a plain VCF.
 
-- in the ALT of two joined single breakends, `sv_link` writes the contig name, where R writes a number made from it
-  (`chr23` for chrX, chrY and chrM);
-- `sv_convert` removes the partner location from the ALT of an insertion on any contig; R leaves it on chrM, alt and
-  HLA contigs.
+On references whose contigs are named `chr...`, their output matches the R output (records and header), apart from
+two R bugs that are fixed (marked in the code).
 
 They need no R or Bioconductor and run in seconds to a few minutes on a WGS sample.
 

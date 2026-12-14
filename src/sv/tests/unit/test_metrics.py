@@ -1,0 +1,43 @@
+"""LibraryMetrics: insert size histogram and its trimming."""
+
+import pysam
+from ugbio_sv.metrics import LibraryMetrics, _histogram_median
+
+
+def test_histogram_median_matches_htsjdk():
+    assert _histogram_median({1: 1, 2: 1, 3: 1, 4: 1}) == 2.5
+    assert _histogram_median({1: 1, 2: 5, 3: 1}) == 2
+
+
+def test_finalise_trims_insert_histogram_to_median_plus_10_mad():
+    m = LibraryMetrics(insert_sizes={**dict.fromkeys(range(290, 311), 100), 5000: 1})
+    m.finalise()
+    assert 5000 not in m.insert_sizes and max(m.insert_sizes) == 310
+
+
+def _segment(header, **kw):
+    a = pysam.AlignedSegment(header)
+    a.query_name = kw.get("name", "r")
+    a.flag = kw.get("flag", 0)
+    a.reference_id = 0
+    a.reference_start = kw.get("pos", 100)
+    a.mapping_quality = kw.get("mapq", 60)
+    a.cigarstring = kw.get("cigar", "100M")
+    a.query_sequence = "A" * a.infer_query_length()
+    a.query_qualities = pysam.qualitystring_to_array("I" * a.infer_query_length())
+    if a.flag & 1:
+        a.next_reference_id = 0
+        a.next_reference_start = kw.get("mpos", 400)
+        a.template_length = kw.get("tlen", 0)
+    return a
+
+
+def test_insert_size_histogram_uses_second_of_pair_fr():
+    header = pysam.AlignmentHeader.from_dict({"SQ": [{"SN": "chr1", "LN": 10_000}]})
+    m = LibraryMetrics()
+    r1 = _segment(header, flag=1 | 2 | 32 | 64, pos=100, mpos=300, tlen=300)
+    r2 = _segment(header, flag=1 | 2 | 16 | 128, pos=300, mpos=100, tlen=-300)
+    m.add_read(r1)
+    m.add_read(r2)
+    assert m.insert_sizes == {300: 1}
+    assert m.read_pairs == 1

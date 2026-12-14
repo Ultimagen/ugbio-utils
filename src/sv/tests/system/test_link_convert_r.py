@@ -3,8 +3,13 @@
 Fixture (``resources/sv_link_fixture``, built by ``make_fixture.py`` there): 841 sv_annotate records of the HG002 SE
 sample around linked calls of every type (asm, bebeins, bpbeins, dsb, eqv) on chr21, chrX and chrY, moved onto mini
 contigs (``fixture_ref.fa``). ``r_linked.vcf.gz`` is ``link_breakpoints.R --min_qual 300`` on it and
-``r_converted.vcf.gz`` is ``convert_vcf_format.R`` on ``r_linked.vcf.gz``, both from the gridss image (R 4.5,
-VariantAnnotation 1.58, StructuralVariantAnnotation 1.28).
+``r_converted.vcf.gz`` is ``convert_vcf_format.R`` on ``r_linked.vcf.gz``; ``r_linked_default.vcf.gz`` is
+``link_breakpoints.R`` with its default min_qual (350).
+
+GRIPSS fixture (``resources/sv_convert_gripss_fixture``, built by ``make_fixture.py`` there): the 156 records of a
+chr9 tumor/normal GRIPSS VCF on mini contigs; ``r_converted.vcf.gz`` is ``convert_vcf_format.R`` on it.
+
+All goldens are from the gridss image (R 4.5, VariantAnnotation 1.58, StructuralVariantAnnotation 1.28).
 """
 
 import gzip
@@ -17,6 +22,7 @@ import pytest
 from ugbio_sv import convert, link
 
 RES = Path(__file__).parent.parent / "resources" / "sv_link_fixture"
+GRIPSS = Path(__file__).parent.parent / "resources" / "sv_convert_gripss_fixture"
 
 
 def _lines(path: Path) -> tuple[list[str], list[str]]:
@@ -26,12 +32,16 @@ def _lines(path: Path) -> tuple[list[str], list[str]]:
     return header, [line for line in lines if not line.startswith("#")]
 
 
-@pytest.fixture
-def reference(tmp_path):
-    ref = tmp_path / "ref.fa"
-    shutil.copy(RES / "fixture_ref.fa", ref)
+def _indexed(src: Path, tmp_path: Path) -> Path:
+    ref = tmp_path / f"{src.parent.name}.fa"
+    shutil.copy(src, ref)
     pysam.faidx(str(ref))
     return ref
+
+
+@pytest.fixture
+def reference(tmp_path):
+    return _indexed(RES / "fixture_ref.fa", tmp_path)
 
 
 def _fix_joined_alt(record: str) -> str:
@@ -43,23 +53,19 @@ def _fix_joined_alt(record: str) -> str:
     return "\t".join(cols)
 
 
-def test_sv_link_matches_r(tmp_path, reference):
+@pytest.mark.parametrize(
+    ("min_qual", "golden", "n_pass"),
+    [(["--min_qual", "300"], "r_linked.vcf.gz", 236), ([], "r_linked_default.vcf.gz", 204)],
+)
+def test_sv_link_matches_r(tmp_path, reference, min_qual, golden, n_pass):
     out = tmp_path / "linked.vcf.gz"
     link.main(
-        [
-            "--input",
-            str(RES / "fixture.ann.vcf.gz"),
-            "--fulloutput",
-            str(out),
-            "--ref",
-            str(reference),
-            "--min_qual",
-            "300",
-        ]
+        ["--input", str(RES / "fixture.ann.vcf.gz"), "--fulloutput", str(out), "--ref", str(reference), *min_qual]
     )
     header, records = _lines(out)
-    r_header, r_records = _lines(RES / "r_linked.vcf.gz")
+    r_header, r_records = _lines(RES / golden)
     assert len(records) == len(r_records) == 841
+    assert sum(r.split("\t")[6] == "PASS" for r in r_records) == n_pass
     assert records == [_fix_joined_alt(r) for r in r_records]
     assert sum(r != _fix_joined_alt(r) for r in r_records) > 0
     assert header == r_header
@@ -67,6 +73,7 @@ def test_sv_link_matches_r(tmp_path, reference):
 
 
 def test_sv_link_fixture_covers_link_types_and_quirks():
+    """Guards the fixture (not the code): the R golden has every link type and the joined-ALT quirk."""
     _, r_records = _lines(RES / "r_linked.vcf.gz")
     kinds = set()
     for record in r_records:
@@ -86,5 +93,20 @@ def test_sv_convert_matches_r(tmp_path, reference):
     header, records = _lines(out)
     r_header, r_records = _lines(RES / "r_converted.vcf.gz")
     assert len(records) == len(r_records) == 203
+    assert records == r_records
+    assert header == r_header
+
+
+def test_sv_convert_gripss_matches_r(tmp_path):
+    out = tmp_path / "converted.vcf.gz"
+    reference = _indexed(GRIPSS / "fixture_ref.fa", tmp_path)
+    convert.main(
+        ["--input_vcf", str(GRIPSS / "fixture.gripss.vcf.gz"), "--output_vcf", str(out), "--reference", str(reference)]
+    )
+    header, records = _lines(out)
+    r_header, r_records = _lines(GRIPSS / "r_converted.vcf.gz")
+    assert len(records) == len(r_records) == 11
+    assert {re.search(r"SVTYPE=(\w+)", r).group(1) for r in r_records} == {"DEL", "DUP", "INS"}
+    assert any(len(r.split("\t")[3]) > 1 for r in r_records)  # short DEL: REF from the reference
     assert records == r_records
     assert header == r_header

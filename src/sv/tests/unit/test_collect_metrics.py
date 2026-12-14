@@ -1,11 +1,10 @@
-"""sv_collect_metrics (--interval, --processes), the metrics hot path, and the sv_annotate input checks."""
+"""sv_collect_metrics: --interval, --processes, the alignment summary table and the per-read fragment size."""
 
 import argparse
 
 import pysam
 import pytest
 from ugbio_sv import collect_metrics as cm
-from ugbio_sv.annotate import check_contig_order, is_paired_end
 from ugbio_sv.geometry import parse_cigar
 from ugbio_sv.metrics import LibraryMetrics
 from ugbio_sv.pairs import estimate_fragment_size, record_alignment, record_fragment_size
@@ -118,23 +117,3 @@ def test_alignment_summary_table_is_read_by_the_chimeric_rate_check(tmp_path):
 def test_record_fragment_size_matches_estimate_fragment_size(flag, cigar, mc):
     r = _read("r", flag, 0, 1000, cigar, mpos=1300, tlen=400, mc=mc)
     assert record_fragment_size(r) == estimate_fragment_size(record_alignment(r))
-
-
-def test_unknown_cigar_parses_empty():
-    assert parse_cigar("*") == []
-
-
-def test_contig_order_must_match_the_reference():
-    check_contig_order("x.bam", ("chr1", "chr2"), ["chr1", "chr2", "chr3"])
-    with pytest.raises(ValueError, match="contig 0 is 'chr2'"):
-        check_contig_order("x.bam", ("chr2", "chr1"), ["chr1", "chr2"])
-    with pytest.raises(ValueError, match="contig 2 is 'chr3'"):
-        check_contig_order("x.bam", ("chr1", "chr2", "chr3"), ["chr1", "chr2"])
-
-
-def test_paired_end_detection(bam, tmp_path):
-    assert is_paired_end(bam, None)
-    se = tmp_path / "se.bam"
-    with pysam.AlignmentFile(str(se), "wb", header=HEADER) as out:
-        out.write(_read("s", 0, 0, 100))
-    assert not is_paired_end(str(se), None)

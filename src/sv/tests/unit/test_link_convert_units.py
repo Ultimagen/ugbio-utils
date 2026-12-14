@@ -125,8 +125,6 @@ def test_breakpoint_ranges_insseq_and_svlen():
 def test_convert_insertion_alt():
     rec = _rec("chr1 1000 a A ACGTNNNNNNNNNNTTGG[chr23:1100[ 1 PASS SVTYPE=BND")
     assert convert._insertion(rec) == ("<INS>", "ACGT", "TTGG")  # noqa: SLF001
-    rec = _rec("chr1 1000 a A ACGTAC[chr1:1001[ 1 PASS SVTYPE=BND")
-    assert convert._insertion(rec) == ("ACGTAC", None, None)  # noqa: SLF001
 
 
 def test_convert_genotype_from_af():

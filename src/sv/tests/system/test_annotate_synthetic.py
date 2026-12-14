@@ -78,8 +78,23 @@ def _write_bam(path, header, records):
     pysam.index(str(path))
 
 
-def _event_reads(header, seq, k, start, end, *, paired):
+def _event_reads(header, seq, k, start, end, *, paired, extra_split):  # noqa: PLR0913
     reads = []
+    for i in range(extra_split):
+        # split reads that no assembly lists: not evidence, so they change no count
+        m, s = 80 - i, 40 + i
+        read_seq = _ref(seq, start - m, start - 1) + _ref(seq, end + 1, end + s)
+        reads.append(
+            _record(
+                header,
+                f"extra{k}_{i}",
+                0,
+                start - m,
+                f"{m}M{s}S",
+                read_seq,
+                [("SA", f"chr1,{end + 1},+,{m}S{s}M,60,0;")],
+            )
+        )
     for i in range(N_SPLIT):
         m, s = 100 - i, 50 + i
         read_seq = _ref(seq, start - m, start - 1) + _ref(seq, end + 1, end + s)
@@ -111,9 +126,14 @@ def _event_reads(header, seq, k, start, end, *, paired):
     return reads
 
 
-def _assembly(header, seq, k, start, end):
+def _assembly(header, seq, k, start, end, *, n_support=None, one_sided=False, two_samples=False):  # noqa: PLR0913
+    """The contig of event ``k``: a deletion alignment (both breakends), or with ``one_sided`` only the primary of a
+    split alignment (the low breakend). It lists the first ``n_support`` split and deletion reads, all in sample 0,
+    or with ``two_samples`` the split reads in sample 0 and the deletion reads in sample 1."""
     contig = _ref(seq, start - 200, start - 1) + _ref(seq, end + 1, end + 200)
     names = [f"split{k}_{i}" for i in range(N_SPLIT)] + [f"indel{k}_{i}" for i in range(N_INDEL)]
+    names = names[:n_support]
+    categories = [1 if two_samples and name.startswith("indel") else 0 for name in names]
     support = [
         ("aa", 1),
         ("ad", "f"),
@@ -123,14 +143,18 @@ def _assembly(header, seq, k, start, end):
         ("eq", [ASM_READ_QUAL] * len(names)),
         ("os", [100] * len(names)),
         ("oe", [300] * len(names)),
-        ("ec", [0] * len(names)),
+        ("ec", categories),
         ("et", [0] * len(names)),
     ]
+    if one_sided:
+        sa = ("SA", f"chr1,{end + 1},+,200S200M,60,0;")
+        return _record(header, f"asm{k}", 0, start - 200, "200M200S", contig, [*support, sa])
     return _record(header, f"asm{k}", 0, start - 200, "200M200D200M", contig, support)
 
 
-def make_synthetic(tmp_path, *, n_events=1, paired=False):
-    """Deletions at DEL_START + k * EVENT_SPACING; returns the input paths."""
+def make_synthetic(tmp_path, *, n_events=1, paired=False, extra_split=0, **assembly):
+    """Deletions at DEL_START + k * EVENT_SPACING; returns the input paths. ``assembly``: see ``_assembly``."""
+    tmp_path.mkdir(parents=True, exist_ok=True)
     del_starts = [DEL_START + k * EVENT_SPACING for k in range(n_events)]
     length = del_starts[-1] + 3000
     fa = tmp_path / "ref.fa"
@@ -141,8 +165,8 @@ def make_synthetic(tmp_path, *, n_events=1, paired=False):
     reads, contigs, lines = [], [], []
     for k, start in enumerate(del_starts):
         end = start + DEL_END - DEL_START
-        reads += _event_reads(header, seq, k, start, end, paired=paired)
-        contigs.append(_assembly(header, seq, k, start, end))
+        reads += _event_reads(header, seq, k, start, end, paired=paired, extra_split=extra_split)
+        contigs.append(_assembly(header, seq, k, start, end, **assembly))
         lo, hi = start - 1, end + 1
         ref_lo, ref_hi = _ref(seq, lo, lo), _ref(seq, hi, hi)
         lines.append(
@@ -186,12 +210,13 @@ def test_annotate_synthetic_deletion(synthetic, processes):
     lo, hi = records["ev0o"], records["ev0h"]
     assert lo.pos == DEL_START - 1 and hi.pos == DEL_END + 1
     assert lo.info["MATEID"] == ("ev0h",) and hi.info["EVENT"] == "ev0" and lo.info["SVTYPE"] == "BND"
+    # the contig is anchored on the low side (assembly direction f): AS on the low breakend, RAS on the high one
+    assert (lo.info["AS"], lo.info["RAS"], hi.info["AS"], hi.info["RAS"]) == (1, 0, 0, 1)
     n_support = N_SPLIT + N_INDEL
     for r in (lo, hi):
         assert set(r.info) <= DOWNSTREAM_INFO and set(r.samples[0]) <= DOWNSTREAM_FORMAT
         assert r.info["VF"] == n_support  # every read rematched to the assembly, once
         assert r.info["ASSR"] == r.samples[0]["ASSR"] == n_support
-        assert r.info["AS"] + r.info["RAS"] >= 1  # the assembly supports the breakpoint
         # the sample reads are not evidence
         assert r.info["SR"] == r.info["IC"] == r.info["RP"] == r.info["BSC"] == 0
         # GRIDSS counts every read whose alignment spans the position, so the deletion reads count as reference too
@@ -293,3 +318,77 @@ def test_inputs_of_one_sample_share_a_column(synthetic):
             assert r.info["VF"] == N_SPLIT + N_INDEL
             assert r.info["REF"] == r.samples[0]["REF"] == N_REF + N_INDEL
             assert r.samples[0]["ASSR"] == N_SPLIT + N_INDEL
+
+
+def _annotate(s, *extra):
+    annotate.main(_argv(s, "--input", str(s["reads"]), *extra, "--output_vcf", str(s["out"])))
+    with pysam.VariantFile(str(s["out"])) as vcf:
+        return {r.id: r for r in vcf}
+
+
+def test_reads_no_assembly_lists_are_not_evidence(tmp_path):
+    """Split reads that the contig does not list change no support count (and do not cover the breakpoints)."""
+    base = _annotate(make_synthetic(tmp_path / "base"))
+    extra = _annotate(make_synthetic(tmp_path / "extra", extra_split=3))
+    for rid in ("ev0o", "ev0h"):
+        for key in ("VF", "ASSR", "ASRP", "REF"):
+            assert extra[rid].info[key] == base[rid].info[key]
+        assert extra[rid].qual == base[rid].qual
+
+
+def test_breakend_without_assembly_takes_the_mate_support(tmp_path):
+    """Only the low side is assembled (primary of a split contig): the high side takes its support."""
+    records = _annotate(make_synthetic(tmp_path, one_sided=True))
+    lo, hi = records["ev0o"], records["ev0h"]
+    n_support = N_SPLIT + N_INDEL
+    assert (lo.info["AS"], hi.info["AS"], hi.info["RAS"], hi.info["CAS"]) == (
+        1,
+        0,
+        0,
+        0,
+    )  # no evidence on the high side
+    for r in (lo, hi):
+        assert r.qual == pytest.approx(n_support * MAPQ)
+        assert r.info["VF"] == r.samples[0]["VF"] == n_support
+        assert r.info["ASSR"] == r.samples[0]["ASSR"] == n_support
+        assert r.samples[0]["QUAL"] == pytest.approx(r.qual)
+        assert list(r.filter.keys()) == ["PASS"]
+
+
+def test_weak_support_is_filtered(tmp_path):
+    """One rematched read: QUAL min(140, 60) = 60 is above min_score 50 but below 120, VF 1 is below 2."""
+    records = _annotate(make_synthetic(tmp_path, n_support=1))
+    for r in records.values():
+        assert r.qual == pytest.approx(MAPQ)
+        assert list(r.filter.keys()) == ["SINGLE_SUPPORT", "LOW_QUAL"]
+
+
+def _with_sample(path, sample, out):
+    with pysam.AlignmentFile(str(path)) as bam:
+        header = bam.header.to_dict()
+        header["RG"] = [{"ID": "rg", "SM": sample}]
+        with pysam.AlignmentFile(str(out), "wb", header=header) as w:
+            for read in bam:
+                w.write(read)
+    pysam.index(str(out))
+    return str(out)
+
+
+def test_tumor_and_normal_get_their_own_columns(tmp_path):
+    """Split reads are tumor (ec 0) and deletion reads normal (ec 1); each sample gets its own support."""
+    s = make_synthetic(tmp_path, two_samples=True)
+    tumor = _with_sample(s["reads"], "tumor", tmp_path / "tumor.bam")
+    normal = _with_sample(s["reads"], "normal", tmp_path / "normal.bam")
+    annotate.main(_argv(s, "--input", tumor, "--input", normal, "--output_vcf", str(s["out"])))
+    with pysam.VariantFile(str(s["out"])) as vcf:
+        assert list(vcf.header.samples) == ["tumor", "normal"]
+        records = list(vcf)
+    assert len(records) == 2
+    for r in records:
+        t, n = r.samples["tumor"], r.samples["normal"]
+        assert (t["ASSR"], n["ASSR"], r.info["ASSR"]) == (N_SPLIT, N_INDEL, N_SPLIT + N_INDEL)
+        assert (t["VF"], n["VF"], r.info["VF"]) == (N_SPLIT, N_INDEL, N_SPLIT + N_INDEL)
+        assert t["REF"] == n["REF"] == N_REF + N_INDEL
+        # the call QUAL is shared in proportion to the rematched read scores of each sample
+        assert t["QUAL"] == pytest.approx(r.qual * N_SPLIT / (N_SPLIT + N_INDEL), abs=0.01)
+        assert n["QUAL"] == pytest.approx(r.qual * N_INDEL / (N_SPLIT + N_INDEL), abs=0.01)

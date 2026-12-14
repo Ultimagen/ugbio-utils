@@ -4,7 +4,17 @@ Picks windows around linked calls of every link type (asm, bebeins, bpbeins, dsb
 from the R linked output, keeps the annotated records inside the windows (and whose mate is inside too), and moves
 them onto mini contigs made of the window sequences separated by N spacers.
 
-The R goldens: ``link_breakpoints.R --min_qual 300`` and ``convert_vcf_format.R`` on the result, in the gridss image.
+Header lines that record the producing commands (``##bcftools_*``, with run paths and sample ids) are dropped; the
+output is bgzipped as ``fixture.ann.vcf.gz``.
+
+The R goldens were written in the gridss image (``/opt/gridss``), then bgzipped::
+
+    Rscript /opt/gridss/link_breakpoints.R --input fixture.ann.vcf.gz --fulloutput r_linked.vcf \
+        --ref fixture_ref.fa --min_qual 300 --scriptdir /opt/gridss/
+    Rscript /opt/gridss/link_breakpoints.R --input fixture.ann.vcf.gz --fulloutput r_linked_default.vcf \
+        --ref fixture_ref.fa --scriptdir /opt/gridss/
+    Rscript /opt/gridss/convert_vcf_format.R --input_vcf r_linked.vcf.bgz --output_vcf r_converted.vcf \
+        --reference fixture_ref.fa
 
 usage: make_fixture.py <ann.vcf.gz> <R linked.vcf.bgz> <reference.fa> <outdir>
 """
@@ -110,6 +120,8 @@ for c in body:
     kept.append(c)
 lines = []
 for h in header:
+    if h.startswith("##bcftools_"):
+        continue
     if re.match(r"##contig=<ID=chr[^,]*_", h):  # alt/decoy contigs: not needed, keeps the fixture small
         continue
     m = re.match(r"##contig=<ID=([^,>]+),length=\d+(.*)$", h)
@@ -121,6 +133,8 @@ with open(out / "fixture.ann.vcf", "w") as f:
     f.write("\n".join(lines) + "\n")
     for c in kept:
         f.write("\t".join(c) + "\n")
+pysam.tabix_compress(str(out / "fixture.ann.vcf"), str(out / "fixture.ann.vcf.gz"), force=True)
+(out / "fixture.ann.vcf").unlink()
 with open(out / "fixture_ref.fa", "w") as f:
     for chrom, seq in mini.items():
         f.write(f">{chrom}\n")

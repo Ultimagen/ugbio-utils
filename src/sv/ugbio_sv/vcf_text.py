@@ -2,7 +2,7 @@
 
 sv_link and sv_convert replace R scripts whose output is read by other tools, so they must write what the R
 scripts write. Records are kept as text; only the values that the R scripts change are rebuilt. On writing,
-the rules of VariantAnnotation 1.x ``writeVcf`` are applied:
+the rules of VariantAnnotation 1.58 ``writeVcf`` are applied:
 
 - INFO keys come in the order of the header INFO lines; keys missing from the header are dropped.
 - An INFO key with no value is kept only for Flag fields; a numeric value ``.`` (NA) is dropped, a String ``.`` kept.

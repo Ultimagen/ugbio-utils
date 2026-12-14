@@ -1,7 +1,10 @@
 """vcf_text writes records as R VariantAnnotation writeVcf does.
 
-The ``o*.vcf`` files in ``resources/r_writevcf`` were written by R (gridss image, VariantAnnotation 1.x) with
-``writeVcf(readVcf("t*.vcf"), "o*.vcf")``; ``o4b.vcf`` with ``options(scipen=999)``.
+The expected files in ``resources/r_writevcf`` were written by R in the gridss image (VariantAnnotation 1.58):
+
+- ``o*.vcf`` (records) with ``writeVcf(readVcf("t*.vcf"), "o*.vcf")``; ``o4b.vcf`` with ``options(scipen=999)``;
+- ``oh*.vcf`` (headers) with ``writeVcf(readVcf("h*.vcf"), "oh*.vcf")``; ``oh5.vcf`` from ``h3.vcf`` after adding
+  an INFO line (N) and a FILTER line (Q) and setting ``fixed(header)$FILTER``, as link_breakpoints.R does.
 """
 
 from pathlib import Path
@@ -102,11 +105,6 @@ def test_info_order_override():
     header = _header("A:Integer", "B:Integer")
     rec = Record.parse("chr1\t1\ta\tA\tA.\t.\tPASS\tA=1;B=2")
     assert format_record(rec, header, info_order=["B", "A"]).split("\t")[7] == "B=2;A=1"
-
-
-def test_contigs_in_header_order():
-    header = Header.from_lines(["##contig=<ID=chr2,length=1>", "##contig=<ID=chrX,length=1>"], "#CHROM")
-    assert header.contigs == ["chr2", "chrX"]
 
 
 def _contig_header(samples: str = "") -> Header:
