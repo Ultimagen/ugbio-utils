@@ -87,7 +87,7 @@ def _genotype(af: str) -> str:
     return "1/1"
 
 
-def convert(header: Header, records: list[Record], reference: pysam.FastaFile | None) -> list[Record]:  # noqa: C901, PLR0912
+def convert(header: Header, records: list[Record], reference: pysam.FastaFile) -> list[Record]:  # noqa: C901, PLR0912
     """Convert records in place; returns the records to write."""
     bps = breakpoint_ranges(header, records)
     event = dict(zip((b.rec for b in bps), simple_event_type(bps), strict=True))
@@ -113,8 +113,6 @@ def convert(header: Header, records: list[Record], reference: pysam.FastaFile | 
             t, svlen[i], end[i] = "BND", None, None
         elif t == "DEL" and abs(svlen[i]) <= MAX_SHORT_DEL:
             length = abs(svlen[i])
-            if reference is None:
-                raise ValueError("--reference is needed for short deletions")
             seq = reference.fetch(rec.chrom, rec.pos - 1, rec.pos - 1 + length).upper()  # Biostrings DNAString
             rec.alt, rec.ref = rec.ref, seq
             end[i] = rec.pos + len(seq)
@@ -152,7 +150,7 @@ def run(args: argparse.Namespace) -> str:
     header, records = read_vcf(args.input_vcf)
     for key, number, typ, description in NEW_INFO:
         header.add_info(key, number, typ, description)
-    reference = pysam.FastaFile(args.reference) if args.reference else None
+    reference = pysam.FastaFile(args.reference)
     widths = {id(r): len(r.ref) for r in records}  # R sorts on the input ranges, not on the converted REF
     out = convert(header, records, reference)
     # INFO keys in header order, with SVTYPE (re-added by the R script) and the new keys at the end
@@ -168,7 +166,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     p = argparse.ArgumentParser(prog="sv_convert", description=__doc__.split("\n\n")[0])
     p.add_argument("--input_vcf", required=True, help="Linked (germline) or GRIPSS (somatic) VCF")
     p.add_argument("--output_vcf", required=True, help="Output VCF (.vcf.gz: bgzip-compressed, with a .tbi index)")
-    p.add_argument("--reference", default="", help="Reference FASTA (indexed); needed for short deletions")
+    p.add_argument("--reference", required=True, help="Reference FASTA (indexed): the deleted bases of short deletions")
     return p.parse_args(argv)
 
 
