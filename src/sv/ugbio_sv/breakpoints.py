@@ -1,7 +1,7 @@
 """Breakpoint ranges of a GRIDSS VCF, as StructuralVariantAnnotation 1.28 ``breakpointRanges`` builds them.
 
 Only the record forms sv_annotate, sv_link and GRIPSS write are supported: breakpoints in breakend notation
-(``A[chr1:100[``, paired through MATEID/PARID) and single breakends (``A.`` / ``.A``). Other structural records
+(``A[chr1:100[``, paired through MATEID) and single breakends (``A.`` / ``.A``). Other structural records
 (symbolic alleles, simple indels) raise, so a silent difference from R is not possible.
 """
 
@@ -79,9 +79,7 @@ def breakpoint_ranges(header: Header, records: list[Record], *, unpartnered: boo
         if bracket:
             pre, post = _BND.match(rec.alt).group(1, 5)
             strand = "-" if pre == "" else "+"
-            partner = rec.info_str("PARID") if header.has_info("PARID") else None
-            if partner is None and header.has_info("MATEID"):
-                partner = rec.info_str("MATEID")
+            partner = rec.info_str("MATEID") if header.has_info("MATEID") else None
             ins_seq = pre[1:] + post[:-1]  # R takes the REF length as elementNROWS of a character vector, which is 1
         else:
             strand = "-" if rec.alt.startswith(".") else "+"

@@ -43,7 +43,6 @@ from ugbio_sv.geometry import (
     Breakpoint,
     aligned_blocks,
     end_clip,
-    java_string_hash,
     parse_cigar,
     read_length_with_hard_clips,
     ref_length,
@@ -334,11 +333,19 @@ def read_assembly_evidence(
 
 
 # ---------------------------------------------------------------------------------------------- allocation
+def _java_string_hash(s: str) -> int:
+    """java.lang.String.hashCode() as an unsigned 32-bit int."""
+    h = 0
+    for ch in s:
+        h = (31 * h + ord(ch)) & 0xFFFFFFFF
+    return h
+
+
 def allocate_to_high_breakend(ev: Evidence) -> bool:
     flip = ev.supplementary
     if ev.kind == "IC":
         flip ^= ev.indel_is_high
-    allocate_low = (bin(java_string_hash(ev.read_name) & 0xFFFFFFFF).count("1") & 1) == 1
+    allocate_low = bin(_java_string_hash(ev.read_name)).count("1") % 2 == 1
     return allocate_low ^ flip
 
 

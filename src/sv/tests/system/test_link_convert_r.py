@@ -25,10 +25,21 @@ RES = Path(__file__).parent.parent / "resources" / "sv_link_fixture"
 GRIPSS = Path(__file__).parent.parent / "resources" / "sv_convert_gripss_fixture"
 
 
+# FILTER lines link_breakpoints.R declares but never writes on the germline path; sv_link leaves them out
+R_ONLY_FILTERS = re.compile(
+    r"##FILTER=<ID=(PON|homlen|ihomlen|largeNoRP|smallNoSR|small\.del\.ligation\.fp|small\.inv\.hom\.fp|"
+    r"small\.replacement\.fp|normalSupport|SRNormalSupport|normalCoverage|NoAssembledRP|minRead|noAssembly),"
+)
+
+
 def _lines(path: Path) -> tuple[list[str], list[str]]:
     with gzip.open(path, "rt") as handle:
         lines = [line.rstrip("\n") for line in handle]
-    header = [line for line in lines if line.startswith("#") and not line.startswith("##fileDate")]
+    header = [
+        line
+        for line in lines
+        if line.startswith("#") and not line.startswith("##fileDate") and not R_ONLY_FILTERS.match(line)
+    ]
     return header, [line for line in lines if not line.startswith("#")]
 
 

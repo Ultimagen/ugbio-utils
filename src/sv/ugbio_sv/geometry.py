@@ -16,8 +16,7 @@ BWD = "b"
 
 # pysam CIGAR operation codes
 M, INS, DEL, REF_SKIP, SOFT, HARD, PAD, EQUAL, DIFF = range(9)
-CIGAR_CHARS = "MIDNSHP=X"
-_CIGAR_OP = {c: i for i, c in enumerate(CIGAR_CHARS)}
+_CIGAR_OP = {c: i for i, c in enumerate("MIDNSHP=X")}
 _CIGAR_ELEMENT = re.compile(r"(\d+)([MIDNSHP=X])")
 _CONSUMES_READ = {M, INS, SOFT, EQUAL, DIFF}
 _CONSUMES_REF = {M, DEL, REF_SKIP, EQUAL, DIFF}
@@ -181,8 +180,6 @@ class Breakpoint:
         return Breakpoint(self.local.expand(by), self.remote.expand(by))
 
     def adjust_position(self, into_anchor: int, away_from_anchor: int, *, adjust_nominal: bool) -> Breakpoint:
-        if into_anchor == 0 and away_from_anchor == 0:
-            return self
         return Breakpoint(
             self.local.adjust_position(into_anchor, away_from_anchor, adjust_nominal=adjust_nominal),
             self.remote.adjust_position(away_from_anchor, into_anchor, adjust_nominal=adjust_nominal),
@@ -192,22 +189,12 @@ class Breakpoint:
         return Breakpoint(self.local.clipped(local_length), self.remote.clipped(remote_length))
 
     def is_high(self) -> bool:
-        a, b = self.local, self.remote
-        if a.tid != b.tid:
-            return a.tid > b.tid
-        if a.start != b.start:
-            return a.start > b.start
-        if a.end != b.end:
-            return a.end > b.end
-        return a.nominal > b.nominal
+        """The local breakend sorts after the remote one (contig, start, end, nominal)."""
+        return self.local.sort_key() > self.remote.sort_key()
 
     def is_low(self) -> bool:
-        a, b = self.local, self.remote
-        if a.tid != b.tid:
-            return a.tid < b.tid
-        if a.start != b.start:
-            return a.start < b.start
-        return a.end < b.end
+        """The local breakend sorts before the remote one (contig, start, end)."""
+        return self.local.sort_key()[:3] < self.remote.sort_key()[:3]
 
     def event_size(self) -> int | None:
         """GRIDSS BreakpointSummary.getEventSize: from the confidence interval starts, without inserted bases; also
@@ -237,19 +224,14 @@ class Breakpoint:
             size = 0
         return size
 
-    def could_be_deletion_of_size(self, min_size: int, max_size: int) -> bool:
-        a, b = self.local, self.remote
+    def could_be_reference_allele(self, *, is_precise: bool) -> bool:
+        """A deletion of size 0 fits the breakpoint (its nominal positions when precise)."""
+        bp = self.nominal_position() if is_precise else self
+        a, b = bp.local, bp.remote
         if a.tid != b.tid or a.direction == b.direction:
             return False
         fwd, bwd = (a, b) if a.direction == FWD else (b, a)
-        bp_min = bwd.start - fwd.end - 1
-        bp_max = bwd.end - fwd.start - 1
-        return bp_min <= max_size and min_size <= bp_max
-
-    def could_be_reference_allele(self, *, is_precise: bool) -> bool:
-        if not is_precise:
-            return self.could_be_deletion_of_size(0, 0)
-        return Breakpoint(self.local.nominal_position(), self.remote.nominal_position()).could_be_deletion_of_size(0, 0)
+        return bwd.start - fwd.end - 1 <= 0 <= bwd.end - fwd.start - 1
 
     def centre_aligned(self) -> Breakpoint:
         a, b = self.local, self.remote
@@ -284,11 +266,3 @@ _COMPLEMENT = str.maketrans("ACGTNacgtn", "TGCANtgcan")
 
 def reverse_complement(seq: str) -> str:
     return seq.translate(_COMPLEMENT)[::-1]
-
-
-def java_string_hash(s: str) -> int:
-    """java.lang.String.hashCode() as a signed 32-bit int."""
-    h = 0
-    for ch in s:
-        h = (31 * h + ord(ch)) & 0xFFFFFFFF
-    return h - (1 << 32) if h & 0x80000000 else h

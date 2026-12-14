@@ -4,7 +4,7 @@ Port of ``link_breakpoints.R --fulloutput`` and the parts of libgridss.R it runs
 (no panel of normals, no somatic filters). Steps, in the order of the R script:
 
 1. drop breakpoints whose mate is missing; centre each breakpoint in its confidence interval (``align_breakpoints``);
-2. allele fraction (TAF) and breakend / breakpoint filters (af, imprecise, NO_ASSEMBLY, NoAssembledRP, LongPolyC,
+2. allele fraction (TAF) and breakend / breakpoint filters (af, imprecise, LongPolyC,
    strand_bias, cohortMinSize);
 3. links: shared assembly (``asm``), insertion from two single breakends (``bebeins``) or a breakpoint and a single
    breakend (``bpbeins``), simple inversion (``inv``), double strand break (``dsb``) and equivalent calls (``eqv``);
@@ -65,25 +65,11 @@ NEW_INFO = (
     ("LOCAL_LINKED_BY", ".", "String", "Breakend linking information"),
     ("REMOTE_LINKED_BY", ".", "String", "Partner breakend linking information"),
 )
-NEW_FILTERS = (
-    ("PON", "Found in panel of normals"),
+NEW_FILTERS = (  # the filters this germline port writes (R declares its somatic and read support filters too)
     ("imprecise", "Imprecise variant"),
     ("strand_bias", "Short event with excessive strand bias in split reads/soft clipped reads overlapping breakpoint"),
-    ("homlen", "Breakpoint homology length too long (gridss.max_homology_length)"),
-    ("ihomlen", "Inexact breakpoint homology length too long (gridss.max_inexact_homology_length)"),
-    ("largeNoRP", "Large event not supported by any read pairs either directly or via assembly"),
-    ("smallNoSR", "Short event not supported by any split reads either directly or via assembly"),
-    ("small.del.ligation.fp", "Short deletion that appears to be a ligation artefact"),
-    ("small.inv.hom.fp", "Short inversion with significant sequence homology"),
-    ("small.replacement.fp", "Deletion with insertion of the same length that is not a simple inversion."),
-    ("normalSupport", "Too many supporting reads from the normal sample(s) (gridss.allowable_normal_contamination)"),
-    ("SRNormalSupport", "Short event with split reads support in the normal sample"),
-    ("normalCoverage", "Insufficient normal coverage to determine somatic status (gridss.min_normal_depth)"),
     ("af", "Variant allele fraction too low (gridss.min_af)"),
-    ("NoAssembledRP", "Single breakend with no assembled read pairs"),
     ("LongPolyC", "Single breakend containing long polyC or polyG run. Likely to be an NovaSeq artefact."),
-    ("minRead", "Too few reads directly support the variant (gridss.min_direct_read_support)"),
-    ("noAssembly", "no assembly support"),
     ("cohortMinSize", "Variant is smaller than the minimum event size considered for this cohort"),
     ("qual", "Variant quality score"),
 )
@@ -203,11 +189,6 @@ class Linker:
         self.header = header
         self.reference = reference
         self.min_qual = min_qual
-        for rec in records:  # R's flatten_mateid check never fires (any(...) > 1); sv_annotate writes one MATEID
-            if len(rec.info_values("MATEID")) > 1:
-                raise ValueError("Multiple MATEID for a single record not supported.")
-        if header.has_info("PARID") and not header.has_info("MATEID"):
-            raise NotImplementedError("PARID without MATEID (GRIDSS before 2.8.0) is not supported")
         names = {r.id for r in records}
         # hard filter unpaired breakpoints
         self.records = [r for r in records if r.mate_id is None or r.mate_id in names]
@@ -233,26 +214,23 @@ class Linker:
         ref_names = set(self.reference.references) if self.reference is not None else set()
         for rec in self.records:
             lo, hi = rec.info_int("CIPOS", 0), rec.info_int("CIPOS", 1)
+            opposite = _orientation(rec.alt) in ("--", "++")
             if lo is None or hi is None:
                 adjust = None
             else:
                 target = lo + (hi - lo) / 2.0
-                mate = rec.mate_id
-                is_higher = mate is not None and rec.id < mate
-                opposite = _orientation(rec.alt) in ("--", "++")
+                is_higher = rec.mate_id is not None and rec.id < rec.mate_id
                 adjust = math.ceil(target) if is_higher and opposite else math.floor(target)
-            is_bp = "[" in rec.alt or "]" in rec.alt
-            if is_bp and adjust:
+            if adjust and ("[" in rec.alt or "]" in rec.alt):
                 m = _PARTNER_ALT.match(rec.alt)
                 if m is None:
                     raise ValueError(f"{rec.id}: cannot parse ALT {rec.alt}")
                 pre, chrom, pos, bracket, post = m.groups()
-                partner_pos = int(pos) + (-adjust if _orientation(rec.alt) in ("--", "++") else adjust)
+                partner_pos = int(pos) + (-adjust if opposite else adjust)
                 rec.alt = "N" * len(pre) + bracket + chrom + ":" + str(partner_pos) + bracket + "N" * len(post)
                 rec.pos += adjust
-            for key in ("CIPOS", "CIEND", "IHOMPOS"):
-                if key == "CIPOS" or self.header.has_info(key):
-                    _shift_info(rec, key, adjust)
+            for key in ("CIPOS", "IHOMPOS"):
+                _shift_info(rec, key, adjust)
             rec.info.pop("CIRPOS", None)
             if self.reference is not None and rec.chrom in ref_names:
                 rec.ref = self.reference.fetch(rec.chrom, rec.pos - 1, rec.pos).upper()
@@ -278,10 +256,6 @@ class Linker:
                 f += ";af"
             if rec.info_flag("IMPRECISE"):
                 f += ";imprecise"
-            if "NO_ASSEMBLY" in rec.filter:
-                f += ";NO_ASSEMBLY"
-            if rec.info_int("BASRP") == 0:
-                f += ";NoAssembledRP"
             if "C" * 16 in b.ins_seq or "G" * 16 in b.ins_seq:
                 f += ";LongPolyC"
             if len(b.ins_seq) < MIN_EVENT_SIZE:
@@ -545,9 +519,7 @@ class Linker:
             if not self.passes_final_filters(rec, include_existing=False) and rec.id not in rescue:
                 self._add_filter(rec.id, "qual")
         for rec in records:
-            f = self.filters[rec.id].replace("NoAssembledRP", "")
-            f = re.sub(";{2,}", ";", f)
-            f = re.sub("^;|;$", "", f)
+            f = self.filters[rec.id].strip(";")
             rec.filter = "PASS" if f == "" else f
         self._join_linked_breakends(records, local)
         self._insertion_qual_and_filters(records, events)
