@@ -24,6 +24,7 @@ from __future__ import annotations
 
 import argparse
 import bisect
+import functools
 import logging
 import os
 import sys
@@ -56,7 +57,6 @@ logger = logging.getLogger("sv_annotate")
 
 READ_WINDOW_PAD = 50
 TWO_BASE_BREAK_WIDTH = 2
-_SW_MATRIX_CACHE: dict[str, object] = {}
 
 
 # ---------------------------------------------------------------------------------------------- intervals
@@ -471,14 +471,9 @@ class CallBuilder:
         n, bp = self.n, call.is_breakpoint
         ann = Annotation(call, n)
         info, fmt = ann.info, ann.fmt
-        if bp:
-            a_s, ras, cas = _split_breakpoint_assemblies(call.support)
-            assemblies = a_s + ras + cas
-            prorata = [sum(q) for q in zip(*(self._prorata(x, overlap) for x in (a_s, ras, cas)), strict=True)]
-        else:
-            a_s, ras, cas = [], [], []
-            assemblies = list(call.support)
-            prorata = self._prorata(assemblies, overlap)
+        a_s, ras, cas = _split_breakpoint_assemblies(call.support) if bp else ([], [], [])
+        assemblies = a_s + ras + cas if bp else list(call.support)
+        prorata = self._prorata(assemblies, overlap)
 
         # quality
         ann.qual = sum(e.qual for e in assemblies)
@@ -509,7 +504,7 @@ class CallBuilder:
         self._update_position(ann, call, assemblies)
 
         blocks: list[tuple[int, int]] = []  # aligned blocks of supplementary breakpoint assemblies only (GRIDSS)
-        for e in a_s + ras + cas:
+        for e in assemblies if bp else []:
             if e.supplementary:
                 blocks.extend(aligned_blocks(e.record_pos, list(e.record_cigar)))
         loc = ann.cigar_bs.local if isinstance(ann.cigar_bs, Breakpoint) else ann.cigar_bs
@@ -521,29 +516,22 @@ class CallBuilder:
     def _add_read_counts(self, ann: Annotation, assemblies: list[Evidence], overlap: int) -> None:
         """Reads (ASSR / BASSR) and read pairs (ASRP / BASRP) rematched to the assemblies, per sample and in total."""
         reads_key, pairs_key = ("ASSR", "ASRP") if ann.call.is_breakpoint else ("BASSR", "BASRP")
-        totals = dict.fromkeys(("ASSR", "ASRP", "BASSR", "BASRP"), 0)
-        for i in range(self.n):
-            counts = dict.fromkeys(totals, 0)
+        for i, f in enumerate(ann.fmt):
+            f.update(ASSR=0, ASRP=0, BASSR=0, BASRP=0)
             for e in assemblies:
                 rp, _, s, _ = e.assembly.counts_at(e.contig_offset, overlap, i)
-                counts[reads_key] += s
-                counts[pairs_key] += rp
-            ann.fmt[i].update(counts)
-            for key, value in counts.items():
-                totals[key] += value
-        ann.info.update(totals)
+                f[reads_key] += s
+                f[pairs_key] += rp
+        for key in ("ASSR", "ASRP", "BASSR", "BASRP"):
+            ann.info[key] = sum(f[key] for f in ann.fmt)
 
     def _add_fragment_counts(self, ann: Annotation, assemblies: list[Evidence], overlap: int) -> None:
         """Distinct supporting fragments (VF for breakpoints, BVF for breakends), per sample and in total."""
         bp = ann.call.is_breakpoint
-        total = 0
-        for i in range(self.n):
-            frags = set()
-            for e in assemblies:
-                frags |= e.fragments(i, overlap)
-            ann.fmt[i]["VF"], ann.fmt[i]["BVF"] = (len(frags), 0) if bp else (0, len(frags))
-            total += len(frags)
-        ann.info["VF"], ann.info["BVF"] = (total, 0) if bp else (0, total)
+        for i, f in enumerate(ann.fmt):
+            n_frags = len(set().union(*(e.fragments(i, overlap) for e in assemblies)))
+            f["VF"], f["BVF"] = (n_frags, 0) if bp else (0, n_frags)
+        ann.info["VF"], ann.info["BVF"] = (sum(f["VF"] for f in ann.fmt), sum(f["BVF"] for f in ann.fmt))
 
     def _prorata(self, assemblies: list[Evidence], overlap: int) -> list[float]:
         """Per-sample share of the assembly quality, in proportion to the sample's rematched read quality."""
@@ -563,7 +551,6 @@ class CallBuilder:
             if best is not None:
                 ann.bs = ann.cigar_bs = best.bs
                 ann.untemplated = best.breakend_seq
-                ann.imprecise = False
                 ann.homology = ""
             else:
                 ann.imprecise = True
@@ -590,34 +577,26 @@ class CallBuilder:
         ann.bs, ann.untemplated, ann.homology, exact = np_
         ann.imprecise = not exact
 
-    def share_mate_support(self, annotations: list[Annotation]) -> int:
+    def share_mate_support(self, annotations: list[Annotation]) -> None:
         """Give both breakends of each breakpoint, per sample, the stronger assembly support of the two sides.
 
         A breakpoint is one event, but its assemblies are often anchored on one side only. GRIDSS covers the other
         side with split reads; with assembly-only support that side would get QUAL 0 and fail, and GRIPSS drops the
         whole breakpoint. Each sample takes the side with its higher FORMAT QUAL (the tumor may be assembled on one
         side and the normal on the other); INFO totals are summed again and QUAL is at least the stronger side's.
-        Both breakends of an event are owned by the same chunk, so their mates are in the list. Returns the number
-        of breakends changed.
+        Both breakends of an event are owned by the same chunk, so their mates are in the list.
         """
         by_id = {a.call.id: a for a in annotations if a.call.is_breakpoint}
-        changed = 0
-        done: set[str] = set()
         for a in by_id.values():
             b = by_id.get(a.call.mate_id)
-            if b is None or a.call.id in done:
+            if b is None or a.call.id > b.call.id:  # each pair once
                 continue
-            done.update((a.call.id, b.call.id))
             shared = []
             for fa, fb in zip(a.fmt, b.fmt, strict=True):
                 stronger = fb if (fb["QUAL"], b.qual) > (fa["QUAL"], a.qual) else fa
                 shared.append({key: stronger[key] for key in MATE_SHARED_FORMAT})
             qual = max(a.qual, b.qual, sum(s["QUAL"] for s in shared))
             for ann in (a, b):
-                if ann.qual == qual and all(
-                    f[key] == s[key] for f, s in zip(ann.fmt, shared, strict=True) for key in MATE_SHARED_FORMAT
-                ):
-                    continue
                 ann.qual = qual
                 for f, s in zip(ann.fmt, shared, strict=True):
                     f.update(s)
@@ -625,34 +604,22 @@ class CallBuilder:
                     ann.info[key] = sum(f[key] for f in ann.fmt)
                 ann.filters.clear()
                 self._filters(ann, ann.call)
-                changed += 1
-        return changed
 
     def _filters(self, ann: Annotation, call: Call) -> None:
         """GRIDSS filters reachable with the Ultima configuration (NO_ASSEMBLY and the bias filters are off)."""
-        cfg = self.config
-        info = ann.info
-        f = ann.filters
-        if call.is_breakpoint:
-            bp = ann.bs
-            size = call_event_size(bp, ann.untemplated)
+        cfg, f, bp = self.config, ann.filters, call.is_breakpoint
+        if bp:
+            size = call_event_size(ann.bs, ann.untemplated)
             if size is not None and size < cfg.min_size:
                 f.append("SMALL_EVENT")
-            if bp.could_be_reference_allele(is_precise=not ann.imprecise) and not ann.untemplated:
+            if ann.bs.could_be_reference_allele(is_precise=not ann.imprecise) and not ann.untemplated:
                 f.append("REF")
-            if ann.qual < cfg.min_score:
-                f.append("INSUFFICIENT_SUPPORT")
-            if info["VF"] < cfg.min_reads:
-                f.append("SINGLE_SUPPORT")
-            if ann.qual < cfg.breakpoint_low_quality:
-                f.append("LOW_QUAL")
-        else:
-            if ann.qual < cfg.min_score:
-                f.append("INSUFFICIENT_SUPPORT")
-            if info["BVF"] < cfg.min_reads:
-                f.append("SINGLE_SUPPORT")
-            if ann.qual < cfg.breakend_low_quality:
-                f.append("LOW_QUAL")
+        if ann.qual < cfg.min_score:
+            f.append("INSUFFICIENT_SUPPORT")
+        if ann.info["VF" if bp else "BVF"] < cfg.min_reads:
+            f.append("SINGLE_SUPPORT")
+        if ann.qual < (cfg.breakpoint_low_quality if bp else cfg.breakend_low_quality):
+            f.append("LOW_QUAL")
 
 
 # ---------------------------------------------------------------------------------------------- post annotation
@@ -689,11 +656,10 @@ def _anchor_sequence(ref: ReferenceCache, be: Breakend, length: int) -> str:
     return seq
 
 
+@functools.cache
 def _sw_matrix():
-    matrix = _SW_MATRIX_CACHE.get("matrix")
-    if matrix is None:
-        matrix = _SW_MATRIX_CACHE["matrix"] = parasail.matrix_create("ACGTN", 1, -4)
-    return matrix
+    """GRIDSS Smith-Waterman scoring for the inexact homology: match +1, mismatch -4."""
+    return parasail.matrix_create("ACGTN", 1, -4)
 
 
 def inexact_homology(ref: ReferenceCache, bp: Breakpoint, inserted: str, config: Config) -> tuple[int, int]:
@@ -949,7 +915,7 @@ def run(args: argparse.Namespace) -> None:  # noqa: C901, PLR0912, PLR0915
         annotations.append(ann)
     for scan in scans:
         scan.close()
-    logger.info("%d breakends took support from their mate", builder.share_mate_support(annotations))
+    builder.share_mate_support(annotations)
     for ann in annotations:
         annotate_allele_fraction(ann, rp_threshold)
 
