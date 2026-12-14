@@ -2349,8 +2349,10 @@ def _bcftools_awk_stdout(
     """
     bcftools_cmd = [bcftools, "query", "-s", sample_name, "-f", fmt_str, vcf_path]
     if region:
-        bcftools_cmd.insert(2, "-r")
-        bcftools_cmd.insert(3, region)
+        # --regions-overlap 0: a record belongs to the window containing its POS. The default (1, record overlap)
+        # would also emit a multi-base deletion spanning a window boundary from the NEXT window, duplicating it
+        # when the parts are concatenated. Identical for 1-bp records (SNVs), whose span is just POS.
+        bcftools_cmd[2:2] = ["-r", region, "--regions-overlap", "0"]
 
     awk_cmd = [
         "awk",
