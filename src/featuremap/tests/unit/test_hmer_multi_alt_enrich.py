@@ -114,3 +114,12 @@ def test_sample_weight_conditions_on_flag(tmp_path, pool_flags):
     w_multi = o.filter(HM & pl.col(HMER_MULTI_ALT_COL))[SAMPLE_WEIGHT_COL].mean()
     w_single = o.filter(HM & ~pl.col(HMER_MULTI_ALT_COL))[SAMPLE_WEIGHT_COL].mean()
     assert w_multi < w_single  # over-represented multi-ALT rows get the smaller importance weight
+
+
+def test_null_cs_hmer_rows_not_flagged_multi_alt():
+    """Null-CS hmer rows of one variant are unrelated reads, not a multi-ALT molecule."""
+    rows = [_row(f"x{k}", 500, None, "del", "hmer", "CAA", "CA") for k in range(2)]
+    rows[1]["po"] = "F2R1"
+    rows += [_row(f"y{k}", 600, "mol_y", "del", "hmer", "CAA", "CA") for k in range(2)]
+    flags = _add_hmer_multi_alt_column(pl.DataFrame(rows))[HMER_MULTI_ALT_COL].to_list()
+    assert flags == [False, False, True, True]

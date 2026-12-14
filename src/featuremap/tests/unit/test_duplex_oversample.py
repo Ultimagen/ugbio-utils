@@ -311,3 +311,21 @@ def test_valid_priority_tiers_accepted(tmp_path):
         files, out, downsample_reads=10, downsample_seed=1, duplex_oversample_priority=list(DUPLEX_PRIORITY_FP)
     )
     assert pl.read_parquet(out).height == 10
+
+
+def test_null_cs_rows_are_not_one_molecule():
+    """Two null-CS reads of the same variant with opposite po are unrelated reads, not a duplex molecule; a real
+    CS with the same two reads still is."""
+    rows = [
+        _row("chr1", 100, "C", "T", None, 2, 0, po="F1R2"),
+        _row("chr1", 100, "C", "T", None, 0, 2, po="F2R1"),
+        _row("chr1", 200, "C", "T", "cs_dup", 2, 0, po="F1R2"),
+        _row("chr1", 200, "C", "T", "cs_dup", 0, 2, po="F2R1"),
+    ]
+    out = _add_duplex_group_column(pl.DataFrame(rows))
+    assert out[DUPLEX_GROUP_COL].to_list() == [
+        DUPLEX_GROUP_SSC,
+        DUPLEX_GROUP_SSC,
+        DUPLEX_GROUP_DUPLEX,
+        DUPLEX_GROUP_DUPLEX,
+    ]

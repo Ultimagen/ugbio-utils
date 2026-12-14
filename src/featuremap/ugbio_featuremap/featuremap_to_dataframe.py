@@ -884,8 +884,11 @@ def _add_duplex_group_column(frame: pl.DataFrame) -> pl.DataFrame:
         c for c in (COL_CHROM, COL_POS, "REF", "ALT", COL_X_IC, "X_IL", "X_INDEL_SEQ", COL_CS) if c in frame.columns
     ]
     if COL_CS in frame.columns and mol_keys:
-        has_f = pl.col("_is_fwd").any().over(mol_keys)
-        has_r = pl.col("_is_rev").any().over(mol_keys)
+        # A null CS is not a molecule id: polars would window all null-CS rows of a variant together and call
+        # unrelated reads with opposite po "duplex". Such rows keep their own per-row observation.
+        has_cs = pl.col(COL_CS).is_not_null()
+        has_f = pl.when(has_cs).then(pl.col("_is_fwd").any().over(mol_keys)).otherwise(pl.col("_is_fwd"))
+        has_r = pl.when(has_cs).then(pl.col("_is_rev").any().over(mol_keys)).otherwise(pl.col("_is_rev"))
     else:  # no molecule key available -> classify each row on its own observation
         has_f, has_r = pl.col("_is_fwd"), pl.col("_is_rev")
     frame = frame.with_columns(
@@ -928,10 +931,15 @@ def _is_hmer_indel_expr(columns: list[str]) -> pl.Expr:
 
 def _add_hmer_multi_alt_column(frame: pl.DataFrame) -> pl.DataFrame:
     """Flag hmer-indel rows whose CS molecule has >= 2 rows carrying the same variant (per part: molecules never
-    span regions). Without CS no molecule is known, so nothing is flagged."""
+    span regions). Without CS (column absent, or a null CS on the row) no molecule is known, so the row is not
+    flagged: null-CS rows of one variant are unrelated reads, not one multi-read molecule."""
     keys = _molecule_variant_keys(frame.columns)
     is_hmer = _is_hmer_indel_expr(frame.columns)
-    flag = (is_hmer & (pl.len().over(keys) >= 2)) if keys else pl.lit(value=False)  # noqa: PLR2004
+    flag = (
+        (is_hmer & pl.col(COL_CS).is_not_null() & (pl.len().over(keys) >= 2))  # noqa: PLR2004
+        if keys
+        else pl.lit(value=False)
+    )
     return frame.with_columns(flag.fill_null(value=False).alias(HMER_MULTI_ALT_COL))
 
 
