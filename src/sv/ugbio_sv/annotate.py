@@ -211,86 +211,70 @@ def fragment_size(read: pysam.AlignedSegment) -> int:
     return r2end - (read.reference_start + 1 - start_clip(cigar)) + 1
 
 
-class _CoverageBuilder:
-    """Accumulates read and concordant-pair intervals for REF / REFPAIR over one window."""
+class SampleCoverage:
+    """REF / REFPAIR coverage of one sample file over the call windows: per window the sorted starts and ends of the
+    reads, and of the gaps between the mates of the concordant pairs."""
 
-    __slots__ = ("concordance", "pends", "pstarts", "rends", "rstarts")
-
-    def __init__(self, concordance: PairConcordance | None = None):
-        self.concordance = concordance
-        self.rstarts: list[int] = []
-        self.rends: list[int] = []
-        self.pstarts: list[int] = []
-        self.pends: list[int] = []
-
-    def add(self, read: pysam.AlignedSegment) -> None:
-        # every mapped non-duplicate record counts, secondary and supplementary too (as in GRIDSS)
-        rs, re_ = read.reference_start + 1, read.reference_end
-        self.rstarts.append(rs)
-        self.rends.append(re_)  # read supports no break after p when rs <= p < re_
-        if (
-            read.is_paired
-            and not read.mate_is_unmapped
-            and read.next_reference_id == read.reference_id
-            and re_ < read.next_reference_start + 1
-            and (rs < read.next_reference_start + 1 or (rs == read.next_reference_start + 1 and read.is_read1))
-            and self._concordant(read)
-        ):
-            self.pstarts.append(re_)
-            self.pends.append(read.next_reference_start + 1)
-
-    def _concordant(self, read: pysam.AlignedSegment) -> bool:
-        if self.concordance is None:
-            return True
-        return self.concordance.is_concordant(read)
-
-    def window(self, tid: int, start: int, end: int) -> tuple:
-        def arr(x):
-            return np.sort(np.asarray(x, dtype=np.int64))
-
-        return (tid, start, end, arr(self.rstarts), arr(self.rends), arr(self.pstarts), arr(self.pends))
-
-
-class SampleScan:
-    """Evidence (assembly file) or reference coverage (sample file) collected over the call windows."""
-
-    def __init__(
+    def __init__(  # noqa: PLR0913
         self,
         path: str,
         reference: str,
         names: list[str],
+        windows: IntervalSet,
         *,
+        category: int,
+        threads: int,
         filter_duplicates: bool = True,
         concordance: PairConcordance | None = None,
-        pad: int = 0,
     ):
-        self.evidence: dict[str, Evidence] = {}
-        # per window: (tid, start, end, read starts, read ends, pair starts, pair ends)
-        self.coverage: list[tuple[int, int, int, np.ndarray, np.ndarray, np.ndarray, np.ndarray]] = []
+        self.category = category  # sample column
         self._path, self._reference, self._names = path, reference, names
         self._filter_duplicates = filter_duplicates
         self._concordance = concordance
-        self._pad = pad
+        self._pad = concordance.max_concordant_fragment_size if concordance is not None else 0
         self._bam: pysam.AlignmentFile | None = None
-        self.category = 0  # sample column
+        # per window: (tid, start, end, read starts, read ends, pair starts, pair ends)
+        self.coverage: list[tuple[int, int, int, np.ndarray, np.ndarray, np.ndarray, np.ndarray]] = []
+        with pysam.AlignmentFile(path, reference_filename=reference, threads=threads) as bam:
+            check_contig_order(path, bam.references, names)
+            for tid, intervals in windows.items():
+                for start, end in intervals:
+                    self.coverage.append(self._window(bam, tid, start, end, start - 1))
+
+    def _window(self, bam: pysam.AlignmentFile, tid: int, first: int, last: int, fetch_start: int) -> tuple:
+        rstarts, rends, pstarts, pends = [], [], [], []
+        for read in bam.fetch(self._names[tid], fetch_start, last):
+            if read.is_unmapped or (self._filter_duplicates and read.is_duplicate):
+                continue
+            # every mapped non-duplicate record counts, secondary and supplementary too (as in GRIDSS)
+            rs, re_ = read.reference_start + 1, read.reference_end
+            rstarts.append(rs)
+            rends.append(re_)  # the read supports no break after p when rs <= p < re_
+            mate = read.next_reference_start + 1
+            if (
+                read.is_paired
+                and not read.mate_is_unmapped
+                and read.next_reference_id == read.reference_id
+                and re_ < mate
+                and (rs < mate or (rs == mate and read.is_read1))
+                and (self._concordance is None or self._concordance.is_concordant(read))
+            ):
+                pstarts.append(re_)
+                pends.append(mate)
+
+        def arr(x):
+            return np.sort(np.asarray(x, dtype=np.int64))
+
+        return (tid, first, last, arr(rstarts), arr(rends), arr(pstarts), arr(pends))
 
     def _find_window(self, tid: int, first: int, last: int):
         for w in self.coverage:
             if w[0] == tid and w[1] <= first and last <= w[2]:
                 return w
-        return None
-
-    def _fetch_window(self, tid: int, first: int, last: int):
-        """Coverage for a span outside the scanned windows (e.g. a call whose CI grew after the position update)."""
-        if self._bam is None:
+        if self._bam is None:  # a span outside the windows (e.g. a call whose CI grew after the position update)
             self._bam = pysam.AlignmentFile(self._path, reference_filename=self._reference)
-        cov = _CoverageBuilder(self._concordance)
         # pairs spanning the window start up to a fragment before it
-        for read in self._bam.fetch(self._names[tid], max(0, first - 1 - self._pad), last):
-            if read.is_unmapped or (self._filter_duplicates and read.is_duplicate):
-                continue
-            cov.add(read)
-        w = cov.window(tid, first, last)
+        w = self._window(self._bam, tid, first, last, max(0, first - 1 - self._pad))
         self.coverage.append(w)
         return w
 
@@ -298,9 +282,7 @@ class SampleScan:
         """min over positions of (reads spanning p..p+1, concordant pairs spanning p)."""
         if len(positions) == 0:
             return 0, 0
-        first, last = positions.start, positions.stop - 1
-        win = self._find_window(tid, first, last) or self._fetch_window(tid, first, last)
-        _, _, _, starts, ends, pstarts, pends = win
+        _, _, _, starts, ends, pstarts, pends = self._find_window(tid, positions.start, positions.stop - 1)
         p = np.fromiter(positions, dtype=np.int64)
         reads = np.searchsorted(starts, p, side="right") - np.searchsorted(ends, p, side="right")
         if len(pstarts):
@@ -340,46 +322,21 @@ def is_paired_end(path: str, reference: str, n_records: int = 10000) -> bool:
         return any(read.is_paired for read in itertools.islice(bam.fetch(until_eof=True), n_records))
 
 
-def scan_file(  # noqa: PLR0913
-    path: str,
-    reference: str,
-    windows: IntervalSet,
-    names: list[str],
-    *,
-    factory: EvidenceFactory | None = None,
-    concordance: PairConcordance | None = None,
-    collect_coverage: bool,
-    threads: int,
-    filter_duplicates: bool = True,
-) -> SampleScan:
-    """One pass over ``path`` in ``windows``: assembly evidence (with ``factory``) and/or coverage."""
-    pad = concordance.max_concordant_fragment_size if concordance is not None else 0
-    scan = SampleScan(
-        path,
-        reference,
-        names,
-        filter_duplicates=filter_duplicates,
-        concordance=concordance,
-        pad=pad,
-    )
+def read_assembly_evidence(
+    path: str, reference: str, windows: IntervalSet, names: list[str], factory: EvidenceFactory, threads: int
+) -> list[Evidence]:
+    """The evidence of the assembly contigs in ``windows`` (each once, in file order)."""
+    evidence: dict[str, Evidence] = {}
     with pysam.AlignmentFile(path, reference_filename=reference, threads=threads) as bam:
         check_contig_order(path, bam.references, names)
         for tid, intervals in windows.items():
-            chrom = names[tid]
             for start, end in intervals:
-                cov = _CoverageBuilder(concordance)
-                for read in bam.fetch(chrom, start - 1, end):
-                    if read.is_unmapped:
-                        continue
-                    if collect_coverage and not (filter_duplicates and read.is_duplicate):
-                        cov.add(read)
-                    if factory is None or not factory.accept_record(read):
+                for read in bam.fetch(names[tid], start - 1, end):
+                    if read.is_unmapped or not factory.accept_record(read):
                         continue
                     for ev in factory.evidence_for(read):
-                        scan.evidence.setdefault(ev.eid, ev)
-                if collect_coverage:
-                    scan.coverage.append(cov.window(tid, start, end))
-    return scan
+                        evidence.setdefault(ev.eid, ev)
+    return list(evidence.values())
 
 
 # ---------------------------------------------------------------------------------------------- allocation
@@ -701,7 +658,7 @@ class CallBuilder:
 
 
 # ---------------------------------------------------------------------------------------------- post annotation
-def annotate_reference_coverage(ann: Annotation, scans: list[SampleScan]) -> None:
+def annotate_reference_coverage(ann: Annotation, scans: list[SampleCoverage]) -> None:
     loc = ann.bs.local if isinstance(ann.bs, Breakpoint) else ann.bs
     offset = 0 if loc.direction == FWD else -1
     positions = range(loc.start + offset, loc.end + 1 + offset)
@@ -960,33 +917,24 @@ def run(args: argparse.Namespace) -> None:  # noqa: C901, PLR0912, PLR0915
     windows = call_windows(calls, pad)
 
     # assembly evidence
-    asm_scan = scan_file(
-        args.assembly,
-        args.reference,
-        windows,
-        names,
-        factory=EvidenceFactory(config, ref, tid_of, blacklist),
-        collect_coverage=False,
-        threads=args.threads,
-    )
-    evidence: list[Evidence] = list(asm_scan.evidence.values())
+    factory = EvidenceFactory(config, ref, tid_of, blacklist)
+    evidence = read_assembly_evidence(args.assembly, args.reference, windows, names, factory, args.threads)
     logger.info("%d assembly evidence", len(evidence))
 
     # reference coverage (REF/REFPAIR) from the sample reads
-    scans: list[SampleScan] = []
-    for i, path in enumerate(inputs):
-        scan = scan_file(
+    scans = [
+        SampleCoverage(
             path,
             args.reference,
-            windows,
             names,
-            concordance=concordances[i],
-            collect_coverage=True,
+            windows,
+            category=categories[i],
             threads=args.threads,
             filter_duplicates=config.filter_duplicates,
+            concordance=concordances[i],
         )
-        scan.category = categories[i]
-        scans.append(scan)
+        for i, path in enumerate(inputs)
+    ]
 
     allocate(calls, evidence, config)
 
