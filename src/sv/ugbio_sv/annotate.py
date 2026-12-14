@@ -35,9 +35,21 @@ import parasail
 import pysam
 from ugbio_sv.calls import Call, CallIndex, info_value, parse_breakend
 from ugbio_sv.evidence import Config, Evidence, EvidenceFactory, ReferenceCache
-from ugbio_sv.geometry import BWD, FWD, Breakend, Breakpoint, aligned_blocks, java_string_hash, reverse_complement
+from ugbio_sv.geometry import (
+    BWD,
+    FWD,
+    Breakend,
+    Breakpoint,
+    aligned_blocks,
+    end_clip,
+    java_string_hash,
+    parse_cigar,
+    read_length_with_hard_clips,
+    ref_length,
+    reverse_complement,
+    start_clip,
+)
 from ugbio_sv.metrics import LibraryMetrics
-from ugbio_sv.pairs import PairConcordance, record_alignment
 
 CHUNKS_PER_PROCESS = 4
 logger = logging.getLogger("sv_annotate")
@@ -168,6 +180,43 @@ def owner_position(call: Call, by_id: dict[str, Call]) -> tuple[int, int]:
 
 
 # ---------------------------------------------------------------------------------------------- reading
+class PairConcordance:
+    """GRIDSS ``PercentageReadPairConcordanceCalculator``: a pair is concordant if it is FR on one contig and its
+    fragment size is in the library's concordant range (``sv_collect_metrics``)."""
+
+    def __init__(self, metrics: LibraryMetrics):
+        self.min_fragment, self.max_fragment = max(1, metrics.min_fragment_size), metrics.max_fragment_size
+        # SAMEvidenceSource.getMaxConcordantFragmentSize / getMinConcordantFragmentSize
+        self.max_concordant_fragment_size = max(metrics.max_read_length, self.max_fragment)
+        self.min_concordant_fragment_size = self.min_fragment
+
+    def is_concordant(self, read: pysam.AlignedSegment) -> bool:
+        return self.min_fragment <= fragment_size(read) <= self.max_fragment  # 0: not FR on one contig
+
+
+def fragment_size(read: pysam.AlignedSegment) -> int:
+    """GRIDSS SAMRecordUtil.estimateFragmentSize; 0 unless both mates are mapped on one contig on opposite strands.
+
+    The mate is only known through the record's mate fields and the optional ``MC`` tag. Without ``MC`` a reverse
+    read takes the mate start as the mate's unclipped start, and a forward read assumes the mate has the same read
+    length (with hard clips) as the read itself."""
+    flag = read.flag
+    # unmapped / mate unmapped, other contig, same strand
+    if flag & 0xC or read.reference_id != read.next_reference_id or bool(flag & 0x10) == bool(flag & 0x20):
+        return 0
+    cigar = read.cigartuples or ()
+    mc = parse_cigar(read.get_tag("MC")) if read.has_tag("MC") else None
+    mate_start = read.next_reference_start + 1
+    if flag & 0x10:  # reverse: from the mate's (unclipped) start to this read's unclipped end
+        r2start = mate_start if mc is None else mate_start - start_clip(mc)
+        return read.reference_start + ref_length(cigar) + end_clip(cigar) - r2start + 1
+    if mc is None:
+        r2end = mate_start + read_length_with_hard_clips(cigar) - 1
+    else:
+        r2end = mate_start + ref_length(mc) - 1 + end_clip(mc)
+    return r2end - (read.reference_start + 1 - start_clip(cigar)) + 1
+
+
 class _CoverageBuilder:
     """Accumulates read and concordant-pair intervals for REF / REFPAIR over one window."""
 
@@ -199,7 +248,7 @@ class _CoverageBuilder:
     def _concordant(self, read: pysam.AlignedSegment) -> bool:
         if self.concordance is None:
             return True
-        return self.concordance.is_concordant(record_alignment(read))
+        return self.concordance.is_concordant(read)
 
     def window(self, tid: int, start: int, end: int) -> tuple:
         def arr(x):

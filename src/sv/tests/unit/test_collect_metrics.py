@@ -1,4 +1,4 @@
-"""sv_collect_metrics: --processes, the alignment summary table and the per-read fragment size."""
+"""sv_collect_metrics: --processes and the alignment summary table."""
 
 import argparse
 
@@ -7,7 +7,6 @@ import pytest
 from ugbio_sv import collect_metrics as cm
 from ugbio_sv.geometry import parse_cigar
 from ugbio_sv.metrics import LibraryMetrics
-from ugbio_sv.pairs import estimate_fragment_size, record_alignment, record_fragment_size
 
 CONTIGS = [("chr1", 10_000), ("HLA-DRB1*16:02:01", 5_000), ("chr2", 10_000)]
 HEADER = pysam.AlignmentHeader.from_dict({"HD": {"SO": "coordinate"}, "SQ": [{"SN": n, "LN": ln} for n, ln in CONTIGS]})
@@ -89,19 +88,3 @@ def test_alignment_summary_table_is_read_by_the_chimeric_rate_check(tmp_path):
     lines = (tmp_path / "a").read_text().splitlines()
     row = dict(zip(lines[1].split("\t"), lines[2].split("\t"), strict=True))
     assert (row["CATEGORY"], row["PCT_CHIMERAS"]) == ("PAIR", "0.250000")
-
-
-@pytest.mark.parametrize(
-    ("flag", "cigar", "mc"),
-    [
-        (1 | 2 | 32 | 64, "10S90M", "95M5S"),
-        (1 | 2 | 16 | 128, "95M5S", "10S90M"),
-        (1 | 2 | 32 | 64, "5H10S85M", None),
-        (1 | 2 | 16 | 128, "90M10S", None),
-        (1 | 2 | 64, "100M", "100M"),  # same strand
-        (1 | 8 | 64, "100M", None),  # mate unmapped
-    ],
-)
-def test_record_fragment_size_matches_estimate_fragment_size(flag, cigar, mc):
-    r = _read("r", flag, 0, 1000, cigar, mpos=1300, tlen=400, mc=mc)
-    assert record_fragment_size(r) == estimate_fragment_size(record_alignment(r))

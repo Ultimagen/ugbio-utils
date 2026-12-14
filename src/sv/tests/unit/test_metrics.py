@@ -1,12 +1,15 @@
 """LibraryMetrics: insert size histogram, its trimming and the concordant fragment size range."""
 
+import numpy as np
 import pysam
-from ugbio_sv.metrics import LibraryMetrics, _histogram_median, insert_size_bounds
+from ugbio_sv.metrics import LibraryMetrics, _median, insert_size_bounds
 
 
 def test_histogram_median_matches_htsjdk():
-    assert _histogram_median({1: 1, 2: 1, 3: 1, 4: 1}) == 2.5
-    assert _histogram_median({1: 1, 2: 5, 3: 1}) == 2
+    assert _median(np.array([1, 2, 3, 4]), np.array([1, 1, 1, 1])) == 2.5
+    assert _median(np.array([1, 2, 3]), np.array([1, 5, 1])) == 2
+    assert _median(np.array([3, 1, 2]), np.array([1, 1, 2])) == 2  # unsorted values
+    assert _median(np.array([7]), np.array([1])) == 7
 
 
 def test_finalise_trims_insert_histogram_to_median_plus_10_mad():
@@ -17,9 +20,9 @@ def test_finalise_trims_insert_histogram_to_median_plus_10_mad():
 
 
 def test_insert_size_bounds_inverse_cdf():
-    hist = {100: 1, 200: 98, 300: 1}
-    assert insert_size_bounds(hist, 0.99) == (100, 300)
-    assert insert_size_bounds(hist, 0.9) == (200, 200)
+    sizes, counts = np.array([100, 200, 300]), np.array([1, 98, 1])
+    assert insert_size_bounds(sizes, counts, 0.99) == (100, 300)
+    assert insert_size_bounds(sizes, counts, 0.9) == (200, 200)
 
 
 def _segment(header, **kw):
