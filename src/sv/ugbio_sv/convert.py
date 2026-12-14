@@ -8,7 +8,9 @@
   were joined by the linker with ``NNNNNNNNNN``.
 - GT is set from AF (< 0.1: 0/0, < 0.8: 0/1, else 1/1). Single breakends are removed.
 
-The output is what the R script writes (see ``vcf_text``), so downstream steps see no difference.
+The output is what the R script writes (see ``vcf_text``), so downstream steps see no difference, with one fix:
+the partner location is removed from an INS ALT on any contig (R removes it only on chr1-22, chrX and chrY and
+leaves it on chrM, alt and HLA contigs).
 """
 
 from __future__ import annotations
@@ -27,7 +29,7 @@ logger = logging.getLogger("sv_convert")
 MIN_EVENT_SIZE = 30
 MAX_SHORT_DEL = 329
 INS_JOIN = "NNNNNNNNNN"
-# R matches only (chr)[0-9XY]+ contigs; since sv_link names the contig in joined ALTs, any contig is matched
+# R quirk fixed: R matches only (chr)[0-9XY]+ contigs, so an INS on chrM or an alt/HLA contig kept its partner location
 _BRACKET_LOCATION = re.compile(r"\[[^\[\]]+:[0-9]+\[|\][^\[\]]+:[0-9]+\]")
 NEW_INFO = (
     ("END", "1", "Integer", "End position of the variant described in this record"),
@@ -165,7 +167,7 @@ def run(args: argparse.Namespace) -> str:
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     p = argparse.ArgumentParser(prog="sv_convert", description=__doc__.split("\n\n")[0])
     p.add_argument("--input_vcf", required=True, help="Linked (germline) or GRIPSS (somatic) VCF")
-    p.add_argument("--output_vcf", required=True, help="Output VCF without the .bgz suffix (writes .bgz + .tbi)")
+    p.add_argument("--output_vcf", required=True, help="Output VCF (.vcf.gz: bgzip-compressed, with a .tbi index)")
     p.add_argument("--reference", default="", help="Reference FASTA (indexed); needed for short deletions")
     return p.parse_args(argv)
 

@@ -1,7 +1,8 @@
-"""End-to-end sv_annotate on a synthetic 200 bp deletion.
+"""End-to-end sv_annotate on synthetic 200 bp deletions.
 
 The sample has split reads, deletion reads and reference reads; the assembly contig spans the deletion and its
-rematched read support lists the split and deletion reads. Support comes from the assembly only.
+rematched read support lists the split and deletion reads. Support comes from the assembly only. The paired-end
+variant adds read pairs that span each breakpoint without covering it (REFPAIR).
 """
 
 import random
@@ -9,12 +10,16 @@ import random
 import pysam
 import pytest
 from ugbio_sv import annotate
+from ugbio_sv import collect_metrics as cm
+from ugbio_sv.metrics import LibraryMetrics
 
-DEL_START, DEL_END = 3001, 3200  # deleted bases (1-based, inclusive)
-N_SPLIT, N_INDEL, N_REF = 6, 4, 5
+DEL_START, DEL_END = 3001, 3200  # deleted bases of the first event (1-based, inclusive)
+EVENT_SPACING = 10_000
+N_SPLIT, N_INDEL, N_REF, N_PAIR = 6, 4, 5, 3
 ASM_READ_QUAL, MAPQ = 140.0, 60
+FRAGMENT = 350  # fragment size of the spanning pairs
 
-# the fields read downstream (link_breakpoints.R, GRIPSS, convert_vcf_format.R); nothing else is written
+# the fields read downstream (sv_link, GRIPSS, sv_convert); nothing else is written
 DOWNSTREAM_INFO = set(
     "SVTYPE MATEID EVENT CIPOS CIRPOS HOMSEQ HOMLEN IHOMPOS IMPRECISE SB SC BEID BEIDL AS RAS CAS VF BVF "
     "ASSR ASRP SR IC RP BASSR BASRP BSC REF REFPAIR".split()
@@ -22,13 +27,15 @@ DOWNSTREAM_INFO = set(
 DOWNSTREAM_FORMAT = set("GT AF QUAL BQ BAQ VF BVF REF REFPAIR SR IC RP ASSR ASRP BSC BASSR BASRP".split())
 
 
-def _write_reference(path):
+def _write_reference(path, length, del_starts):
     rng = random.Random(1)
-    seq = [rng.choice("ACGT") for _ in range(6000)]
-    # no microhomology at the junction, so the breakpoint position is exact
-    for keep, deleted in ((DEL_START - 1, DEL_END), (DEL_END + 1, DEL_START)):
-        if seq[keep - 1] == seq[deleted - 1]:
-            seq[deleted - 1] = {"A": "C", "C": "G", "G": "T", "T": "A"}[seq[deleted - 1]]
+    seq = [rng.choice("ACGT") for _ in range(length)]
+    # no microhomology at the junctions, so the breakpoint positions are exact
+    for start in del_starts:
+        end = start + DEL_END - DEL_START
+        for keep, deleted in ((start - 1, end), (end + 1, start)):
+            if seq[keep - 1] == seq[deleted - 1]:
+                seq[deleted - 1] = {"A": "C", "C": "G", "G": "T", "T": "A"}[seq[deleted - 1]]
     seq = "".join(seq)
     with open(path, "w") as fh:
         fh.write(">chr1\n")
@@ -43,7 +50,7 @@ def _ref(seq, start, end):
     return seq[start - 1 : end]
 
 
-def _record(header, name, flag, pos, cigar, seq, tags=()):
+def _record(header, name, flag, pos, cigar, seq, tags=(), mate_pos=None):  # noqa: PLR0913
     a = pysam.AlignedSegment(header)
     a.query_name = name
     a.flag = flag
@@ -53,6 +60,10 @@ def _record(header, name, flag, pos, cigar, seq, tags=()):
     a.cigarstring = cigar
     a.query_sequence = seq
     a.query_qualities = pysam.qualitystring_to_array("I" * len(seq))
+    if mate_pos is not None:
+        a.next_reference_id = 0
+        a.next_reference_start = mate_pos - 1
+        a.template_length = FRAGMENT if pos < mate_pos else -FRAGMENT
     for key, value in tags:
         a.set_tag(key, value)
     return a
@@ -67,51 +78,42 @@ def _write_bam(path, header, records):
     pysam.index(str(path))
 
 
-@pytest.fixture
-def synthetic(tmp_path):
-    fa = tmp_path / "ref.fa"
-    seq = _write_reference(fa)
-    header = pysam.AlignmentHeader.from_dict(
-        {"HD": {"SO": "coordinate"}, "SQ": [{"SN": "chr1", "LN": len(seq)}], "RG": [{"ID": "rg", "SM": "sample"}]}
-    )
+def _event_reads(header, seq, k, start, end, *, paired):
     reads = []
     for i in range(N_SPLIT):
         m, s = 100 - i, 50 + i
-        read_seq = _ref(seq, DEL_START - m, DEL_START - 1) + _ref(seq, DEL_END + 1, DEL_END + s)
-        name = f"split{i}"
+        read_seq = _ref(seq, start - m, start - 1) + _ref(seq, end + 1, end + s)
+        name = f"split{k}_{i}"
         reads.append(
-            _record(
-                header, name, 0, DEL_START - m, f"{m}M{s}S", read_seq, [("SA", f"chr1,{DEL_END + 1},+,{m}S{s}M,60,0;")]
-            )
+            _record(header, name, 0, start - m, f"{m}M{s}S", read_seq, [("SA", f"chr1,{end + 1},+,{m}S{s}M,60,0;")])
         )
         reads.append(
             _record(
-                header,
-                name,
-                2048,
-                DEL_END + 1,
-                f"{m}H{s}M",
-                read_seq[m:],
-                [("SA", f"chr1,{DEL_START - m},+,{m}M{s}S,60,0;")],
+                header, name, 2048, end + 1, f"{m}H{s}M", read_seq[m:], [("SA", f"chr1,{start - m},+,{m}M{s}S,60,0;")]
             )
         )
     for i in range(N_INDEL):
-        read_seq = _ref(seq, DEL_START - 50 - i, DEL_START - 1) + _ref(seq, DEL_END + 1, DEL_END + 50)
-        reads.append(_record(header, f"indel{i}", 0, DEL_START - 50 - i, f"{50 + i}M200D50M", read_seq))
+        read_seq = _ref(seq, start - 50 - i, start - 1) + _ref(seq, end + 1, end + 50)
+        reads.append(_record(header, f"indel{k}_{i}", 0, start - 50 - i, f"{50 + i}M200D50M", read_seq))
     for i in range(N_REF):
         reads.append(
-            _record(
-                header, f"refL{i}", 0, DEL_START - 60 + i, "120M", _ref(seq, DEL_START - 60 + i, DEL_START + 59 + i)
-            )
+            _record(header, f"refL{k}_{i}", 0, start - 60 + i, "120M", _ref(seq, start - 60 + i, start + 59 + i))
         )
-        reads.append(
-            _record(header, f"refR{i}", 0, DEL_END - 60 + i, "120M", _ref(seq, DEL_END - 60 + i, DEL_END + 59 + i))
-        )
-    reads_bam = tmp_path / "reads.bam"
-    _write_bam(reads_bam, header, reads)
+        reads.append(_record(header, f"refR{k}_{i}", 0, end - 60 + i, "120M", _ref(seq, end - 60 + i, end + 59 + i)))
+    if paired:
+        # FR pairs whose reads lie on both sides of a breakpoint without covering it (REFPAIR, not REF)
+        for side, first in (("L", start - 200), ("R", end - 150)):
+            for i in range(N_PAIR):
+                r1, r2 = first + i, first + i + FRAGMENT - 100
+                name = f"pair{side}{k}_{i}"
+                reads.append(_record(header, name, 1 | 2 | 32 | 64, r1, "100M", _ref(seq, r1, r1 + 99), mate_pos=r2))
+                reads.append(_record(header, name, 1 | 2 | 16 | 128, r2, "100M", _ref(seq, r2, r2 + 99), mate_pos=r1))
+    return reads
 
-    contig = _ref(seq, DEL_START - 200, DEL_START - 1) + _ref(seq, DEL_END + 1, DEL_END + 200)
-    names = [f"split{i}" for i in range(N_SPLIT)] + [f"indel{i}" for i in range(N_INDEL)]
+
+def _assembly(header, seq, k, start, end):
+    contig = _ref(seq, start - 200, start - 1) + _ref(seq, end + 1, end + 200)
+    names = [f"split{k}_{i}" for i in range(N_SPLIT)] + [f"indel{k}_{i}" for i in range(N_INDEL)]
     support = [
         ("aa", 1),
         ("ad", "f"),
@@ -124,52 +126,66 @@ def synthetic(tmp_path):
         ("ec", [0] * len(names)),
         ("et", [0] * len(names)),
     ]
-    asm = _record(header, "asm1", 0, DEL_START - 200, "200M200D200M", contig, support)
-    asm_bam = tmp_path / "assembly.bam"
-    _write_bam(asm_bam, header, [asm])
+    return _record(header, f"asm{k}", 0, start - 200, "200M200D200M", contig, support)
 
+
+def make_synthetic(tmp_path, *, n_events=1, paired=False):
+    """Deletions at DEL_START + k * EVENT_SPACING; returns the input paths."""
+    del_starts = [DEL_START + k * EVENT_SPACING for k in range(n_events)]
+    length = del_starts[-1] + 3000
+    fa = tmp_path / "ref.fa"
+    seq = _write_reference(fa, length, del_starts)
+    header = pysam.AlignmentHeader.from_dict(
+        {"HD": {"SO": "coordinate"}, "SQ": [{"SN": "chr1", "LN": length}], "RG": [{"ID": "rg", "SM": "sample"}]}
+    )
+    reads, contigs, lines = [], [], []
+    for k, start in enumerate(del_starts):
+        end = start + DEL_END - DEL_START
+        reads += _event_reads(header, seq, k, start, end, paired=paired)
+        contigs.append(_assembly(header, seq, k, start, end))
+        lo, hi = start - 1, end + 1
+        ref_lo, ref_hi = _ref(seq, lo, lo), _ref(seq, hi, hi)
+        lines.append(
+            f"chr1\t{lo}\tev{k}o\t{ref_lo}\t{ref_lo}[chr1:{hi}[\t500\t.\tEVENT=ev{k};MATEID=ev{k}h;SVTYPE=BND\n"
+        )
+        lines.append(
+            f"chr1\t{hi}\tev{k}h\t{ref_hi}\t]chr1:{lo}]{ref_hi}\t500\t.\tEVENT=ev{k};MATEID=ev{k}o;SVTYPE=BND\n"
+        )
+    reads_bam, asm_bam = tmp_path / "reads.bam", tmp_path / "assembly.bam"
+    _write_bam(reads_bam, header, reads)
+    _write_bam(asm_bam, header, contigs)
     vcf = tmp_path / "candidates.vcf"
-    lo, hi = DEL_START - 1, DEL_END + 1
-    ref_lo, ref_hi = _ref(seq, lo, lo), _ref(seq, hi, hi)
     vcf.write_text(
-        "##fileformat=VCFv4.2\n##contig=<ID=chr1,length=6000>\n"
+        f"##fileformat=VCFv4.2\n##contig=<ID=chr1,length={length}>\n"
         '##INFO=<ID=EVENT,Number=1,Type=String,Description="event">\n'
         '##INFO=<ID=MATEID,Number=.,Type=String,Description="mate">\n'
         '##INFO=<ID=SVTYPE,Number=1,Type=String,Description="type">\n'
-        "#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\n"
-        f"chr1\t{lo}\tev1o\t{ref_lo}\t{ref_lo}[chr1:{hi}[\t500\t.\tEVENT=ev1;MATEID=ev1h;SVTYPE=BND\n"
-        f"chr1\t{hi}\tev1h\t{ref_hi}\t]chr1:{lo}]{ref_hi}\t500\t.\tEVENT=ev1;MATEID=ev1o;SVTYPE=BND\n"
+        "#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\n" + "".join(lines)
     )
     return {"fa": fa, "reads": reads_bam, "asm": asm_bam, "vcf": vcf, "out": tmp_path / "annotated.vcf"}
+
+
+@pytest.fixture
+def synthetic(tmp_path):
+    return make_synthetic(tmp_path)
+
+
+def _argv(s, *extra):
+    return ["--input_vcf", str(s["vcf"]), "--assembly", str(s["asm"]), "--reference", str(s["fa"]), *extra]
 
 
 @pytest.mark.parametrize("processes", [1, 2])
 def test_annotate_synthetic_deletion(synthetic, processes):
     s = synthetic
-    annotate.main(
-        [
-            "--processes",
-            str(processes),
-            "--input_vcf",
-            str(s["vcf"]),
-            "--assembly",
-            str(s["asm"]),
-            "--input",
-            str(s["reads"]),
-            "--reference",
-            str(s["fa"]),
-            "--output_vcf",
-            str(s["out"]),
-        ]
-    )
+    annotate.main(_argv(s, "--processes", str(processes), "--input", str(s["reads"]), "--output_vcf", str(s["out"])))
     with pysam.VariantFile(str(s["out"])) as vcf:
         records = {r.id: r for r in vcf}
         assert set(vcf.header.info) == DOWNSTREAM_INFO
         assert set(vcf.header.formats) == DOWNSTREAM_FORMAT
-    assert set(records) == {"ev1o", "ev1h"}
-    lo, hi = records["ev1o"], records["ev1h"]
+    assert set(records) == {"ev0o", "ev0h"}
+    lo, hi = records["ev0o"], records["ev0h"]
     assert lo.pos == DEL_START - 1 and hi.pos == DEL_END + 1
-    assert lo.info["MATEID"] == ("ev1h",) and hi.info["EVENT"] == "ev1" and lo.info["SVTYPE"] == "BND"
+    assert lo.info["MATEID"] == ("ev0h",) and hi.info["EVENT"] == "ev0" and lo.info["SVTYPE"] == "BND"
     n_support = N_SPLIT + N_INDEL
     for r in (lo, hi):
         assert set(r.info) <= DOWNSTREAM_INFO and set(r.samples[0]) <= DOWNSTREAM_FORMAT
@@ -180,12 +196,78 @@ def test_annotate_synthetic_deletion(synthetic, processes):
         assert r.info["SR"] == r.info["IC"] == r.info["RP"] == r.info["BSC"] == 0
         # GRIDSS counts every read whose alignment spans the position, so the deletion reads count as reference too
         assert r.info["REF"] == N_REF + N_INDEL
+        assert r.info["REFPAIR"] == 0  # single-end
         assert list(r.filter.keys()) == ["PASS"]
         ref = N_REF + N_INDEL
         assert r.samples[0]["AF"][0] == pytest.approx(n_support / (n_support + ref), abs=1e-3)
         # assembly quality: min(sum of the rematched read scores, MAPQ x reads)
         assert r.qual == pytest.approx(min(n_support * ASM_READ_QUAL, n_support * MAPQ))
         assert r.samples[0]["QUAL"] == pytest.approx(r.qual)
+
+
+def _records(path):
+    with open(path) as fh:
+        return [line for line in fh if not line.startswith("#")]
+
+
+def test_processes_give_the_single_process_records(tmp_path):
+    """Several events in several chunks: the merged records equal a single-process run, in the same order."""
+    s = make_synthetic(tmp_path, n_events=5)
+    one, three = tmp_path / "one.vcf", tmp_path / "three.vcf"
+    annotate.main(_argv(s, "--input", str(s["reads"]), "--output_vcf", str(one)))
+    annotate.main(_argv(s, "--input", str(s["reads"]), "--processes", "3", "--output_vcf", str(three)))
+    records = _records(one)
+    assert len(records) == 10
+    assert [r.split("\t")[2] for r in records] == [f"ev{k}{side}" for k in range(5) for side in "oh"]
+    assert _records(three) == records
+
+
+@pytest.fixture
+def paired(tmp_path):
+    s = make_synthetic(tmp_path, paired=True)
+    s["metrics"] = tmp_path / "reads.sv_metrics.json"
+    cm.main(["--input", str(s["reads"]), "--output", str(s["metrics"])])
+    return s
+
+
+def test_paired_end_reference_pairs(paired):
+    """REFPAIR counts the concordant pairs spanning each breakpoint; AF ignores it for an event this short."""
+    s = paired
+    metrics = LibraryMetrics.from_json(s["metrics"])
+    assert metrics.read_pairs == 2 * N_PAIR
+    assert metrics.insert_sizes == {FRAGMENT: 2 * N_PAIR}
+    argv = _argv(s, "--input", str(s["reads"]), "--metrics", str(s["metrics"]), "--output_vcf", str(s["out"]))
+    annotate.main(argv)
+    with pysam.VariantFile(str(s["out"])) as vcf:
+        records = list(vcf)
+    assert len(records) == 2
+    n_support, ref = N_SPLIT + N_INDEL, N_REF + N_INDEL
+    for r in records:
+        assert r.info["REF"] == r.samples[0]["REF"] == ref
+        assert r.info["REFPAIR"] == r.samples[0]["REFPAIR"] == N_PAIR
+        # the 200 bp deletion is shorter than maxFS + (maxFS - minFS) = 350, so REFPAIR is left out of AF
+        assert r.samples[0]["AF"][0] == pytest.approx(n_support / (n_support + ref), abs=1e-3)
+
+
+def test_paired_end_input_needs_metrics(paired):
+    s = paired
+    with pytest.raises(ValueError, match="is paired-end: give its --metrics"):
+        annotate.main(_argv(s, "--input", str(s["reads"]), "--output_vcf", str(s["out"])))
+
+
+def test_metrics_once_per_input(paired):
+    s = paired
+    inputs = ["--input", str(s["reads"]), "--input", str(s["reads"])]
+    with pytest.raises(ValueError, match="once per --input"):
+        annotate.main(_argv(s, *inputs, "--metrics", str(s["metrics"]), "--output_vcf", str(s["out"])))
+
+
+def test_paired_end_metrics_without_pairs(paired, tmp_path):
+    s = paired
+    empty = tmp_path / "empty.json"
+    LibraryMetrics().to_json(empty)
+    with pytest.raises(ValueError, match="has no read pairs"):
+        annotate.main(_argv(s, "--input", str(s["reads"]), "--metrics", str(empty), "--output_vcf", str(s["out"])))
 
 
 def _split_bam(path, parts):
@@ -204,8 +286,7 @@ def _split_bam(path, parts):
 def test_inputs_of_one_sample_share_a_column(synthetic):
     s = synthetic
     parts = _split_bam(s["reads"], 2)
-    argv = ["--input_vcf", str(s["vcf"]), "--assembly", str(s["asm"]), "--reference", str(s["fa"])]
-    annotate.main([*argv, "--input", parts[0], "--input", parts[1], "--output_vcf", str(s["out"])])
+    annotate.main(_argv(s, "--input", parts[0], "--input", parts[1], "--output_vcf", str(s["out"])))
     with pysam.VariantFile(str(s["out"])) as vcf:
         assert list(vcf.header.samples) == ["sample"]
         for r in vcf:

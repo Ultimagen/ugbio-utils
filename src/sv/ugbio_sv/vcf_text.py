@@ -10,7 +10,8 @@ the rules of VariantAnnotation 1.x ``writeVcf`` are applied:
 - QUAL and Float INFO values are written as R does (``300000`` -> ``3e+05``, or ``300000`` with a large
   ``scipen``, which convert_vcf_format.R sets).
 - FORMAT keys: GT first, then header order; a key other than GT that is missing (``.``) in every sample is dropped
-  from the record. Float FORMAT values are written with C ``%g``; other FORMAT values as read.
+  from the record. Float FORMAT values are written with htslib ``kputd`` ``%g`` (``htslib_g``);
+  other FORMAT values as read.
 """
 
 from __future__ import annotations
@@ -383,13 +384,15 @@ def write_vcf(
     filter_last: bool = False,
     widths: dict[int, int] | None = None,
 ) -> str:
-    """Write like R ``writeVcf(vcf, path, index=TRUE)``: ``<path>.bgz`` + ``.tbi``. Returns the written path.
+    """Write the VCF text like R ``writeVcf``. Returns ``path``.
 
-    ``filter_last``: see ``Header.r_lines``. With ``index``, records are sorted first, as R ``writeVcf`` does
-    (``widths``: see ``sort_like_r``)."""
+    A ``path`` ending in ``.gz`` or ``.bgz`` is bgzip-compressed; with ``index`` it also gets a ``.tbi``.
+    ``filter_last``: see ``Header.r_lines``. With ``index``, records are sorted first, as R
+    ``writeVcf(index=TRUE)`` does (``widths``: see ``sort_like_r``)."""
     if index:
         records = sort_like_r(header, records, widths)
-    plain = path
+    compressed = path.endswith((".gz", ".bgz"))
+    plain = path + ".tmp" if compressed else path
     with open(plain, "w") as out:
         for line in header.r_lines(filter_last=filter_last):
             out.write(line + "\n")
@@ -398,10 +401,9 @@ def write_vcf(
         out.write("\n")
         for rec in records:
             out.write(format_record(rec, header, info_order, scipen) + "\n")
-    if not index:
-        return plain
-    bgz = plain + ".bgz"
-    pysam.tabix_compress(plain, bgz, force=True)
-    pysam.tabix_index(bgz, preset="vcf", force=True)
-    os.remove(plain)
-    return bgz
+    if compressed:
+        pysam.tabix_compress(plain, path, force=True)
+        os.remove(plain)
+        if index:
+            pysam.tabix_index(path, preset="vcf", force=True)
+    return path

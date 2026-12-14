@@ -165,7 +165,11 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     ap.add_argument("--input", required=True, help="CRAM/BAM")
     ap.add_argument("--reference", help="reference FASTA (required for CRAM)")
     ap.add_argument("--output", required=True, help="output metrics JSON")
-    ap.add_argument("--interval", action="append", help="region chr[:start-end] to collect over (repeatable)")
+    ap.add_argument(
+        "--interval",
+        action="append",
+        help="region to collect over: chr, chr:start, chr:start- or chr:start-end, 1-based (repeatable)",
+    )
     ap.add_argument("--threads", type=int, default=1, help="decompression threads (with --processes 1)")
     ap.add_argument("--processes", type=int, default=1, help="worker processes, each reading part of the genome")
     ap.add_argument("--chunk_size", type=int, default=5_000_000, help="bases per task with --processes > 1")

@@ -4,17 +4,19 @@ Port of ``link_breakpoints.R --fulloutput`` and the parts of libgridss.R it runs
 (no panel of normals, no somatic filters). Steps, in the order of the R script:
 
 1. drop breakpoints whose mate is missing; centre each breakpoint in its confidence interval (``align_breakpoints``);
-2. allele fraction (TAF) and breakend / breakpoint filters (af, imprecise, NoAssembledRP, LongPolyC, strand_bias,
-   cohortMinSize);
+2. allele fraction (TAF) and breakend / breakpoint filters (af, imprecise, NO_ASSEMBLY, NoAssembledRP, LongPolyC,
+   strand_bias, cohortMinSize);
 3. links: shared assembly (``asm``), insertion from two single breakends (``bebeins``) or a breakpoint and a single
    breakend (``bpbeins``), simple inversion (``inv``), double strand break (``dsb``) and equivalent calls (``eqv``);
 4. LOCAL_LINKED_BY / REMOTE_LINKED_BY, the QUAL filter with rescue of linked calls, FILTER;
 5. a pair of linked single breakends becomes one breakpoint (MATEID, EVENT, joined ALT); linked insertions get the
    summed QUAL and the union of their filters.
 
-The output is the R output (see ``vcf_text``). Known R quirks are reproduced on purpose and marked "R quirk";
-fixing them changes the output and is a separate decision. Fixed so far: the joined ALT of two linked single
-breakends names the contig (R writes chr23 for chrX, chrY and chrM).
+The output is the R output (see ``vcf_text``) on references whose contigs are named ``chr...``: R converts the
+contig names to UCSC style before reading the reference, so on other references it updates no REF and finds no
+equivalent calls, while this port reads the reference with the names as they are. Known R quirks are reproduced on
+purpose and marked "R quirk"; fixing them changes the output and is a separate decision. Fixed so far: the joined
+ALT of two linked single breakends names the contig (R writes chr23 for chrX, chrY and chrM).
 
 Transitive linking is not ported: with the arguments link_breakpoints.R uses, a path can only start at an imprecise
 breakpoint and only pass through precise ones, and its first hop must be both, so ``transitive_breakpoints`` always
@@ -201,7 +203,7 @@ class Linker:
         self.header = header
         self.reference = reference
         self.min_qual = min_qual
-        for rec in records:
+        for rec in records:  # R's flatten_mateid check never fires (any(...) > 1); sv_annotate writes one MATEID
             if len(rec.info_values("MATEID")) > 1:
                 raise ValueError("Multiple MATEID for a single record not supported.")
         if header.has_info("PARID") and not header.has_info("MATEID"):
@@ -325,20 +327,18 @@ class Linker:
             # R quirk: .linked_assemblies_fix_indels is computed and then overwritten, so it has no effect
             if rec.mate_id is None and rec.info_int("AS") + rec.info_int("RAS") + rec.info_int("CAS") < 2:  # noqa: PLR2004
                 continue
-            rows.extend(LinkRow(rec.id, f"{a}/{o}") for a, o in zip(beid, beidl, strict=True) if f"{a}/{o}" != "")
+            rows.extend(LinkRow(rec.id, f"{a}/{o}") for a, o in zip(beid, beidl, strict=True))
         count = defaultdict(int)
         for r in rows:
             count[r.linked_by] += 1
         rows = [r for r in rows if count[r.linked_by] == 2]  # noqa: PLR2004
         ids = defaultdict(set)
-        bp_rows = defaultdict(int)
         for r in rows:
             mate = self.by_name[r.source].mate_id
             if mate is not None:
                 ids[r.linked_by] |= {r.source, mate}
-                bp_rows[r.linked_by] += 1
         # exclude_self_links: links that do not join two different breakpoints
-        self_links = {lb for lb in bp_rows if len(ids[lb]) != 4}  # noqa: PLR2004
+        self_links = {lb for lb, names in ids.items() if len(names) != 4}  # noqa: PLR2004
         rows = [r for r in rows if r.linked_by not in self_links]
         groups = defaultdict(list)
         for r in rows:
@@ -569,7 +569,7 @@ class Linker:
             mate[a], mate[b] = linked[b].id, linked[a].id
             # The R script writes a number made from the contig name here (chrX, chrY and chrM all become chr23)
             # and stops when the two numbers differ; the contig names are written instead, so breakends linked
-            # across chromosomes are joined too (approved by Maya, 2026-12-10).
+            # across chromosomes are joined too (BIOIN-3302).
             alts[a] = f"{linked[a].alt}{INS_JOIN}{linked[b].alt}[{linked[b].chrom}:{linked[b].pos}["
             alts[b] = f"]{linked[a].chrom}:{linked[a].pos}]{linked[a].alt}{INS_JOIN}{linked[b].alt}"
         for k, rec in enumerate(linked):
@@ -579,9 +579,6 @@ class Linker:
             else:
                 rec.info["EVENT"] = first[k]
                 rec.info["MATEID"] = mate[k]
-        for rec in records:
-            f = rec.filter.replace("largeNoRP;", "").replace(";largeNoRP", "")
-            rec.filter = "" if f == "largeNoRP" else f
 
     def _insertion_qual_and_filters(self, records: list[Record], events: list[tuple[LinkRow, float]]) -> None:  # noqa: C901
         """Linked insertions: QUAL of both sides summed, FILTER the union of both sides."""
@@ -663,7 +660,7 @@ def run(args: argparse.Namespace) -> str:
     reference = pysam.FastaFile(args.ref) if args.ref else None
     if reference is None:
         logger.warning("No reference genome supplied using --ref. Not performing variant equivalence checks.")
-    linker = Linker(header, records, reference, MIN_QUAL if args.min_qual is None else args.min_qual)
+    linker = Linker(header, records, reference, args.min_qual)
     out = linker.run()
     path = write_vcf(args.fulloutput, header, out, filter_last=True)  # R sets fixed(header)$FILTER
     logger.info("%d records written to %s", len(out), path)
@@ -673,13 +670,14 @@ def run(args: argparse.Namespace) -> str:
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     p = argparse.ArgumentParser(prog="sv_link", description=__doc__.split("\n\n")[0])
     p.add_argument("--input", required=True, help="Annotated GRIDSS VCF (sv_annotate)")
-    p.add_argument("--fulloutput", required=True, help="Output VCF without the .bgz suffix (writes .bgz + .tbi)")
+    p.add_argument("--fulloutput", required=True, help="Output VCF (.vcf.gz: bgzip-compressed, with a .tbi index)")
     p.add_argument("--ref", default="", help="Reference FASTA (indexed)")
     p.add_argument(
         "--min_qual",
         type=float,
-        default=None,
-        help=f"Minimum QUAL of a linked breakpoint (single breakends: x1000/350). Default {MIN_QUAL}",
+        default=MIN_QUAL,
+        help="Minimum QUAL of the final filter; calls below it get FILTER qual unless rescued by a link "
+        "(single breakends: x1000/350). Default %(default)s",
     )
     return p.parse_args(argv)
 

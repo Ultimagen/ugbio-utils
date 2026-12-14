@@ -1,4 +1,4 @@
-"""sv_collect_metrics regions / processes, the metrics hot path, and the sv_annotate input checks."""
+"""sv_collect_metrics (--interval, --processes), the metrics hot path, and the sv_annotate input checks."""
 
 import argparse
 

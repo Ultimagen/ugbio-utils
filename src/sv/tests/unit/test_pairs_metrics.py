@@ -12,14 +12,12 @@ from ugbio_sv.pairs import (
 )
 
 
-def _aln(start, cigar, *, negative, mate_start, mate_negative, mate_cigar=None, read_len=None, tid=0, mate_tid=0):
+def _aln(start, cigar, *, negative, mate_start, mate_negative, mate_cigar=None, tid=0, mate_tid=0):
     return Alignment(
         tid=tid,
         start=start,
         cigar=tuple(cigar),
         negative=negative,
-        read_len=read_len if read_len is not None else sum(n for op, n in cigar if op in (0, 1, 4, 7, 8)),
-        mapq=60,
         unmapped=False,
         proper_pair=False,
         mate_tid=mate_tid,

@@ -32,7 +32,6 @@ class BreakendRange:
     ins_seq: str
     ins_len: int
     sv_len: int | None
-    homlen: int
     cistart: int = 0  # CIPOS start offset
     ciwidth: int = 0  # confidence interval width (HOMSEQ/HOMLEN, then CIPOS)
 
@@ -55,8 +54,8 @@ def _svtype(rec: Record) -> str | None:
     return None if svtype is None else svtype.split(":")[0]
 
 
-def _confidence(rec: Record, header: Header) -> tuple[int, int, int]:
-    """(cistartoffset, ciwidth, HOMLEN column) of a record."""
+def _confidence(rec: Record, header: Header) -> tuple[int, int]:
+    """(cistartoffset, ciwidth) of a record."""
     ciwidth = 0
     if header.has_info("HOMSEQ"):
         seq = rec.info_str("HOMSEQ")
@@ -66,7 +65,6 @@ def _confidence(rec: Record, header: Header) -> tuple[int, int, int]:
         homlen = rec.info_int("HOMLEN")
         if homlen is not None:
             ciwidth = homlen
-    homlen_col = ciwidth
     cistart = 0
     if header.has_info("CIPOS"):
         lo, hi = rec.info_int("CIPOS", 0), rec.info_int("CIPOS", 1)
@@ -74,13 +72,13 @@ def _confidence(rec: Record, header: Header) -> tuple[int, int, int]:
             cistart = lo
         if lo is not None and hi is not None:
             ciwidth = hi - lo
-    return cistart, ciwidth, homlen_col
+    return cistart, ciwidth
 
 
 def breakpoint_ranges(  # noqa: C901, PLR0912, PLR0915
-    header: Header, records: list[Record], *, unpartnered: bool = False, nominal_position: bool = False
+    header: Header, records: list[Record], *, unpartnered: bool = False
 ) -> list[BreakendRange]:
-    """``breakpointRanges(vcf, unpartneredBreakends=unpartnered, nominalPosition=nominal_position)``.
+    """``breakpointRanges(vcf, unpartneredBreakends=unpartnered)`` (``nominalPosition=FALSE``).
 
     With ``unpartnered`` the single breakends are returned, otherwise the breakends of paired breakpoints.
     """
@@ -101,7 +99,7 @@ def breakpoint_ranges(  # noqa: C901, PLR0912, PLR0915
             if svtype not in _UNSUPPORTED and is_symbolic(rec.alt):
                 raise ValueError(f"Unrecognised format for variant {rec.id}")
             continue
-        cistart, ciwidth, homlen = _confidence(rec, header)
+        cistart, ciwidth = _confidence(rec, header)
         bracket = "[" in rec.alt or "]" in rec.alt
         if bracket and not unpartnered:
             m = _BND.match(rec.alt)
@@ -125,7 +123,6 @@ def breakpoint_ranges(  # noqa: C901, PLR0912, PLR0915
                     ins_seq,
                     len(ins_seq),
                     None,
-                    homlen,
                     cistart,
                     ciwidth,
                 )
@@ -146,7 +143,6 @@ def breakpoint_ranges(  # noqa: C901, PLR0912, PLR0915
                     ins_seq,
                     len(ins_seq),
                     None,
-                    homlen,
                     cistart,
                     ciwidth,
                 )
@@ -170,10 +166,9 @@ def breakpoint_ranges(  # noqa: C901, PLR0912, PLR0915
                 sv_len += b.ins_len
             b.sv_len = sv_len
         out = paired
-    if not nominal_position:
-        for b in out:
-            b.start = b.pos + b.cistart
-            b.end = b.start + b.ciwidth
+    for b in out:
+        b.start = b.pos + b.cistart
+        b.end = b.start + b.ciwidth
     if not unpartnered:
         by_name = {b.name: b for b in out}
         out = [b for b in out if by_name[b.partner].partner == b.name]

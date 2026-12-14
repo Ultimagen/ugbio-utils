@@ -25,7 +25,7 @@ _SECONDARY, _QCFAIL, _DUPLICATE, _SUPPLEMENTARY = 0x100, 0x200, 0x400, 0x800
 
 @dataclass
 class LibraryMetrics:
-    """Counts collected from a sample of reads."""
+    """Counts collected over the input reads (or the ``--interval`` regions)."""
 
     # CollectIdsvMetrics
     reads: int = 0

@@ -44,7 +44,7 @@ def _fix_joined_alt(record: str) -> str:
 
 
 def test_sv_link_matches_r(tmp_path, reference):
-    out = tmp_path / "linked.vcf"
+    out = tmp_path / "linked.vcf.gz"
     link.main(
         [
             "--input",
@@ -57,13 +57,13 @@ def test_sv_link_matches_r(tmp_path, reference):
             "300",
         ]
     )
-    header, records = _lines(Path(f"{out}.bgz"))
+    header, records = _lines(out)
     r_header, r_records = _lines(RES / "r_linked.vcf.gz")
     assert len(records) == len(r_records) == 841
     assert records == [_fix_joined_alt(r) for r in r_records]
     assert sum(r != _fix_joined_alt(r) for r in r_records) > 0
     assert header == r_header
-    assert Path(f"{out}.bgz.tbi").exists()
+    assert Path(f"{out}.tbi").exists()
 
 
 def test_sv_link_fixture_covers_link_types_and_quirks():
@@ -81,9 +81,9 @@ def test_sv_link_fixture_covers_link_types_and_quirks():
 
 
 def test_sv_convert_matches_r(tmp_path, reference):
-    out = tmp_path / "converted.vcf"
+    out = tmp_path / "converted.vcf.gz"
     convert.main(["--input_vcf", str(RES / "r_linked.vcf.gz"), "--output_vcf", str(out), "--reference", str(reference)])
-    header, records = _lines(Path(f"{out}.bgz"))
+    header, records = _lines(out)
     r_header, r_records = _lines(RES / "r_converted.vcf.gz")
     assert len(records) == len(r_records) == 203
     assert records == r_records

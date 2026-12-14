@@ -6,10 +6,11 @@ Each contig alignment (records with ``aa:i:1``) can provide:
 * soft clip (SC) evidence: a breakend at a clipped alignment end without a split alignment in that direction,
 * indel (IC) evidence: two breakpoint evidences (one per side) for each indel of at least ``min_indel_size`` bases.
 
-The quality and supporting fragments of the evidence come from the read support tags written by the
-read-to-haplotype rematching step (``ez``/``ef`` read names, ``eq`` alignment score, ``os``/``oe`` contig offsets,
-``ec`` sample, ``et`` support type). The sample reads themselves are not evidence; they only give the reference
-support (REF/REFPAIR).
+The quality and supporting fragments of the evidence come from the read support tags of the contig: ``ef`` read
+names, ``eq`` alignment scores, ``os``/``oe`` contig offsets, ``ec`` sample, ``et`` support type (read or read
+pair), plus ``sb`` strand bias and ``ad`` assembly direction. The read-to-haplotype rematching step rewrites them for
+the contigs in its regions; other contigs keep the tags of the GRIDSS assembler. The sample reads themselves are not
+evidence; they only give the reference support (REF/REFPAIR).
 """
 
 from __future__ import annotations
@@ -31,7 +32,6 @@ from ugbio_sv.geometry import (
     read_length,
     read_length_with_hard_clips,
     ref_length,
-    reverse_complement,
     start_clip,
     start_soft_clip,
 )
@@ -248,9 +248,7 @@ class AssemblySupport:
 class Evidence:
     kind: str  # SR, SC, IC
     eid: str
-    category: int
     bs: Breakend | Breakpoint
-    exact: bool
     untemplated: str
     breakend_seq: str
     anchor_seq: str
@@ -262,11 +260,9 @@ class Evidence:
     involves_primary: bool
     record_pos: int
     record_cigar: tuple[tuple[int, int], ...]
+    assembly: AssemblySupport  # the contig's read support
     local_ca_offset: int = 0
     qual: float = 0.0
-    breakend_qual: float = 0.0
-    assembly: AssemblySupport | None = None
-    assembly_name: str = ""
     contig_offset: int = 0
     indel_is_high: bool = False
     remote_ca: ChimericAlignment | None = None
@@ -276,8 +272,6 @@ class Evidence:
         return isinstance(self.bs, Breakpoint)
 
     def homology_sequence(self) -> str:
-        if not self.exact:
-            return ""
         loc = self.bs.local if isinstance(self.bs, Breakpoint) else self.bs
         homlen = loc.end - loc.start
         local_len = (loc.nominal - loc.start) if loc.direction == FWD else (loc.end - loc.nominal)
@@ -430,9 +424,7 @@ class EvidenceFactory:
         ev = Evidence(
             kind=kind,
             eid=eid,
-            category=0,
             bs=location,
-            exact=True,
             untemplated=untemplated,
             breakend_seq=breakend_seq,
             anchor_seq=anchor,
@@ -446,7 +438,6 @@ class EvidenceFactory:
             record_pos=ctx.pos,
             record_cigar=ctx.cigar,
             local_ca_offset=local_ca.first_aligned_offset,
-            assembly_name=ctx.name,
             assembly=AssemblySupport.from_record(record),
         )
         nominal_offset = local_end - 1 if loc.direction == FWD else local_start
@@ -687,8 +678,8 @@ class EvidenceFactory:
             clip = e.breakend_seq
             if len(clip) < self.config.soft_clip_min_length:
                 return True
-            quals = ctx.record.query_qualities
-            if quals is not None and len(quals) == len(ctx.seq):
+            quals = ctx.quals  # hard clips are N with quality 0, as in ctx.seq
+            if quals is not None:
                 if local.direction == FWD:
                     cq = quals[len(quals) - len(clip) :]
                 else:
@@ -718,7 +709,7 @@ class EvidenceFactory:
         overlap = self.config.required_read_and_assembly_breakpoint_overlap
         rp, rpq, sc, scq = e.assembly.counts_at(e.contig_offset, overlap)
         remote_mapq = None if e.kind == "SC" else e.remote_mapq
-        e.qual = e.breakend_qual = assembly_quality(rp, rpq, sc, scq, e.local_mapq, remote_mapq)
+        e.qual = assembly_quality(rp, rpq, sc, scq, e.local_mapq, remote_mapq)
 
 
 def _with_overlap(bs: Breakend, overlap: int) -> Breakend:
@@ -771,5 +762,4 @@ __all__ = [
     "EvidenceFactory",
     "ReferenceCache",
     "AssemblySupport",
-    "reverse_complement",
 ]

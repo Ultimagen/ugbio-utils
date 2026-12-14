@@ -121,15 +121,10 @@ class Breakend:
         )
 
     def expand(self, by: int) -> Breakend:
-        return self._adjust_bounds(-by, by)
-
-    def _adjust_bounds(self, start_adj: int, end_adj: int, *, round_up: bool = False) -> Breakend:
-        start = self.start + start_adj
-        end = self.end + end_adj
-        if start > end:
-            total = start + end
-            start = -((-total) // 2) if round_up else _div_toward_zero(total, 2)
-            end = start
+        start = self.start - by
+        end = self.end + by
+        if start > end:  # a negative ``by`` shrank the interval past its centre
+            start = end = _div_toward_zero(start + end, 2)
         return Breakend(self.tid, self.direction, min(max(self.nominal, start), end), start, end)
 
     def adjust_position(self, into_anchor: int, away_from_anchor: int, *, adjust_nominal: bool) -> Breakend:
@@ -154,9 +149,6 @@ class Breakend:
         start = min(max(self.start, 1), contig_length)
         end = min(max(self.end, 1), contig_length)
         return Breakend(self.tid, self.direction, min(max(self.nominal, start), end), start, end)
-
-    def centre_aligned(self) -> Breakend:
-        return Breakend(self.tid, self.direction, (self.start + self.end) // 2, self.start, self.end)
 
     def nominal_position(self) -> Breakend:
         return Breakend(self.tid, self.direction, self.nominal, self.nominal, self.nominal)

@@ -1,8 +1,9 @@
 """Read pair concordance, for the REFPAIR reference support of paired-end libraries.
 
 Mirrors GRIDSS ``ReadPairConcordanceCalculator`` / ``SAMRecordUtil`` (FR libraries). The mate of a record is only
-known through the record's mate fields (and the optional ``MC`` tag). When ``MC`` is absent the mate has an empty
-CIGAR (alignment end = start - 1), exactly as htsjdk models a record with CIGAR ``*``.
+known through the record's mate fields (and the optional ``MC`` tag). Without ``MC``, ``estimate_fragment_size``
+follows GRIDSS: a reverse read takes the mate start as the mate's unclipped start, and a forward read assumes the mate
+has the same read length (with hard clips) as the read itself.
 """
 
 from __future__ import annotations
@@ -23,14 +24,12 @@ CONCORDANT_PERCENT = float(np.float32(0.995))
 
 @dataclass(slots=True)
 class Alignment:
-    """The subset of a SAM record (or of its mate, reconstructed from the mate fields) used for pair logic."""
+    """The subset of a SAM record, including its mate fields, used for pair logic."""
 
     tid: int
     start: int  # 1-based alignment start
     cigar: tuple  # () when unknown
     negative: bool
-    read_len: int  # number of read bases (0 when the mate's sequence is unknown)
-    mapq: int
     unmapped: bool
     proper_pair: bool
     mate_tid: int
@@ -52,21 +51,19 @@ class Alignment:
         return self.end + end_clip(self.cigar)
 
 
-def record_alignment(record: pysam.AlignedSegment, *, mate_unmapped: bool | None = None) -> Alignment:
+def record_alignment(record: pysam.AlignedSegment) -> Alignment:
     mc = parse_cigar(record.get_tag("MC")) if record.has_tag("MC") else None
     return Alignment(
         tid=record.reference_id,
         start=record.reference_start + 1,
         cigar=tuple(record.cigartuples or ()),
         negative=record.is_reverse,
-        read_len=record.query_length or len(record.query_sequence or ""),
-        mapq=record.mapping_quality,
         unmapped=record.is_unmapped,
         proper_pair=record.is_proper_pair,
         mate_tid=record.next_reference_id,
         mate_start=record.next_reference_start + 1,
         mate_negative=record.mate_is_reverse,
-        mate_unmapped=record.mate_is_unmapped if mate_unmapped is None else mate_unmapped,
+        mate_unmapped=record.mate_is_unmapped,
         mate_cigar=tuple(mc) if mc is not None else None,
     )
 

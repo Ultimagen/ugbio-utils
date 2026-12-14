@@ -6,9 +6,12 @@ For every candidate breakpoint/breakend (GRIDSS IdentifyVariants VCF) this:
    the read-to-haplotype rematching step aligned to it (read support tags); the sample reads are not evidence,
 2. assigns each piece of evidence to the single best overlapping call (highest candidate QUAL),
 3. rebuilds the record: QUAL, per-sample assembly support and quality, fragment counts (VF/BVF), assembly ids
-   (BEID), call position / inserted sequence / homology from the best exact evidence, strand bias, support CIGAR and
+   (BEID), call position / inserted sequence / homology from the best evidence, strand bias, support CIGAR and
    GRIDSS filters,
-4. adds reference coverage from the sample reads (REF/REFPAIR), inexact homology (IHOMPOS) and allele fraction (AF).
+4. adds reference coverage from the sample reads (REF/REFPAIR) and inexact homology (IHOMPOS),
+5. shares support between the two breakends of a breakpoint: per sample, both take the side with the higher
+   FORMAT QUAL (GRIDSS supports the other side with split reads),
+6. computes the allele fraction (AF) from the shared fragment counts.
 
 The output keeps the subset of the GRIDSS VCF schema that the downstream linking (sv_link), GRIPSS and
 format conversion steps read. The direct read support fields they read (SR, IC, RP, BSC) are written as 0.
@@ -132,8 +135,6 @@ def load_calls(vcf_path: str, tid_of: dict[str, int], regions: IntervalSet | Non
     if regions is None:
         return calls
     owned = [c for c in calls if regions.contains(*owner_position(c, by_id))]
-    if context <= 0:
-        return owned
     return _with_competitors(calls, owned, context, len(tid_of))
 
 
@@ -156,7 +157,7 @@ def _with_competitors(calls: list[Call], owned: list[Call], context: int, n_cont
 
 
 def owner_position(call: Call, by_id: dict[str, Call]) -> tuple[int, int]:
-    """(tid, 1-based position) deciding which shard owns the call's event: the start of its lowest breakend."""
+    """(tid, 1-based position) deciding which chunk owns the call's event: the start of its lowest breakend."""
     if call.is_breakpoint:
         mate = by_id[call.mate_id]
         owner = call if call.bs.local.sort_key() <= mate.bs.local.sort_key() else mate
@@ -180,7 +181,7 @@ class _CoverageBuilder:
         self.pends: list[int] = []
 
     def add(self, read: pysam.AlignedSegment) -> None:
-        # all mapped records count (GRIDSS reads the raw file for coverage)
+        # every mapped non-duplicate record counts, secondary and supplementary too (as in GRIDSS)
         rs, re_ = read.reference_start + 1, read.reference_end
         self.rstarts.append(rs)
         self.rends.append(re_)  # read supports no break after p when rs <= p < re_
@@ -212,9 +213,9 @@ class SampleScan:
 
     def __init__(
         self,
-        path: str | None = None,
-        reference: str | None = None,
-        names: list[str] | None = None,
+        path: str,
+        reference: str,
+        names: list[str],
         *,
         filter_duplicates: bool = True,
         concordance: PairConcordance | None = None,
@@ -238,8 +239,6 @@ class SampleScan:
 
     def _fetch_window(self, tid: int, first: int, last: int):
         """Coverage for a span outside the scanned windows (e.g. a call whose CI grew after the position update)."""
-        if self._path is None:
-            return None
         if self._bam is None:
             self._bam = pysam.AlignmentFile(self._path, reference_filename=self._reference)
         cov = _CoverageBuilder(self._concordance)
@@ -258,8 +257,6 @@ class SampleScan:
             return 0, 0
         first, last = positions.start, positions.stop - 1
         win = self._find_window(tid, first, last) or self._fetch_window(tid, first, last)
-        if win is None:
-            return 0, 0
         _, _, _, starts, ends, pstarts, pends = win
         p = np.fromiter(positions, dtype=np.int64)
         reads = np.searchsorted(starts, p, side="right") - np.searchsorted(ends, p, side="right")
@@ -384,21 +381,20 @@ class Annotation:
         self.homology = info_value(call.record, "HOMSEQ") or ""
         if isinstance(self.homology, tuple):
             self.homology = self.homology[0] if self.homology else ""
-        self.imprecise = bool(info_value(call.record, "IMPRECISE", default=False))
+        self.imprecise = False  # set by CallBuilder._update_position
         self.cigar_bs: Breakend | Breakpoint = call.bs
         self.qual = 0.0
-        self.breakend_qual = 0.0
         self.info: dict[str, object] = {}
         self.fmt: list[dict[str, object]] = [{} for _ in range(n_samples)]
         self.filters: list[str] = []
 
 
 def _by_best_breakpoint(e: Evidence):
-    return (not e.exact, -e.qual, len(e.untemplated), e.eid)
+    return (-e.qual, len(e.untemplated), e.eid)
 
 
 def _by_best_breakend(e: Evidence):
-    return (not e.exact, -e.breakend_qual, -len(e.breakend_seq), e.eid)
+    return (-e.qual, -len(e.breakend_seq), e.eid)
 
 
 def make_support_cigar(blocks: list[tuple[int, int]], bs: Breakend) -> str:  # noqa: PLR0912
@@ -449,91 +445,63 @@ MATE_SHARED_INFO = ("ASSR", "ASRP", "VF")
 MATE_SHARED_FORMAT = ("QUAL", "ASSR", "ASRP", "VF")
 
 
+def _split_breakpoint_assemblies(support: list[Evidence]) -> tuple[list[Evidence], list[Evidence], list[Evidence]]:
+    """GRIDSS AS / RAS / CAS: assemblies anchored on this side, on the remote side, or by a supplementary only."""
+    a_s, ras, cas = [], [], []
+    for e in support:
+        if not e.involves_primary:
+            cas.append(e)
+        elif e.supplementary or (e.assembly.direction is not None and e.assembly.direction != e.bs.local.direction):
+            ras.append(e)
+        else:
+            a_s.append(e)
+    return a_s, ras, cas
+
+
 class CallBuilder:
-    def __init__(self, config: Config, n_samples: int, ref: ReferenceCache):
+    def __init__(self, config: Config, n_samples: int):
         self.config = config
         self.n = n_samples
-        self.ref = ref
         self.called_positions: dict[str, tuple[Breakpoint, str, str, bool]] = {}
 
-    def build(self, call: Call) -> Annotation:  # noqa: C901, PLR0912, PLR0915
-        cfg, n = self.config, self.n
-        overlap = cfg.required_read_and_assembly_breakpoint_overlap
+    def build(self, call: Call) -> Annotation:
+        """Rebuild a call from its assembly evidence.
+
+        ``allocate`` gives breakpoint calls only breakpoint (SR/IC) evidence and breakend calls only breakend (SC)
+        evidence, so a breakpoint call writes 0 in the breakend fields (BQ/BAQ/BASSR/BASRP/BVF) and a breakend
+        call writes 0 in the breakpoint fields (QUAL/ASSR/ASRP/VF in FORMAT, AS/RAS/CAS).
+        """
+        overlap = self.config.required_read_and_assembly_breakpoint_overlap
+        n, bp = self.n, call.is_breakpoint
         ann = Annotation(call, n)
-        seen = set()
-        support = []
-        for e in call.support:
-            if e.eid not in seen:
-                seen.add(e.eid)
-                support.append(e)
-        a_s, ras, cas, bas = [], [], [], []
-        for e in support:
-            if e.kind == "SC":
-                bas.append(e)
-            elif not e.involves_primary:
-                cas.append(e)
-            elif e.supplementary or (e.assembly.direction is not None and e.assembly.direction != e.bs.local.direction):
-                ras.append(e)
-            else:
-                a_s.append(e)
-        bp_evidence = [e for e in support if e.is_breakpoint]
-        be_evidence = [e for e in support if not e.is_breakpoint]
         info, fmt = ann.info, ann.fmt
+        if bp:
+            a_s, ras, cas = _split_breakpoint_assemblies(call.support)
+            assemblies = a_s + ras + cas
+            prorata = [sum(q) for q in zip(*(self._prorata(x, overlap) for x in (a_s, ras, cas)), strict=True)]
+        else:
+            a_s, ras, cas = [], [], []
+            assemblies = list(call.support)
+            prorata = self._prorata(assemblies, overlap)
 
         # quality
-        ann.breakend_qual = sum(e.breakend_qual for e in bas)
-        ann.qual = sum(e.qual for e in a_s + ras + cas) if call.is_breakpoint else ann.breakend_qual
+        ann.qual = sum(e.qual for e in assemblies)
         info["AS"], info["RAS"], info["CAS"] = len(a_s), len(ras), len(cas)
-        asq = self._prorata(a_s, overlap, use_breakend=False)
-        rasq = self._prorata(ras, overlap, use_breakend=False)
-        casq = self._prorata(cas, overlap, use_breakend=False)
-        basq = self._prorata(bas, overlap, use_breakend=True)
         for i in range(n):
-            fmt[i]["QUAL"] = asq[i] + rasq[i] + casq[i]
-            fmt[i]["BQ"] = fmt[i]["BAQ"] = basq[i]
+            fmt[i]["QUAL"] = prorata[i] if bp else 0.0
+            fmt[i]["BQ"] = fmt[i]["BAQ"] = 0.0 if bp else prorata[i]
         for key in ZERO_READ_SUPPORT:
             info[key] = 0
             for i in range(n):
                 fmt[i][key] = 0
 
-        # assembly read counts
-        totals = defaultdict(int)
-        for i in range(n):
-            asr = asrp = basr = basrp = 0
-            for e in a_s + ras + cas:
-                rp, _, s, _ = e.assembly.counts_at(e.contig_offset, overlap, i)
-                asr += s
-                asrp += rp
-            for e in bas:
-                rp, _, s, _ = e.assembly.counts_at(e.contig_offset, overlap, i)
-                basr += s
-                basrp += rp
-            fmt[i]["ASSR"], fmt[i]["ASRP"], fmt[i]["BASSR"], fmt[i]["BASRP"] = asr, asrp, basr, basrp
-            totals["ASSR"] += asr
-            totals["ASRP"] += asrp
-            totals["BASSR"] += basr
-            totals["BASRP"] += basrp
-        info.update(totals)
-
-        # fragments
-        vf_total = bvf_total = 0
-        for i in range(n):
-            bp_frags = set()
-            for e in bp_evidence:
-                bp_frags |= e.fragments(i, overlap)
-            be_frags = set()
-            for e in be_evidence:
-                be_frags |= e.fragments(i, overlap)
-            be_frags -= bp_frags
-            fmt[i]["VF"], fmt[i]["BVF"] = len(bp_frags), len(be_frags)
-            vf_total += len(bp_frags)
-            bvf_total += len(be_frags)
-        info["VF"], info["BVF"] = vf_total, bvf_total
+        self._add_read_counts(ann, assemblies, overlap)
+        self._add_fragment_counts(ann, assemblies, overlap)
 
         # strand bias of the reads supporting the assemblies
         reads = 0
         strand_reads = 0.0
-        for e in support:
+        for e in call.support:
             k = e.assembly.read_support_count()
             reads += k
             strand_reads += e.assembly.strand_bias * k
@@ -541,14 +509,14 @@ class CallBuilder:
             info["SB"] = strand_reads / reads
 
         # assembly ids
-        assemblies = sorted(a_s + ras + cas + bas, key=lambda e: e.assembly_name)
         if assemblies:
-            info["BEID"] = [e.assembly_name for e in assemblies]
-            info["BEIDL"] = [e.local_ca_offset for e in assemblies]
+            by_name = sorted(assemblies, key=lambda e: e.read_name)
+            info["BEID"] = [e.read_name for e in by_name]
+            info["BEIDL"] = [e.local_ca_offset for e in by_name]
 
-        self._update_position(ann, call, be_evidence, bp_evidence)
+        self._update_position(ann, call, assemblies)
 
-        blocks: list[tuple[int, int]] = []
+        blocks: list[tuple[int, int]] = []  # aligned blocks of supplementary breakpoint assemblies only (GRIDSS)
         for e in a_s + ras + cas:
             if e.supplementary:
                 blocks.extend(aligned_blocks(e.record_pos, list(e.record_cigar)))
@@ -558,22 +526,49 @@ class CallBuilder:
         self._filters(ann, call)
         return ann
 
-    def _prorata(self, assemblies: list[Evidence], overlap: int, *, use_breakend: bool) -> list[float]:
+    def _add_read_counts(self, ann: Annotation, assemblies: list[Evidence], overlap: int) -> None:
+        """Reads (ASSR / BASSR) and read pairs (ASRP / BASRP) rematched to the assemblies, per sample and in total."""
+        reads_key, pairs_key = ("ASSR", "ASRP") if ann.call.is_breakpoint else ("BASSR", "BASRP")
+        totals = dict.fromkeys(("ASSR", "ASRP", "BASSR", "BASRP"), 0)
+        for i in range(self.n):
+            counts = dict.fromkeys(totals, 0)
+            for e in assemblies:
+                rp, _, s, _ = e.assembly.counts_at(e.contig_offset, overlap, i)
+                counts[reads_key] += s
+                counts[pairs_key] += rp
+            ann.fmt[i].update(counts)
+            for key, value in counts.items():
+                totals[key] += value
+        ann.info.update(totals)
+
+    def _add_fragment_counts(self, ann: Annotation, assemblies: list[Evidence], overlap: int) -> None:
+        """Distinct supporting fragments (VF for breakpoints, BVF for breakends), per sample and in total."""
+        bp = ann.call.is_breakpoint
+        total = 0
+        for i in range(self.n):
+            frags = set()
+            for e in assemblies:
+                frags |= e.fragments(i, overlap)
+            ann.fmt[i]["VF"], ann.fmt[i]["BVF"] = (len(frags), 0) if bp else (0, len(frags))
+            total += len(frags)
+        ann.info["VF"], ann.info["BVF"] = (total, 0) if bp else (0, total)
+
+    def _prorata(self, assemblies: list[Evidence], overlap: int) -> list[float]:
         """Per-sample share of the assembly quality, in proportion to the sample's rematched read quality."""
         prorata = [0.0] * self.n
         for e in assemblies:
-            ass_qual = e.breakend_qual if use_breakend else e.qual
             breakdown = e.assembly.qual_by_category(e.contig_offset, overlap, self.n)
             bt = sum(breakdown)
             if bt != 0:
                 for i in range(self.n):
-                    prorata[i] += ass_qual * breakdown[i] / bt
+                    prorata[i] += e.qual * breakdown[i] / bt
         return prorata
 
-    def _update_position(self, ann: Annotation, call: Call, be_evidence, bp_evidence) -> None:
+    def _update_position(self, ann: Annotation, call: Call, evidence: list[Evidence]) -> None:
+        """Call position, inserted sequence and homology from the best evidence; imprecise without evidence."""
         if not call.is_breakpoint:
-            best = min(be_evidence, key=_by_best_breakend, default=None)
-            if best is not None and best.exact:
+            best = min(evidence, key=_by_best_breakend, default=None)
+            if best is not None:
                 ann.bs = ann.cigar_bs = best.bs
                 ann.untemplated = best.breakend_seq
                 ann.imprecise = False
@@ -583,8 +578,8 @@ class CallBuilder:
             return
         np_ = self.called_positions.pop(call.event, None) if call.event else None
         if np_ is None:
-            best = min(bp_evidence, key=_by_best_breakpoint, default=None)
-            if best is not None and best.exact:
+            best = min(evidence, key=_by_best_breakpoint, default=None)
+            if best is not None:
                 nominal = ann.cigar_bs = best.bs.centre_aligned()
                 untemplated = best.untemplated
                 homo = best.homology_sequence()
@@ -642,7 +637,7 @@ class CallBuilder:
         return changed
 
     def _filters(self, ann: Annotation, call: Call) -> None:
-        """GRIDSS filters reachable with the Ultima configuration (calling unassembled calls, no bias filters)."""
+        """GRIDSS filters reachable with the Ultima configuration (NO_ASSEMBLY and the bias filters are off)."""
         cfg = self.config
         info = ann.info
         f = ann.filters
@@ -660,7 +655,7 @@ class CallBuilder:
             if ann.qual < cfg.breakpoint_low_quality:
                 f.append("LOW_QUAL")
         else:
-            if ann.breakend_qual < cfg.min_score:
+            if ann.qual < cfg.min_score:
                 f.append("INSUFFICIENT_SUPPORT")
             if info["BVF"] < cfg.min_reads:
                 f.append("SINGLE_SUPPORT")
@@ -772,7 +767,7 @@ def annotate_allele_fraction(ann: Annotation, rp_exclusion_threshold: int | None
 
 
 # ---------------------------------------------------------------------------------------------- output
-INT_INFO = {
+INT_FIELDS = {
     "AS",
     "RAS",
     "CAS",
@@ -873,21 +868,17 @@ def write_record(  # noqa: C901, PLR0912
         info["HOMSEQ"] = ann.homology
         info["HOMLEN"] = len(ann.homology)
     for key, value in ann.info.items():
-        if isinstance(value, list):
-            info[key] = value
-        elif key in INT_INFO:
+        if key in INT_FIELDS:
             info[key] = int(value)
         elif key == "SB":
             info[key] = float(value)
-        else:
-            info[key] = (
-                _fmt_float(float(value)) if isinstance(value, int | float) and not isinstance(value, bool) else value
-            )
+        else:  # lists (BEID, BEIDL, IHOMPOS) and SC
+            info[key] = value
     for i, sample in enumerate(rec.samples.values()):
         sample["GT"] = (None,)
         for key in sorted(ann.fmt[i]):
             v = ann.fmt[i][key]
-            sample[key] = int(v) if key in INT_INFO else (round(float(v), 3) if key == "AF" else _fmt_float(float(v)))
+            sample[key] = int(v) if key in INT_FIELDS else (round(float(v), 3) if key == "AF" else _fmt_float(float(v)))
     for flt in ann.filters:
         rec.filter.add(flt)
     if not ann.filters:
@@ -913,7 +904,11 @@ def run(args: argparse.Namespace) -> None:  # noqa: C901, PLR0912, PLR0915
     sample_metrics: list[LibraryMetrics | None] = []
     for i, path in enumerate(inputs):
         if metrics_files:
-            sample_metrics.append(LibraryMetrics.from_json(metrics_files[i]))
+            m = LibraryMetrics.from_json(metrics_files[i])
+            if not m.read_pairs and is_paired_end(path, args.reference):
+                # without pairs every same-contig pair would count for REFPAIR
+                raise ValueError(f"{path} is paired-end but {metrics_files[i]} has no read pairs")
+            sample_metrics.append(m)
         elif is_paired_end(path, args.reference):
             # REFPAIR needs the library insert size distribution
             raise ValueError(f"{path} is paired-end: give its --metrics (from sv_collect_metrics)")
@@ -969,7 +964,7 @@ def run(args: argparse.Namespace) -> None:  # noqa: C901, PLR0912, PLR0915
         min_fs = min(c.min_concordant_fragment_size for c in pe)
         rp_threshold = max_fs + (max_fs - min_fs)
 
-    builder = CallBuilder(config, len(columns), ref)
+    builder = CallBuilder(config, len(columns))
     annotations = []
     for call in sorted(
         (c for c in calls if c.owned),
@@ -1012,7 +1007,8 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     p.add_argument(
         "--metrics",
         action="append",
-        help="Per-input metrics JSON (sv_collect_metrics); required for paired-end inputs",
+        help="Metrics JSON of each input (sv_collect_metrics), once per --input (all or none); "
+        "required when an input is paired-end",
     )
     p.add_argument("--blacklist", help="BED of regions to ignore evidence from")
     p.add_argument("--threads", type=int, default=1, help="htslib decompression threads (per process)")
@@ -1097,11 +1093,9 @@ def run_parallel(args: argparse.Namespace) -> None:
 def _merge_chunks(outputs: list[str], output_vcf: str, tid_of: dict[str, int], order: dict[str, int]) -> None:
     header: list[str] = []
     body: list[tuple[tuple[int, int, int], str]] = []
-    for i, path in enumerate(outputs):
-        with pysam.BGZFile(path) if path.endswith(".gz") else open(path) as fh:
+    for i, path in enumerate(outputs):  # chunk outputs are plain text
+        with open(path) as fh:
             for line in fh:
-                if isinstance(line, bytes):
-                    line = line.decode()  # noqa: PLW2901
                 if line.startswith("#"):
                     if i == 0:
                         header.append(line)
