@@ -12,11 +12,12 @@ Port of ``link_breakpoints.R --fulloutput`` and the parts of libgridss.R it runs
 5. a pair of linked single breakends becomes one breakpoint (MATEID, EVENT, joined ALT); linked insertions get the
    summed QUAL and the union of their filters.
 
-The output is the R output (see ``vcf_text``) on references whose contigs are named ``chr...``: R converts the
-contig names to UCSC style before reading the reference, so on other references it updates no REF and finds no
-equivalent calls, while this port reads the reference with the names as they are. Known R quirks are reproduced on
-purpose and marked "R quirk"; fixing them changes the output and is a separate decision. Fixed so far: the joined
-ALT of two linked single breakends names the contig (R writes chr23 for chrX, chrY and chrM).
+The output is the R output (see ``vcf_text``; the header declares only the FILTERs written here) on references
+whose contigs are named ``chr...``: R converts the contig names to UCSC style before reading the reference, so on
+other references it updates no REF and finds no equivalent calls, while this port reads the reference with the names
+as they are. Known R quirks are reproduced on purpose and marked "R quirk"; fixing them changes the output and is a
+separate decision. Fixed so far: the joined ALT of two linked single breakends names the contig (R writes chr23 for
+chrX, chrY and chrM).
 
 Transitive linking is not ported: with the arguments link_breakpoints.R uses, a path can only start at an imprecise
 breakpoint and only pass through precise ones, and its first hop must be both, so ``transitive_breakpoints`` always

@@ -76,7 +76,8 @@ linked (germline) or GRIPSS (somatic) VCF. Their arguments have the names of the
 a `.tbi` index; any other name is written as a plain VCF.
 
 On references whose contigs are named `chr...`, their output matches the R output (records and header), apart from
-two R bugs that are fixed (marked in the code).
+two R bugs that are fixed (marked in the code) and the FILTER definitions `link_breakpoints.R` declares but never
+writes on the germline path, which `sv_link` leaves out.
 
 They need no R or Bioconductor and run in seconds to a few minutes on a WGS sample.
 
