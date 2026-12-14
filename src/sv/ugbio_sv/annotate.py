@@ -663,7 +663,6 @@ def _sw_matrix():
 
 
 def inexact_homology(ref: ReferenceCache, bp: Breakpoint, inserted: str, config: Config) -> tuple[int, int]:
-    sw_matrix = _sw_matrix()
     bp = bp.nominal_position()
     if bp.local.direction == BWD:
         inserted = reverse_complement(inserted)
@@ -682,24 +681,24 @@ def inexact_homology(ref: ReferenceCache, bp: Breakpoint, inserted: str, config:
     remote_bs_seq = reverse_complement(_anchor_sequence(ref, bp.remote, seq_len))
     remote_ref = reverse_complement(_anchor_sequence(ref, bp.remote.advance(ref_len), ref_len))
     breakend = local_bs_seq + inserted + remote_bs_seq
+    if not breakend:
+        return 0, 0
     local = local_seq + local_ref
     remote = remote_ref + remote_seq
-    local_hom = remote_hom = 0
-    if breakend:
-        if local:
-            r = parasail.sw_trace_striped_16(breakend, local, 6, 1, sw_matrix)
-            start_clip, end_clip = r.cigar.beg_query, len(breakend) - 1 - r.end_query
-            remote_hom = max(0, len(remote_bs_seq) - end_clip)
-            if start_clip > 0:
-                remote_hom = 0
-        if remote:
-            rb, rr = reverse_complement(breakend), reverse_complement(remote)
-            r = parasail.sw_trace_striped_16(rb, rr, 6, 1, sw_matrix)
-            start_clip, end_clip = r.cigar.beg_query, len(rb) - 1 - r.end_query
-            local_hom = max(0, len(local_bs_seq) - end_clip)
-            if start_clip > 0:
-                local_hom = 0
+    remote_hom = _sw_overhang(breakend, local, len(remote_bs_seq)) if local else 0
+    local_hom = (
+        _sw_overhang(reverse_complement(breakend), reverse_complement(remote), len(local_bs_seq)) if remote else 0
+    )
     return local_hom, remote_hom
+
+
+def _sw_overhang(query: str, target: str, tail: int) -> int:
+    """How many of the last ``tail`` query bases the Smith-Waterman alignment to ``target`` covers (0 unless the
+    alignment starts at the query start)."""
+    r = parasail.sw_trace_striped_16(query, target, 6, 1, _sw_matrix())
+    if r.cigar.beg_query > 0:
+        return 0
+    return max(0, tail - (len(query) - 1 - r.end_query))
 
 
 def call_event_size(bp: Breakpoint, untemplated: str) -> int | None:
