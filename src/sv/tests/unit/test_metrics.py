@@ -1,7 +1,7 @@
-"""LibraryMetrics: insert size histogram and its trimming."""
+"""LibraryMetrics: insert size histogram, its trimming and the concordant fragment size range."""
 
 import pysam
-from ugbio_sv.metrics import LibraryMetrics, _histogram_median
+from ugbio_sv.metrics import LibraryMetrics, _histogram_median, insert_size_bounds
 
 
 def test_histogram_median_matches_htsjdk():
@@ -13,6 +13,13 @@ def test_finalise_trims_insert_histogram_to_median_plus_10_mad():
     m = LibraryMetrics(insert_sizes={**dict.fromkeys(range(290, 311), 100), 5000: 1})
     m.finalise()
     assert 5000 not in m.insert_sizes and max(m.insert_sizes) == 310
+    assert (m.min_fragment_size, m.max_fragment_size) == (290, 310)
+
+
+def test_insert_size_bounds_inverse_cdf():
+    hist = {100: 1, 200: 98, 300: 1}
+    assert insert_size_bounds(hist, 0.99) == (100, 300)
+    assert insert_size_bounds(hist, 0.9) == (200, 200)
 
 
 def _segment(header, **kw):

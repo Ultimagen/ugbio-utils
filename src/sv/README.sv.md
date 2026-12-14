@@ -60,8 +60,9 @@ sv_annotate \
 - `--processes N` splits the genome into chunks and annotates them in parallel. A chunk owns the events whose lowest
   breakend starts inside it, so the output is identical to a single-process run.
 
-`sv_collect_metrics` gives the same values as GRIDSS `CollectGridssMetrics` (read and pair counts, read lengths,
-insert size histogram, PCT_CHIMERAS). `--processes N` splits the genome into chunks and counts each read once.
+`sv_collect_metrics` gives the same values as GRIDSS `CollectGridssMetrics`: the pair count, the read lengths, the
+concordant fragment size range (the central 99.5% of the insert size histogram) and PCT_CHIMERAS. `--processes N`
+splits the genome into chunks and counts each read once.
 `--alignment_summary_metrics` writes PCT_CHIMERAS in the Picard table format, for the pipeline QC gate.
 
 ```bash

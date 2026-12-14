@@ -1,8 +1,9 @@
 """Per-sample library metrics (the ``sv_collect_metrics`` JSON).
 
-The annotation needs the read lengths and, for paired-end libraries, the insert size distribution: concordant pairs
-give the REFPAIR reference support and the allele fraction leaves REFPAIR out for events shorter than the fragments.
-The chimeric read rate feeds the pipeline's read quality gate.
+The annotation needs the read lengths and, for paired-end libraries, the concordant fragment size range (the central
+99.5% of the FR insert size histogram, as GRIDSS): concordant pairs give the REFPAIR reference support, and the allele
+fraction leaves REFPAIR out for events shorter than the fragments. The chimeric read rate feeds the pipeline's read
+quality gate. The histogram is only collected; the JSON keeps the range.
 """
 
 from __future__ import annotations
@@ -12,14 +13,16 @@ import math
 from dataclasses import dataclass, field, fields
 from pathlib import Path
 
+import numpy as np
 import pysam
 from ugbio_sv.geometry import end_clip, start_clip
-from ugbio_sv.pairs import record_fragment_size
 
 HQ_MAPQ = 20  # Picard AlignmentSummaryMetricsCollector MAPPING_QUALITY_THRESHOLD
 CHIMERA_MAX_INSERT = 100000  # Picard ChimeraUtil.DEFAULT_INSERT_SIZE_LIMIT
+# GRIDSS READ_PAIR_CONCORDANT_PERCENT default is the Java float 0.995f
+CONCORDANT_PERCENT = float(np.float32(0.995))
 # SAM flags
-_PAIRED, _PROPER_PAIR, _UNMAPPED, _MATE_UNMAPPED, _READ1 = 0x1, 0x2, 0x4, 0x8, 0x40
+_PAIRED, _UNMAPPED, _MATE_UNMAPPED, _READ1 = 0x1, 0x4, 0x8, 0x40
 _SECONDARY, _QCFAIL, _DUPLICATE, _SUPPLEMENTARY = 0x100, 0x200, 0x400, 0x800
 
 
@@ -28,19 +31,18 @@ class LibraryMetrics:
     """Counts collected over the input reads."""
 
     # CollectIdsvMetrics
-    reads: int = 0
     max_read_length: int = 0
     max_read_mapped_length: int = 0
     read_pairs: int = 0
-    min_proper_pair_fragment_length: int | None = None
-    max_proper_pair_fragment_length: int | None = None
-    # CollectInsertSizeMetrics (FR orientation, trimmed to median + 10 MAD by finalise)
-    insert_sizes: dict[int, int] = field(default_factory=dict)
-    insert_sizes_trimmed: bool = False
+    # concordant fragment size range, from the insert size histogram by finalise (0: no FR pairs)
+    min_fragment_size: int = 0
+    max_fragment_size: int = 0
     # CollectAlignmentSummaryMetrics (PCT_CHIMERAS) for the QC gate
-    pf_reads_aligned: int = 0
     chimeras: int = 0
     chimeras_denominator: int = 0
+
+    # CollectInsertSizeMetrics histogram (FR orientation); not written to the JSON
+    insert_sizes: dict[int, int] = field(default_factory=dict)
 
     @property
     def pct_chimeras(self) -> float:
@@ -63,20 +65,11 @@ class LibraryMetrics:
             if cigar:
                 span = read.reference_end - read.reference_start + start_clip(cigar) + end_clip(cigar)
                 self.max_read_mapped_length = max(self.max_read_mapped_length, span)
-        if not primary:
-            return
-        self.reads += 1
-        if flag & _PAIRED:
+        if primary and flag & _PAIRED:
             self._add_pair(read, flag)
 
     def _add_pair(self, read: pysam.AlignedSegment, flag: int) -> None:
-        """CollectIdsvMetrics pair fields and the CollectInsertSizeMetrics histogram, for a primary paired record."""
-        if flag & _PROPER_PAIR:
-            fs = abs(record_fragment_size(read))
-            if self.max_proper_pair_fragment_length is None or fs > self.max_proper_pair_fragment_length:
-                self.max_proper_pair_fragment_length = fs
-            if self.min_proper_pair_fragment_length is None or fs < self.min_proper_pair_fragment_length:
-                self.min_proper_pair_fragment_length = fs
+        """CollectIdsvMetrics pair count and the CollectInsertSizeMetrics histogram, for a primary paired record."""
         if flag & _READ1:
             self.read_pairs += 1
         elif not flag & (_UNMAPPED | _MATE_UNMAPPED) and read.template_length != 0 and _pair_orientation_fr(read):
@@ -86,7 +79,6 @@ class LibraryMetrics:
 
     def _add_alignment_summary(self, read: pysam.AlignedSegment, flag: int) -> None:
         """CollectAlignmentSummaryMetrics, for a mapped primary PF record."""
-        self.pf_reads_aligned += 1
         if flag & _PAIRED and not flag & _MATE_UNMAPPED:
             try:
                 mate_mq = read.get_tag("MQ")
@@ -108,36 +100,27 @@ class LibraryMetrics:
 
     def merge(self, other: LibraryMetrics) -> None:
         """Add the counts of ``other`` (e.g. metrics collected in parallel over disjoint regions)."""
-        for key in (
-            "reads",
-            "read_pairs",
-            "pf_reads_aligned",
-            "chimeras",
-            "chimeras_denominator",
-        ):
+        for key in ("read_pairs", "chimeras", "chimeras_denominator"):
             setattr(self, key, getattr(self, key) + getattr(other, key))
         self.max_read_length = max(self.max_read_length, other.max_read_length)
         self.max_read_mapped_length = max(self.max_read_mapped_length, other.max_read_mapped_length)
-        for key, pick in (("min_proper_pair_fragment_length", min), ("max_proper_pair_fragment_length", max)):
-            vals = [v for v in (getattr(self, key), getattr(other, key)) if v is not None]
-            setattr(self, key, pick(vals) if vals else None)
         for size, c in other.insert_sizes.items():
             self.insert_sizes[size] = self.insert_sizes.get(size, 0) + c
 
     def finalise(self, deviations: float = 10.0) -> None:
-        """Trim the insert size histogram to median + deviations * MAD (Picard CollectInsertSizeMetrics output)."""
-        if self.insert_sizes and not self.insert_sizes_trimmed:
-            median = _histogram_median(self.insert_sizes)
-            mad = _histogram_median(_deviation_histogram(self.insert_sizes, median))
-            width = int(median + deviations * mad)
-            self.insert_sizes = {k: v for k, v in self.insert_sizes.items() if k <= width}
-        self.insert_sizes_trimmed = True
+        """Trim the insert size histogram to median + deviations * MAD (Picard CollectInsertSizeMetrics output) and
+        set the concordant fragment size range from it (GRIDSS ``PercentageReadPairConcordanceCalculator``)."""
+        if not self.insert_sizes:
+            return
+        median = _histogram_median(self.insert_sizes)
+        mad = _histogram_median(_deviation_histogram(self.insert_sizes, median))
+        width = int(median + deviations * mad)
+        self.insert_sizes = {k: v for k, v in self.insert_sizes.items() if k <= width}
+        self.min_fragment_size, self.max_fragment_size = insert_size_bounds(self.insert_sizes, CONCORDANT_PERCENT)
 
     # ------------------------------------------------------------------ io
     def to_json(self, path: str | Path) -> None:
-        self.finalise()
-        payload = dict(self.__dict__)
-        payload["insert_sizes"] = {str(k): v for k, v in self.insert_sizes.items()}
+        payload = {f.name: getattr(self, f.name) for f in fields(self) if f.name != "insert_sizes"}
         payload["pct_chimeras"] = self.pct_chimeras
         Path(path).write_text(json.dumps(payload, indent=1))
 
@@ -145,9 +128,7 @@ class LibraryMetrics:
     def from_json(path: str | Path) -> LibraryMetrics:
         payload = json.loads(Path(path).read_text())
         payload.pop("pct_chimeras", None)
-        payload["insert_sizes"] = {int(k): v for k, v in payload.get("insert_sizes", {}).items()}
-        known = {f.name for f in fields(LibraryMetrics)}
-        return LibraryMetrics(**{k: v for k, v in payload.items() if k in known})
+        return LibraryMetrics(**payload)
 
 
 def _pair_orientation_fr(read: pysam.AlignedSegment) -> bool:
@@ -160,6 +141,23 @@ def _pair_orientation_fr(read: pysam.AlignedSegment) -> bool:
         positive_five_prime = read.reference_start + 1
         negative_five_prime = read.reference_start + 1 + read.template_length
     return positive_five_prime < negative_five_prime
+
+
+def insert_size_bounds(hist: dict[int, int], concordant_percent: float) -> tuple[int, int]:
+    """Apache ``inverseCumulativeProbability`` (smallest x with CDF(x) >= p) at both tails."""
+    sizes = sorted(hist)
+    total = float(sum(hist.values()))
+    tail = (1.0 - concordant_percent) / 2
+
+    def inverse(p: float) -> int:
+        cum = 0.0
+        for s in sizes:
+            cum += hist[s] / total
+            if cum >= p:
+                return s
+        return sizes[-1]
+
+    return inverse(tail), inverse(1.0 - tail)
 
 
 def _histogram_median(hist: dict[float, int]) -> float:

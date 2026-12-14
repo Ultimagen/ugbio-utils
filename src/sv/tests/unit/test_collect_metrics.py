@@ -67,7 +67,7 @@ def _args(**kw):
 def test_processes_and_chunks_give_the_whole_file_metrics(bam):
     whole = cm.collect(_args(input=bam))
     chunked = cm.collect(_args(input=bam, processes=2))
-    assert whole.reads == 2 * 20 + 2 + 2  # the supplementary is not counted, the unplaced reads are
+    assert whole.read_pairs == 20 + 1 + 1  # the supplementary is not counted, the unplaced pair is
     assert chunked.__dict__ == whole.__dict__
 
 
@@ -84,7 +84,7 @@ def test_tasks_cut_long_contigs_and_group_small_ones():
 
 
 def test_alignment_summary_table_is_read_by_the_chimeric_rate_check(tmp_path):
-    m = LibraryMetrics(read_pairs=1, pf_reads_aligned=4, chimeras=1, chimeras_denominator=4)
+    m = LibraryMetrics(read_pairs=1, chimeras=1, chimeras_denominator=4)
     cm.write_alignment_summary(m, str(tmp_path / "a"))
     lines = (tmp_path / "a").read_text().splitlines()
     row = dict(zip(lines[1].split("\t"), lines[2].split("\t"), strict=True))

@@ -260,7 +260,7 @@ def test_paired_end_reference_pairs(paired):
     s = paired
     metrics = LibraryMetrics.from_json(s["metrics"])
     assert metrics.read_pairs == 2 * N_PAIR
-    assert metrics.insert_sizes == {FRAGMENT: 2 * N_PAIR}
+    assert (metrics.min_fragment_size, metrics.max_fragment_size) == (FRAGMENT, FRAGMENT)
     argv = _argv(s, "--input", str(s["reads"]), "--metrics", str(s["metrics"]), "--output_vcf", str(s["out"]))
     annotate.main(argv)
     with pysam.VariantFile(str(s["out"])) as vcf:
@@ -293,6 +293,14 @@ def test_paired_end_metrics_without_pairs(paired, tmp_path):
     LibraryMetrics().to_json(empty)
     with pytest.raises(ValueError, match="has no read pairs"):
         annotate.main(_argv(s, "--input", str(s["reads"]), "--metrics", str(empty), "--output_vcf", str(s["out"])))
+
+
+def test_paired_end_metrics_without_fragment_sizes(paired, tmp_path):
+    s = paired
+    no_fr = tmp_path / "no_fr.json"
+    LibraryMetrics(read_pairs=5).to_json(no_fr)
+    with pytest.raises(ValueError, match="has no fragment sizes"):
+        annotate.main(_argv(s, "--input", str(s["reads"]), "--metrics", str(no_fr), "--output_vcf", str(s["out"])))
 
 
 def _split_bam(path, parts):

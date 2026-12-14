@@ -2,8 +2,9 @@
 
 Collects, in one pass over the reads:
 
-* read/pair counts, maximum read lengths and proper pair fragment bounds (CollectIdsvMetrics),
-* the FR insert size histogram (CollectInsertSizeMetrics), used for read pair concordance (REFPAIR),
+* the pair count and maximum read lengths (CollectIdsvMetrics),
+* the concordant fragment size range, the central 99.5% of the FR insert size histogram (CollectInsertSizeMetrics),
+  used for read pair concordance (REFPAIR),
 * PCT_CHIMERAS (CollectAlignmentSummaryMetrics), used by the pipeline QC gate.
 
 The output JSON is read by ``sv_annotate --metrics``.
@@ -85,11 +86,12 @@ def collect(args: argparse.Namespace) -> LibraryMetrics:
                 n += count
     metrics.finalise()
     logger.info(
-        "%d records: %d reads, %d pairs, max read length %d, PCT_CHIMERAS %.4f",
+        "%d records: %d pairs, max read length %d, fragment size %d-%d, PCT_CHIMERAS %.4f",
         n,
-        metrics.reads,
         metrics.read_pairs,
         metrics.max_read_length,
+        metrics.min_fragment_size,
+        metrics.max_fragment_size,
         metrics.pct_chimeras,
     )
     return metrics
@@ -97,8 +99,8 @@ def collect(args: argparse.Namespace) -> LibraryMetrics:
 
 def write_alignment_summary(metrics: LibraryMetrics, path: str) -> None:
     """The Picard ``alignment_summary_metrics`` columns read by the pipeline's chimeric rate check."""
-    columns = ["CATEGORY", "PF_READS_ALIGNED", "PCT_CHIMERAS"]
-    row = ["PAIR" if metrics.read_pairs else "UNPAIRED", str(metrics.pf_reads_aligned), f"{metrics.pct_chimeras:.6f}"]
+    columns = ["CATEGORY", "PCT_CHIMERAS"]
+    row = ["PAIR" if metrics.read_pairs else "UNPAIRED", f"{metrics.pct_chimeras:.6f}"]
     with open(path, "w") as out:
         out.write("## METRICS CLASS\tpicard.analysis.AlignmentSummaryMetrics\n")
         out.write("\t".join(columns) + "\n" + "\t".join(row) + "\n\n")

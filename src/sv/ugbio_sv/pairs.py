@@ -11,15 +11,11 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
-import numpy as np
 import pysam
 from ugbio_sv.geometry import HARD, end_clip, parse_cigar, read_length, ref_length, start_clip
 
 if TYPE_CHECKING:
     from ugbio_sv.metrics import LibraryMetrics
-
-# GRIDSS READ_PAIR_CONCORDANT_PERCENT default is the Java float 0.995f
-CONCORDANT_PERCENT = float(np.float32(0.995))
 
 
 @dataclass(slots=True)
@@ -31,7 +27,6 @@ class Alignment:
     cigar: tuple  # () when unknown
     negative: bool
     unmapped: bool
-    proper_pair: bool
     mate_tid: int
     mate_start: int
     mate_negative: bool
@@ -59,7 +54,6 @@ def record_alignment(record: pysam.AlignedSegment) -> Alignment:
         cigar=tuple(record.cigartuples or ()),
         negative=record.is_reverse,
         unmapped=record.is_unmapped,
-        proper_pair=record.is_proper_pair,
         mate_tid=record.next_reference_id,
         mate_start=record.next_reference_start + 1,
         mate_negative=record.mate_is_reverse,
@@ -69,45 +63,21 @@ def record_alignment(record: pysam.AlignedSegment) -> Alignment:
 
 
 class PairConcordance:
-    """GRIDSS ``PercentageReadPairConcordanceCalculator`` (insert size histogram) or SAM proper-pair flag fallback."""
+    """GRIDSS ``PercentageReadPairConcordanceCalculator``: a pair is concordant if it is FR on one contig and its
+    fragment size is in the library's concordant range (``sv_collect_metrics``)."""
 
-    def __init__(self, metrics: LibraryMetrics, concordant_percent: float = CONCORDANT_PERCENT):
-        self.use_flag = not metrics.insert_sizes
-        if self.use_flag:
-            self.min_fragment = max(1, metrics.min_proper_pair_fragment_length or metrics.max_read_length)
-            self.max_fragment = metrics.max_proper_pair_fragment_length or metrics.max_read_length
-        else:
-            lo, hi = insert_size_bounds(metrics.insert_sizes, concordant_percent)
-            self.min_fragment, self.max_fragment = max(1, lo), hi
+    def __init__(self, metrics: LibraryMetrics):
+        self.min_fragment, self.max_fragment = max(1, metrics.min_fragment_size), metrics.max_fragment_size
         # SAMEvidenceSource.getMaxConcordantFragmentSize / getMinConcordantFragmentSize
         self.max_concordant_fragment_size = max(
             metrics.max_read_length, metrics.max_read_mapped_length, self.max_fragment
         )
-        self.min_concordant_fragment_size = max(1, self.min_fragment)
+        self.min_concordant_fragment_size = self.min_fragment
 
     def is_concordant(self, a: Alignment) -> bool:
-        if self.use_flag:
-            return a.proper_pair
         if a.unmapped or a.mate_unmapped or a.tid != a.mate_tid or a.negative == a.mate_negative:
             return False
         return self.min_fragment <= estimate_fragment_size(a) <= self.max_fragment
-
-
-def insert_size_bounds(hist: dict[int, int], concordant_percent: float) -> tuple[int, int]:
-    """Apache ``inverseCumulativeProbability`` (smallest x with CDF(x) >= p) at both tails."""
-    sizes = sorted(hist)
-    total = float(sum(hist.values()))
-    tail = (1.0 - concordant_percent) / 2
-
-    def inverse(p: float) -> int:
-        cum = 0.0
-        for s in sizes:
-            cum += hist[s] / total
-            if cum >= p:
-                return s
-        return sizes[-1]
-
-    return inverse(tail), inverse(1.0 - tail)
 
 
 def estimate_fragment_size(a: Alignment) -> int:

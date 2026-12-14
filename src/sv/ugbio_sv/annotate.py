@@ -908,6 +908,8 @@ def run(args: argparse.Namespace) -> None:  # noqa: C901, PLR0912, PLR0915
             if not m.read_pairs and is_paired_end(path, args.reference):
                 # without pairs every same-contig pair would count for REFPAIR
                 raise ValueError(f"{path} is paired-end but {metrics_files[i]} has no read pairs")
+            if m.read_pairs and not m.max_fragment_size:
+                raise ValueError(f"{metrics_files[i]} has no fragment sizes (no FR pair with both mates mapped)")
             sample_metrics.append(m)
         elif is_paired_end(path, args.reference):
             # REFPAIR needs the library insert size distribution
@@ -957,7 +959,7 @@ def run(args: argparse.Namespace) -> None:  # noqa: C901, PLR0912, PLR0915
     allocate(calls, evidence, config)
 
     rp_threshold = None
-    pe = [c for c in concordances if c is not None and not c.use_flag]
+    pe = [c for c in concordances if c is not None]
     if pe:
         # AlleleFractionAnnotator: REFPAIR is ignored for events smaller than maxFS + (maxFS - minFS)
         max_fs = max(c.max_concordant_fragment_size for c in pe)
