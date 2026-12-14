@@ -419,7 +419,8 @@ class EvidenceFactory:
         local_ca = ChimericAlignment(ctx.tid, ctx.pos, ctx.negative, ctx.cigar, record.mapping_quality)
         loc = location.local if isinstance(location, Breakpoint) else location
         strand = "-" if ctx.negative else "+"
-        eid = f"{ctx.name}/{record.flag & 0xC0}/{ctx.tid}:{ctx.pos}{strand}/{kind}{loc.direction}{side}"
+        segment = record.flag & (pysam.FREAD1 | pysam.FREAD2)
+        eid = f"{ctx.name}/{segment}/{ctx.tid}:{ctx.pos}{strand}/{kind}{loc.direction}{side}"
         ev = Evidence(
             kind=kind,
             eid=eid,

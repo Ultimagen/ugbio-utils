@@ -20,9 +20,6 @@ HQ_MAPQ = 20  # Picard AlignmentSummaryMetricsCollector MAPPING_QUALITY_THRESHOL
 CHIMERA_MAX_INSERT = 100000  # Picard ChimeraUtil.DEFAULT_INSERT_SIZE_LIMIT
 # GRIDSS READ_PAIR_CONCORDANT_PERCENT default is the Java float 0.995f
 CONCORDANT_PERCENT = float(np.float32(0.995))
-# SAM flags
-_PAIRED, _UNMAPPED, _MATE_UNMAPPED, _READ1 = 0x1, 0x4, 0x8, 0x40
-_SECONDARY, _QCFAIL, _DUPLICATE, _SUPPLEMENTARY = 0x100, 0x200, 0x400, 0x800
 
 
 @dataclass
@@ -47,28 +44,27 @@ class LibraryMetrics:
 
     def add_read(self, read: pysam.AlignedSegment) -> None:
         """Accumulate one record with the semantics of the GRIDSS / Picard metric collectors."""
-        flag = read.flag
-        primary = not flag & (_SECONDARY | _SUPPLEMENTARY)
-        unmapped = flag & _UNMAPPED
-        if primary and not flag & _QCFAIL and not unmapped:
-            self._add_alignment_summary(read, flag)
-        if flag & _DUPLICATE:
+        primary = not (read.is_secondary or read.is_supplementary)
+        unmapped = read.is_unmapped
+        if primary and not read.is_qcfail and not unmapped:
+            self._add_alignment_summary(read)
+        if read.is_duplicate:
             return
         length = read.query_length or 0
         if not unmapped and (cigar := read.cigartuples):
             length = max(length, read.reference_end - read.reference_start + start_clip(cigar) + end_clip(cigar))
         self.max_read_length = max(self.max_read_length, length)
-        if not primary or not flag & _PAIRED:
+        if not primary or not read.is_paired:
             return
-        if flag & _READ1:
+        if read.is_read1:
             self.read_pairs += 1
-        elif not flag & (_UNMAPPED | _MATE_UNMAPPED) and read.template_length != 0 and _pair_orientation_fr(read):
+        elif not unmapped and not read.mate_is_unmapped and read.template_length != 0 and _pair_orientation_fr(read):
             size = abs(read.template_length)
             self.insert_sizes[size] = self.insert_sizes.get(size, 0) + 1
 
-    def _add_alignment_summary(self, read: pysam.AlignedSegment, flag: int) -> None:
+    def _add_alignment_summary(self, read: pysam.AlignedSegment) -> None:
         """CollectAlignmentSummaryMetrics, for a mapped primary PF record."""
-        if flag & _PAIRED and not flag & _MATE_UNMAPPED:
+        if read.is_paired and not read.mate_is_unmapped:
             try:
                 mate_mq = read.get_tag("MQ")
             except KeyError:

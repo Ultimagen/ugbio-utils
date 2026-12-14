@@ -191,14 +191,17 @@ def fragment_size(read: pysam.AlignedSegment) -> int:
     The mate is only known through the record's mate fields and the optional ``MC`` tag. Without ``MC`` a reverse
     read takes the mate start as the mate's unclipped start, and a forward read assumes the mate has the same read
     length (with hard clips) as the read itself."""
-    flag = read.flag
-    # unmapped / mate unmapped, other contig, same strand
-    if flag & 0xC or read.reference_id != read.next_reference_id or bool(flag & 0x10) == bool(flag & 0x20):
+    if (
+        read.is_unmapped
+        or read.mate_is_unmapped
+        or read.reference_id != read.next_reference_id
+        or read.is_reverse == read.mate_is_reverse
+    ):
         return 0
     cigar = read.cigartuples or ()
     mc = parse_cigar(read.get_tag("MC")) if read.has_tag("MC") else None
     mate_start = read.next_reference_start + 1
-    if flag & 0x10:  # reverse: from the mate's (unclipped) start to this read's unclipped end
+    if read.is_reverse:  # from the mate's (unclipped) start to this read's unclipped end
         r2start = mate_start if mc is None else mate_start - start_clip(mc)
         return read.reference_start + ref_length(cigar) + end_clip(cigar) - r2start + 1
     if mc is None:
