@@ -85,8 +85,11 @@ They need no R or Bioconductor and run in seconds to a few minutes on a WGS samp
 Only the fields the downstream steps read are written:
 
 - INFO: SVTYPE MATEID EVENT CIPOS CIRPOS HOMSEQ HOMLEN IHOMPOS IMPRECISE SB SC BEID BEIDL AS RAS CAS VF BVF ASSR ASRP
-  BASSR BASRP REF REFPAIR, and SR IC RP BSC (always 0, there is no direct read evidence).
-- FORMAT: GT AF QUAL BQ BAQ VF BVF REF REFPAIR ASSR ASRP BASSR BASRP, and SR IC RP BSC (always 0).
+  BASSR BASRP REF REFPAIR.
+- FORMAT: GT AF QUAL BQ BAQ VF BVF REF REFPAIR ASSR ASRP BASSR BASRP.
+
+There is no direct read support, so the GRIDSS read fields (SR, IC, RP, BSC) are not written; GRIPSS reads a
+missing field as 0.
 - FILTER: SMALL_EVENT, REF, INSUFFICIENT_SUPPORT, SINGLE_SUPPORT, LOW_QUAL.
 
 ## Compatibility with GRIDSS

@@ -22,9 +22,9 @@ FRAGMENT = 350  # fragment size of the spanning pairs
 # the fields read downstream (sv_link, GRIPSS, sv_convert); nothing else is written
 DOWNSTREAM_INFO = set(
     "SVTYPE MATEID EVENT CIPOS CIRPOS HOMSEQ HOMLEN IHOMPOS IMPRECISE SB SC BEID BEIDL AS RAS CAS VF BVF "
-    "ASSR ASRP SR IC RP BASSR BASRP BSC REF REFPAIR".split()
+    "ASSR ASRP BASSR BASRP REF REFPAIR".split()
 )
-DOWNSTREAM_FORMAT = set("GT AF QUAL BQ BAQ VF BVF REF REFPAIR SR IC RP ASSR ASRP BSC BASSR BASRP".split())
+DOWNSTREAM_FORMAT = set("GT AF QUAL BQ BAQ VF BVF REF REFPAIR ASSR ASRP BASSR BASRP".split())
 
 
 def _write_reference(path, length, del_starts):
@@ -217,8 +217,8 @@ def test_annotate_synthetic_deletion(synthetic, processes):
         assert set(r.info) <= DOWNSTREAM_INFO and set(r.samples[0]) <= DOWNSTREAM_FORMAT
         assert r.info["VF"] == n_support  # every read rematched to the assembly, once
         assert r.info["ASSR"] == r.samples[0]["ASSR"] == n_support
-        # the sample reads are not evidence
-        assert r.info["SR"] == r.info["IC"] == r.info["RP"] == r.info["BSC"] == 0
+        # no direct read support fields
+        assert not {"SR", "IC", "RP", "BSC"} & (set(r.info) | set(r.samples[0]))
         # GRIDSS counts every read whose alignment spans the position, so the deletion reads count as reference too
         assert r.info["REF"] == N_REF + N_INDEL
         assert r.info["REFPAIR"] == 0  # single-end

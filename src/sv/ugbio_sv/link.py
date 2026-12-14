@@ -311,9 +311,9 @@ class Linker:
     def imprecise_filter(self) -> None:
         for rec in self.records:
             if rec.mate_id is not None:
-                precise = rec.info_int("ASSR") + rec.info_int("SR") + rec.info_int("IC") > 0
+                precise = rec.info_int("ASSR") > 0  # R: ASSR + SR + IC; SR/IC are 0 with assembly-only support
             else:
-                precise = rec.info_int("BASSR") + rec.info_int("BSC") > 0
+                precise = rec.info_int("BASSR") > 0  # R: BASSR + BSC; BSC is 0
             if rec.info_flag("IMPRECISE") or not precise:
                 self._add_filter(rec.id, "imprecise")
 

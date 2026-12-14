@@ -14,7 +14,8 @@ For every candidate breakpoint/breakend (GRIDSS IdentifyVariants VCF) this:
 6. computes the allele fraction (AF) from the shared fragment counts.
 
 The output keeps the subset of the GRIDSS VCF schema that the downstream linking (sv_link), GRIPSS and
-format conversion steps read. The direct read support fields they read (SR, IC, RP, BSC) are written as 0.
+format conversion steps read. There is no direct read support, so the GRIDSS read fields (SR, IC, RP, BSC) are not
+written; GRIPSS reads a missing field as 0.
 With ``--processes``, each genome chunk owns the events whose lowest breakend starts inside it, so both sides of a
 breakpoint are always annotated together.
 """
@@ -61,57 +62,40 @@ _SW_MATRIX_CACHE: dict[str, object] = {}
 
 # ---------------------------------------------------------------------------------------------- intervals
 class IntervalSet:
-    """Merged 1-based closed intervals per contig."""
+    """Merged 1-based closed intervals per contig (tid)."""
 
-    def __init__(self, n_contigs: int):
-        self._starts: list[list[int]] = [[] for _ in range(n_contigs)]
-        self._ends: list[list[int]] = [[] for _ in range(n_contigs)]
-
-    @staticmethod
-    def from_bed(path: str | None, tid_of: dict[str, int], n_contigs: int) -> IntervalSet:
-        raw: dict[int, list[tuple[int, int]]] = defaultdict(list)
-        if path:
-            with open(path) as fh:
-                for line in fh:
-                    if not line.strip() or line.startswith(("#", "track", "browser")):
-                        continue
-                    f = line.split("\t")
-                    tid = tid_of.get(f[0])
-                    if tid is not None:
-                        raw[tid].append((int(f[1]) + 1, int(f[2])))
-        return IntervalSet.from_intervals(raw, n_contigs)
-
-    @staticmethod
-    def from_intervals(raw: dict[int, list[tuple[int, int]]], n_contigs: int) -> IntervalSet:
-        s = IntervalSet(n_contigs)
-        for tid, ivs in raw.items():
-            ivs.sort()
-            starts, ends = s._starts[tid], s._ends[tid]
-            for a, b in ivs:
+    def __init__(self, raw: dict[int, list[tuple[int, int]]] | None = None):
+        self._intervals: dict[int, tuple[list[int], list[int]]] = {}
+        for tid, ivs in (raw or {}).items():
+            starts, ends = [], []
+            for a, b in sorted(ivs):
                 if starts and a <= ends[-1] + 1:
                     ends[-1] = max(ends[-1], b)
                 else:
                     starts.append(a)
                     ends.append(b)
-        return s
+            self._intervals[tid] = (starts, ends)
+
+    @staticmethod
+    def from_bed(path: str, tid_of: dict[str, int]) -> IntervalSet:
+        raw: dict[int, list[tuple[int, int]]] = defaultdict(list)
+        with open(path) as fh:
+            for line in fh:
+                if not line.strip() or line.startswith(("#", "track", "browser")):
+                    continue
+                f = line.split("\t")
+                if (tid := tid_of.get(f[0])) is not None:
+                    raw[tid].append((int(f[1]) + 1, int(f[2])))
+        return IntervalSet(raw)
 
     def overlaps(self, tid: int, start: int, end: int) -> bool:
-        if tid < 0 or tid >= len(self._starts):
-            return False
-        starts = self._starts[tid]
-        if not starts:
-            return False
+        starts, ends = self._intervals.get(tid, ([], []))
         i = bisect.bisect_right(starts, end) - 1
-        return i >= 0 and self._ends[tid][i] >= start
+        return i >= 0 and ends[i] >= start
 
-    def contains(self, tid: int, pos: int) -> bool:
-        return self.overlaps(tid, pos, pos)
-
-    def intervals(self, tid: int) -> list[tuple[int, int]]:
-        return list(zip(self._starts[tid], self._ends[tid], strict=True))
-
-    def contigs(self) -> list[int]:
-        return [tid for tid, s in enumerate(self._starts) if s]
+    def items(self) -> list[tuple[int, list[tuple[int, int]]]]:
+        """(tid, intervals) in contig order."""
+        return [(tid, list(zip(*self._intervals[tid], strict=True))) for tid in sorted(self._intervals)]
 
 
 # ---------------------------------------------------------------------------------------------- calls
@@ -146,12 +130,19 @@ def load_calls(vcf_path: str, tid_of: dict[str, int], regions: IntervalSet | Non
     calls = [c for c in calls if not c.is_breakpoint or (c.mate_id in by_id)]
     if regions is None:
         return calls
-    owned = [c for c in calls if regions.contains(*owner_position(c, by_id))]
-    return _with_competitors(calls, owned, context, len(tid_of))
+    owned = []
+    for c in calls:
+        tid, pos = owner_position(c, by_id)
+        if regions.overlaps(tid, pos, pos):
+            owned.append(c)
+    return _with_competitors(calls, owned, context)
 
 
-def _with_competitors(calls: list[Call], owned: list[Call], context: int, n_contigs: int) -> list[Call]:
-    near = call_windows(owned, context, n_contigs)
+def _with_competitors(calls: list[Call], owned: list[Call], context: int) -> list[Call]:
+    """The owned calls plus the not-owned calls (and their mates) within ``context`` of them: evidence is allocated
+    to the best overlapping call, so a chunk must see its neighbours' calls to allocate as a whole-genome run does.
+    The neighbours get ``owned = False`` and are not written."""
+    near = call_windows(owned, context)
     owned_ids = {c.id for c in owned}
     competitor_ids: set[str] = set()
     for c in calls:
@@ -321,12 +312,12 @@ class SampleScan:
             self._bam = None
 
 
-def call_windows(calls: list[Call], pad: int, n_contigs: int) -> IntervalSet:
+def call_windows(calls: list[Call], pad: int) -> IntervalSet:
     raw: dict[int, list[tuple[int, int]]] = defaultdict(list)
     for c in calls:
         loc = c.bs.local if c.is_breakpoint else c.bs
         raw[loc.tid].append((max(1, loc.start - pad), loc.end + pad))
-    return IntervalSet.from_intervals(raw, n_contigs)
+    return IntervalSet(raw)
 
 
 def check_contig_order(path: str, bam_contigs: tuple[str, ...], names: list[str]) -> None:
@@ -370,9 +361,9 @@ def scan_file(  # noqa: PLR0913
     )
     with pysam.AlignmentFile(path, reference_filename=reference, threads=threads) as bam:
         check_contig_order(path, bam.references, names)
-        for tid in windows.contigs():
+        for tid, intervals in windows.items():
             chrom = names[tid]
-            for start, end in windows.intervals(tid):
+            for start, end in intervals:
                 cov = _CoverageBuilder(concordance)
                 for read in bam.fetch(chrom, start - 1, end):
                     if read.is_unmapped:
@@ -487,8 +478,6 @@ def make_support_cigar(blocks: list[tuple[int, int]], bs: Breakend) -> str:  # n
     return "".join(f"{n}{op}" for n, op in elems)
 
 
-# direct read support fields read downstream (GRIPSS, sv_link); there is no direct read evidence
-ZERO_READ_SUPPORT = ("SR", "IC", "RP", "BSC")
 # breakpoint support copied from the stronger breakend to its mate (CallBuilder.share_mate_support)
 MATE_SHARED_INFO = ("ASSR", "ASRP", "VF")
 MATE_SHARED_FORMAT = ("QUAL", "ASSR", "ASRP", "VF")
@@ -539,10 +528,6 @@ class CallBuilder:
         for i in range(n):
             fmt[i]["QUAL"] = prorata[i] if bp else 0.0
             fmt[i]["BQ"] = fmt[i]["BAQ"] = 0.0 if bp else prorata[i]
-        for key in ZERO_READ_SUPPORT:
-            info[key] = 0
-            for i in range(n):
-                fmt[i][key] = 0
 
         self._add_read_counts(ann, assemblies, overlap)
         self._add_fragment_counts(ann, assemblies, overlap)
@@ -820,10 +805,6 @@ INT_FIELDS = {
     "AS",
     "RAS",
     "CAS",
-    "SR",
-    "IC",
-    "RP",
-    "BSC",
     "ASSR",
     "ASRP",
     "BASSR",
@@ -941,11 +922,10 @@ def run(args: argparse.Namespace) -> None:  # noqa: C901, PLR0912, PLR0915
     ref = ReferenceCache(fasta)
     names = list(fasta.references)
     tid_of = {n: i for i, n in enumerate(names)}
-    n_contigs = len(names)
     config = Config()
     chunk_bed = getattr(args, "chunk_bed", None)  # set by run_parallel for each chunk
-    regions = IntervalSet.from_bed(chunk_bed, tid_of, n_contigs) if chunk_bed else None
-    blacklist = IntervalSet.from_bed(args.blacklist, tid_of, n_contigs)
+    regions = IntervalSet.from_bed(chunk_bed, tid_of) if chunk_bed else None
+    blacklist = IntervalSet.from_bed(args.blacklist, tid_of) if args.blacklist else IntervalSet()
     inputs = args.input
     metrics_files = args.metrics or []
     if metrics_files and len(metrics_files) != len(inputs):
@@ -974,7 +954,7 @@ def run(args: argparse.Namespace) -> None:  # noqa: C901, PLR0912, PLR0915
     pad = config.breakend_margin + READ_WINDOW_PAD + max_fragment
     calls = load_calls(args.input_vcf, tid_of, regions, context=2 * pad if regions else 0)
     logger.info("%d candidate calls (%d owned)", len(calls), sum(c.owned for c in calls))
-    windows = call_windows(calls, pad, n_contigs)
+    windows = call_windows(calls, pad)
 
     # assembly evidence
     asm_scan = scan_file(
