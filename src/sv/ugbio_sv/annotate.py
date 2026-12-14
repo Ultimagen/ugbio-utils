@@ -147,7 +147,7 @@ def _with_competitors(calls: list[Call], owned: list[Call], context: int) -> lis
     for c in calls:
         if c.id in owned_ids:
             continue
-        loc = c.bs.local if c.is_breakpoint else c.bs
+        loc = c.bs.local
         if near.overlaps(loc.tid, loc.start, loc.end):
             competitor_ids.add(c.id)
             if c.is_breakpoint:
@@ -160,12 +160,8 @@ def _with_competitors(calls: list[Call], owned: list[Call], context: int) -> lis
 
 def owner_position(call: Call, by_id: dict[str, Call]) -> tuple[int, int]:
     """(tid, 1-based position) deciding which chunk owns the call's event: the start of its lowest breakend."""
-    if call.is_breakpoint:
-        mate = by_id[call.mate_id]
-        owner = call if call.bs.local.sort_key() <= mate.bs.local.sort_key() else mate
-        be = owner.bs.local
-    else:
-        be = call.bs
+    ends = [call.bs.local, by_id[call.mate_id].bs.local] if call.is_breakpoint else [call.bs]
+    be = min(ends, key=Breakend.sort_key)
     return be.tid, max(be.start, 1)
 
 
@@ -304,7 +300,7 @@ class SampleCoverage:
 def call_windows(calls: list[Call], pad: int) -> IntervalSet:
     raw: dict[int, list[tuple[int, int]]] = defaultdict(list)
     for c in calls:
-        loc = c.bs.local if c.is_breakpoint else c.bs
+        loc = c.bs.local
         raw[loc.tid].append((max(1, loc.start - pad), loc.end + pad))
     return IntervalSet(raw)
 
@@ -507,7 +503,7 @@ class CallBuilder:
         for e in assemblies if bp else []:
             if e.supplementary:
                 blocks.extend(aligned_blocks(e.record_pos, list(e.record_cigar)))
-        loc = ann.cigar_bs.local if isinstance(ann.cigar_bs, Breakpoint) else ann.cigar_bs
+        loc = ann.cigar_bs.local
         info["SC"] = make_support_cigar(blocks, loc)
 
         self._filters(ann, call)
@@ -624,10 +620,9 @@ class CallBuilder:
 
 # ---------------------------------------------------------------------------------------------- post annotation
 def annotate_reference_coverage(ann: Annotation, scans: list[SampleCoverage]) -> None:
-    loc = ann.bs.local if isinstance(ann.bs, Breakpoint) else ann.bs
+    loc = ann.bs.local
     offset = 0 if loc.direction == FWD else -1
     positions = range(loc.start + offset, loc.end + 1 + offset)
-    ref_total = pair_total = 0
     for f in ann.fmt:
         f["REF"] = f["REFPAIR"] = 0
     for scan in scans:
@@ -635,9 +630,8 @@ def annotate_reference_coverage(ann: Annotation, scans: list[SampleCoverage]) ->
         f = ann.fmt[scan.category]
         f["REF"] += reads
         f["REFPAIR"] += pairs
-        ref_total += reads
-        pair_total += pairs
-    ann.info["REF"], ann.info["REFPAIR"] = ref_total, pair_total
+    for key in ("REF", "REFPAIR"):
+        ann.info[key] = sum(f[key] for f in ann.fmt)
 
 
 def _anchor_sequence(ref: ReferenceCache, be: Breakend, length: int) -> str:
@@ -702,13 +696,11 @@ def _sw_overhang(query: str, target: str, tail: int) -> int:
 
 
 def annotate_allele_fraction(ann: Annotation, rp_exclusion_threshold: int | None) -> None:
-    ignore_rp = False
-    if isinstance(ann.bs, Breakpoint):
-        size = ann.bs.event_size()
-        if size is not None and rp_exclusion_threshold is not None and size < rp_exclusion_threshold:
-            ignore_rp = True
+    bp = isinstance(ann.bs, Breakpoint)
+    size = ann.bs.event_size() if bp and rp_exclusion_threshold is not None else None
+    ignore_rp = size is not None and size < rp_exclusion_threshold
     for f in ann.fmt:
-        var = f["VF"] if isinstance(ann.bs, Breakpoint) else f["BVF"]
+        var = f["VF" if bp else "BVF"]
         ref = f["REF"] + (0 if ignore_rp else f["REFPAIR"])
         total = ref + var
         f["AF"] = var / total if total else 0.0
@@ -766,7 +758,7 @@ def write_record(  # noqa: C901, PLR0912
 ) -> None:
     call = ann.call
     bs = ann.bs
-    loc = bs.local if isinstance(bs, Breakpoint) else bs
+    loc = bs.local
     chrom = names[loc.tid]
     pos = loc.nominal
     ref_base = ref.base(loc.tid, pos)
@@ -811,10 +803,8 @@ def write_record(  # noqa: C901, PLR0912
         for key in sorted(ann.fmt[i]):
             v = ann.fmt[i][key]
             sample[key] = int(v) if key in INT_FIELDS else (round(float(v), 3) if key == "AF" else _fmt_float(float(v)))
-    for flt in ann.filters:
+    for flt in ann.filters or ["PASS"]:
         rec.filter.add(flt)
-    if not ann.filters:
-        rec.filter.add("PASS")
     out.write(rec)
 
 
@@ -825,8 +815,8 @@ def run(args: argparse.Namespace) -> None:  # noqa: C901, PLR0912, PLR0915
     names = list(fasta.references)
     tid_of = {n: i for i, n in enumerate(names)}
     config = Config()
-    chunk_bed = getattr(args, "chunk_bed", None)  # set by run_parallel for each chunk
-    regions = IntervalSet.from_bed(chunk_bed, tid_of) if chunk_bed else None
+    chunk = getattr(args, "chunk", None)  # set by run_parallel: (tid, start, end), one interval per contig
+    regions = IntervalSet({tid: [(start, end)] for tid, start, end in chunk}) if chunk is not None else None
     blacklist = IntervalSet.from_bed(args.blacklist, tid_of) if args.blacklist else IntervalSet()
     inputs = args.input
     metrics_files = args.metrics or []
@@ -883,7 +873,7 @@ def run(args: argparse.Namespace) -> None:  # noqa: C901, PLR0912, PLR0915
     annotations = []
     for call in sorted(
         (c for c in calls if c.owned),
-        key=lambda c: (c.bs.local.sort_key() if c.is_breakpoint else c.bs.sort_key(), c.order),
+        key=lambda c: (c.bs.local.sort_key(), c.order),
     ):
         ann = builder.build(call)
         annotate_reference_coverage(ann, scans)
@@ -897,13 +887,7 @@ def run(args: argparse.Namespace) -> None:  # noqa: C901, PLR0912, PLR0915
     for ann in annotations:
         annotate_allele_fraction(ann, rp_threshold)
 
-    annotations.sort(
-        key=lambda a: (
-            (a.bs.local if isinstance(a.bs, Breakpoint) else a.bs).tid,
-            (a.bs.local if isinstance(a.bs, Breakpoint) else a.bs).nominal,
-            a.call.order,
-        )
-    )
+    annotations.sort(key=lambda a: (a.bs.local.tid, a.bs.local.nominal, a.call.order))
     with pysam.VariantFile(args.output_vcf, "w", header=header) as out:
         for ann in annotations:
             write_record(out, names, ref, ann)
@@ -927,12 +911,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     )
     p.add_argument("--blacklist", help="BED of regions to ignore evidence from")
     p.add_argument("--threads", type=int, default=1, help="htslib decompression threads (per process)")
-    p.add_argument(
-        "--processes",
-        type=int,
-        default=1,
-        help="annotate genome chunks in this many processes",
-    )
+    p.add_argument("--processes", type=int, default=1, help="annotate genome chunks in this many processes")
     p.add_argument("--verbose", action="store_true")
     return p.parse_args(argv)
 
@@ -960,10 +939,14 @@ def chunk_regions(keys: list[tuple[int, int]], lengths: list[int], n_chunks: int
     return chunks
 
 
-def _run_chunk(args: argparse.Namespace) -> str:
+def _setup_logging(args: argparse.Namespace) -> None:
     logging.basicConfig(
         level=logging.DEBUG if args.verbose else logging.INFO, format="%(asctime)s %(name)s %(message)s"
     )
+
+
+def _run_chunk(args: argparse.Namespace) -> str:
+    _setup_logging(args)  # spawned workers start without the parent's logging
     run(args)
     return args.output_vcf
 
@@ -989,17 +972,12 @@ def run_parallel(args: argparse.Namespace) -> None:
     with tempfile.TemporaryDirectory(
         prefix="sv_annotate.", dir=os.path.dirname(os.path.abspath(args.output_vcf))
     ) as tmp:
-        jobs = []
-        for i, intervals in enumerate(chunks):
-            bed = os.path.join(tmp, f"chunk{i}.bed")
-            with open(bed, "w") as fh:
-                for tid, start, end in intervals:
-                    fh.write(f"{names[tid]}\t{start - 1}\t{end}\n")
-            jobs.append(
-                argparse.Namespace(
-                    **{**vars(args), "chunk_bed": bed, "output_vcf": os.path.join(tmp, f"chunk{i}.vcf"), "processes": 1}
-                )
+        jobs = [
+            argparse.Namespace(
+                **{**vars(args), "chunk": c, "output_vcf": os.path.join(tmp, f"chunk{i}.vcf"), "processes": 1}
             )
+            for i, c in enumerate(chunks)
+        ]
         with ProcessPoolExecutor(max_workers=args.processes, mp_context=get_context("spawn")) as pool:
             outputs = list(pool.map(_run_chunk, jobs))
         _merge_chunks(outputs, args.output_vcf, tid_of, order)
@@ -1030,9 +1008,7 @@ def _merge_chunks(outputs: list[str], output_vcf: str, tid_of: dict[str, int], o
 
 def main(argv: list[str] | None = None) -> None:
     args = parse_args(argv)
-    logging.basicConfig(
-        level=logging.DEBUG if args.verbose else logging.INFO, format="%(asctime)s %(name)s %(message)s"
-    )
+    _setup_logging(args)
     if args.processes > 1:
         run_parallel(args)
     else:

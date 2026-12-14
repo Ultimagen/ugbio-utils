@@ -271,7 +271,7 @@ class Evidence:
         return isinstance(self.bs, Breakpoint)
 
     def homology_sequence(self) -> str:
-        loc = self.bs.local if isinstance(self.bs, Breakpoint) else self.bs
+        loc = self.bs.local
         homlen = loc.end - loc.start
         local_len = (loc.nominal - loc.start) if loc.direction == FWD else (loc.end - loc.nominal)
         remote_len = homlen - local_len
@@ -417,7 +417,7 @@ class EvidenceFactory:
             location = location.clipped(self.ref.length(location.tid))
         record = ctx.record
         local_ca = ChimericAlignment(ctx.tid, ctx.pos, ctx.negative, ctx.cigar, record.mapping_quality)
-        loc = location.local if isinstance(location, Breakpoint) else location
+        loc = location.local
         strand = "-" if ctx.negative else "+"
         segment = record.flag & (pysam.FREAD1 | pysam.FREAD2)
         eid = f"{ctx.name}/{segment}/{ctx.tid}:{ctx.pos}{strand}/{kind}{loc.direction}{side}"
@@ -665,7 +665,7 @@ class EvidenceFactory:
     # ------------------------------------------------------------------ filters & scoring
     def _filtered(self, e: Evidence, ctx: ReadContext) -> bool:  # noqa: PLR0911
         bs = e.bs
-        local = bs.local if isinstance(bs, Breakpoint) else bs
+        local = bs.local
         if self.blacklist.overlaps(local.tid, local.start - 1, local.end + 1):
             return True
         if isinstance(bs, Breakpoint) and self.blacklist.overlaps(

@@ -86,7 +86,7 @@ class CallIndex:
         self._groups: dict[tuple[int, str], tuple[list[int], list[Call], int]] = {}
         grouped: dict[tuple[int, str], list[Call]] = {}
         for c in calls:
-            loc = c.bs.local if isinstance(c.bs, Breakpoint) else c.bs
+            loc = c.bs.local
             grouped.setdefault((loc.tid, loc.direction), []).append(c)
         for key, lst in grouped.items():
             lst.sort(key=lambda c: (c.bs.start, c.bs.end))
@@ -94,7 +94,7 @@ class CallIndex:
             self._groups[key] = ([c.bs.start for c in lst], lst, width)
 
     def overlapping(self, bs: Breakend | Breakpoint):
-        loc = bs.local if isinstance(bs, Breakpoint) else bs
+        loc = bs.local
         group = self._groups.get((loc.tid, loc.direction))
         if group is None:
             return

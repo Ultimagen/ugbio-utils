@@ -110,9 +110,13 @@ class Breakend:
     def at(tid: int, direction: str, pos: int) -> Breakend:
         return Breakend(tid, direction, pos, pos, pos)
 
+    @property
+    def local(self) -> Breakend:
+        """The breakend itself, as ``Breakpoint.local`` is for a breakpoint."""
+        return self
+
     def overlaps(self, other: Breakend | Breakpoint) -> bool:
-        if isinstance(other, Breakpoint):
-            other = other.local
+        other = other.local
         return (
             self.tid == other.tid
             and self.direction == other.direction
