@@ -1,7 +1,9 @@
-"""sv_annotate contig order check and genome chunks for --processes."""
+"""sv_annotate input checks (contig order, hard clipped contigs) and genome chunks for --processes."""
 
+import pysam
 import pytest
 from ugbio_sv.annotate import check_contig_order, chunk_regions
+from ugbio_sv.evidence import ReadContext
 
 
 def test_contig_order_must_match_the_reference():
@@ -26,3 +28,12 @@ def test_chunk_regions_partition_every_contig():
     owners = [sum(1 for k in keys if any(t == k[0] and s <= k[1] <= e for t, s, e in c)) for c in chunks]
     assert sum(owners) == len(keys) and all(owners)
     assert chunk_regions([], lengths, 4) == [[(0, 1, 1000), (1, 1, 500), (2, 1, 800)]]
+
+
+def test_hard_clipped_contig_is_an_error():
+    header = pysam.AlignmentHeader.from_dict({"SQ": [{"SN": "chr1", "LN": 1000}]})
+    contig = pysam.AlignedSegment(header)
+    contig.query_name, contig.reference_id, contig.reference_start = "asm1", 0, 100
+    contig.cigarstring, contig.query_sequence = "10H50M", "A" * 50
+    with pytest.raises(ValueError, match="asm1: hard clipped assembly contigs are not supported"):
+        ReadContext(contig)

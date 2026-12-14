@@ -22,7 +22,6 @@ from ugbio_sv.geometry import (
     BWD,
     FWD,
     HARD,
-    SOFT,
     Breakend,
     Breakpoint,
     end_clip,
@@ -288,21 +287,17 @@ class ReadContext:
 
     __slots__ = ("record", "tid", "pos", "cigar", "seq", "negative", "read_len", "name")
 
-    def __init__(self, record: pysam.AlignedSegment, *, hard_clip_to_n: bool):
+    def __init__(self, record: pysam.AlignedSegment):
+        if any(op == HARD for op, _ in record.cigartuples):
+            # the contig offsets of the evidence need the whole contig sequence in every record
+            raise ValueError(f"{record.query_name}: hard clipped assembly contigs are not supported")
         self.record = record
         self.tid = record.reference_id
         self.pos = record.reference_start + 1
-        cigar = list(record.cigartuples)
-        seq = record.query_sequence or ""
-        if hard_clip_to_n and (cigar[0][0] == HARD or cigar[-1][0] == HARD):
-            lead = cigar[0][1] if cigar[0][0] == HARD else 0
-            trail = cigar[-1][1] if cigar[-1][0] == HARD else 0
-            seq = "N" * lead + seq + "N" * trail
-            cigar = [(SOFT, length) if op == HARD else (op, length) for op, length in cigar]
-        self.cigar = tuple(cigar)
-        self.seq = seq
+        self.cigar = tuple(record.cigartuples)
+        self.seq = record.query_sequence or ""
         self.negative = record.is_reverse
-        self.read_len = len(seq)
+        self.read_len = len(self.seq)
         self.name = record.query_name
 
 
@@ -341,7 +336,7 @@ class EvidenceFactory:
                 for ca in parse_sa(record.get_tag("SA"), self.tid_of)
                 if ca.mapq >= self.config.min_mapq and not self.blacklist.overlaps(ca.tid, ca.pos, ca.ref_end)
             ]
-        ctx = ReadContext(record, hard_clip_to_n=bool(sa))
+        ctx = ReadContext(record)
         out: list[Evidence] = []
         split = self._split_reads(ctx, sa)
         out.extend(split)
@@ -562,24 +557,12 @@ class EvidenceFactory:
         return out
 
     def _soft_clip(self, ctx: ReadContext, direction: str) -> Evidence | None:
-        record = ctx.record
-        raw = record.cigartuples
-        rl = record.query_length
+        rl = ctx.record.query_length
+        start, end = start_soft_clip(ctx.cigar), end_soft_clip(ctx.cigar)
         if direction == BWD:
-            clip = start_soft_clip(raw)
-            loc = Breakend.at(ctx.tid, BWD, ctx.pos)
-            ev = self._make_sc(ctx, loc, clip, rl - end_soft_clip(raw), 0, clip)
-        else:
-            clip = end_soft_clip(raw)
-            loc = Breakend.at(ctx.tid, FWD, record.reference_end)
-            ev = self._make_sc(ctx, loc, start_soft_clip(raw), rl - clip, rl - clip, rl)
-        return ev
-
-    def _make_sc(self, ctx, loc, local_start, local_end, unmapped_start, unmapped_end) -> Evidence | None:
-        # soft clip evidence uses the record as is (hard clips are not converted to N)
-        if ctx.read_len != ctx.record.query_length:
-            ctx = ReadContext(ctx.record, hard_clip_to_n=False)
-        return self._make("SC", ctx, loc, local_start, local_end, unmapped_start, unmapped_end)
+            return self._make("SC", ctx, Breakend.at(ctx.tid, BWD, ctx.pos), start, rl - end, 0, start)
+        loc = Breakend.at(ctx.tid, FWD, ctx.record.reference_end)
+        return self._make("SC", ctx, loc, start, rl - end, rl - end, rl)
 
     def _indels(self, ctx: ReadContext) -> list[Evidence]:
         cigar = ctx.record.cigartuples
@@ -602,8 +585,6 @@ class EvidenceFactory:
         return out
 
     def _indel_pair(self, ctx: ReadContext, cigar, i: int, j: int) -> list[Evidence]:
-        if ctx.read_len != ctx.record.query_length:
-            ctx = ReadContext(ctx.record, hard_clip_to_n=False)
         pre, indel, post = cigar[:i], cigar[i:j], cigar[j:]
         pre_read, indel_read, post_read = read_length(pre), read_length(indel), read_length(post)
         record = ctx.record
