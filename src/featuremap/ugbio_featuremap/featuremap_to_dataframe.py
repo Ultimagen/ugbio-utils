@@ -164,6 +164,24 @@ def _validate_duplex_oversample_priority(duplex_oversample_priority: list[str] |
         )
 
 
+def _validate_unit_fractions(**fractions: float | None) -> None:
+    """Raise ``ValueError`` if any given (non-None) fraction option lies outside [0, 1] (or is NaN)."""
+    bad = {k: v for k, v in fractions.items() if v is not None and not 0.0 <= float(v) <= 1.0}
+    if bad:
+        raise ValueError(f"fraction option(s) must be in [0, 1]: {bad}")
+
+
+def _unit_fraction(text: str) -> float:
+    """argparse ``type`` for a fraction in [0, 1]."""
+    try:
+        value = float(text)
+    except ValueError as e:
+        raise argparse.ArgumentTypeError(f"invalid float value: {text!r}") from e
+    if not 0.0 <= value <= 1.0:
+        raise argparse.ArgumentTypeError(f"must be in [0, 1], got {value}")
+    return value
+
+
 def _configure_logging(log_level: int, *, check_worker_cache: bool = False) -> None:
     """
     Configure logging for the current process.
@@ -1494,6 +1512,12 @@ def _merge_parquet_files_lazy(  # noqa: PLR0913
     if downsample_reads is not None and downsample_reads < 0:
         raise ValueError(f"downsample_reads must be >= 0, got {downsample_reads}")
     _validate_duplex_oversample_priority(duplex_oversample_priority)
+    # Before anything annotates or rewrites the part-files.
+    _validate_unit_fractions(
+        indel_snv_balance_fraction=indel_snv_balance_fraction,
+        duplex_group_min_fraction=duplex_group_min_fraction,
+        hmer_multi_alt_min_share=hmer_multi_alt_min_share,
+    )
     if per_class_counts_json and parquet_files:
         _write_per_class_counts(parquet_files, per_class_counts_json)
 
@@ -1562,6 +1586,11 @@ def _merge_parquet_files_dispatch(  # noqa: PLR0912, PLR0915, C901
     """
     if downsample_reads is not None and downsample_reads < 0:
         raise ValueError(f"downsample_reads must be >= 0, got {downsample_reads}")
+    _validate_unit_fractions(
+        indel_snv_balance_fraction=indel_snv_balance_fraction,
+        duplex_group_min_fraction=duplex_group_min_fraction,
+        hmer_multi_alt_min_share=hmer_multi_alt_min_share,
+    )
     # Duplex priority-preserve downsample: opt-in (duplex_oversample_priority set) and only when it can
     # change the result. Short-circuits to the paths below (byte-identical) when: no priority requested,
     # no downsample target, the CS molecule column is absent (non-duplex run), or the dataset already fits.
@@ -1998,6 +2027,11 @@ def vcf_to_parquet(  # noqa: PLR0915, C901, PLR0912, PLR0913, PLR0917
         X_IC column / no indels / the dataset fits within downsample_reads.
     """
     _validate_duplex_oversample_priority(duplex_oversample_priority)
+    _validate_unit_fractions(
+        indel_snv_balance_fraction=indel_snv_balance_fraction,
+        duplex_group_min_fraction=duplex_group_min_fraction,
+        hmer_multi_alt_min_share=hmer_multi_alt_min_share,
+    )
     log.info(f"Input: {vcf}")
     log.info(f"Output: {out}")
     log.info(f"List mode: {list_mode}")
@@ -2623,7 +2657,7 @@ def main(argv: list[str] | None = None) -> None:
     )
     parser.add_argument(
         "--indel-snv-balance-fraction",
-        type=float,
+        type=_unit_fraction,
         default=None,
         help=(
             "Target hmer-indel fraction of the downsampled training set. If set, the "
@@ -2646,7 +2680,7 @@ def main(argv: list[str] | None = None) -> None:
     )
     parser.add_argument(
         "--duplex-group-min-fraction",
-        type=float,
+        type=_unit_fraction,
         default=None,
         help=(
             "Per-duplex_group FLOOR (0..1) applied during the priority-preserve downsample: every present "
@@ -2658,7 +2692,7 @@ def main(argv: list[str] | None = None) -> None:
     )
     parser.add_argument(
         "--hmer-multi-alt-min-share",
-        type=float,
+        type=_unit_fraction,
         default=None,
         help=(
             "Enrich hmer-indel rows whose CS molecule has >= 2 rows carrying the same variant (several family "

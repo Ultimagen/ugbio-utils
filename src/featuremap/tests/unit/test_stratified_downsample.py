@@ -14,6 +14,7 @@ from ugbio_featuremap.featuremap_to_dataframe import (
     COL_X_IC,
     _merge_parquet_files_lazy,
     _stratified_downsample_by_variant_type,
+    main,
 )
 
 SEED = 12345
@@ -229,3 +230,29 @@ def test_indel_pool_sampled_per_part_not_collected_fully(tmp_path: Path, monkeyp
     # no in-memory concat ever held anything close to the 100k-row indel pool
     assert max(seen_heights) < 5000, seen_heights
     assert result_df.select("part", "POS").n_unique() == result_df.height  # no duplicated rows
+
+
+@pytest.mark.parametrize(
+    "kwargs",
+    [
+        {"indel_snv_balance_fraction": 2.0},
+        {"indel_snv_balance_fraction": -0.1},
+        {"duplex_group_min_fraction": 1.5},
+        {"hmer_multi_alt_min_share": float("nan")},
+    ],
+)
+def test_fraction_options_out_of_range_rejected_before_touching_parts(tmp_path: Path, kwargs) -> None:
+    part = _write_part(tmp_path / "p0.parquet", 40, 40, "p0")
+    before = pl.read_parquet(part)
+    with pytest.raises(ValueError, match=r"must be in \[0, 1\]"):
+        _merge_parquet_files_lazy([part], str(tmp_path / "out.parquet"), downsample_reads=10, **kwargs)
+    assert Path(part).exists()
+    assert pl.read_parquet(part).equals(before)  # not annotated / rewritten
+
+
+@pytest.mark.parametrize(
+    "flag", ["--indel-snv-balance-fraction", "--duplex-group-min-fraction", "--hmer-multi-alt-min-share"]
+)
+def test_cli_rejects_out_of_range_fraction(flag: str) -> None:
+    with pytest.raises(SystemExit):
+        main(["--input", "x.vcf.gz", "--output", "x.parquet", flag, "2"])
