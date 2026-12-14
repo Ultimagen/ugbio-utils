@@ -401,14 +401,20 @@ def resolve_scheme_and_add_columns(
     data_df: pd.DataFrame,
     adapter_version: str | None = None,
     categorical_features_names: list[str] | None = None,
+    scheme: SplitScheme | None = None,
 ) -> tuple[pd.DataFrame, SplitScheme]:
-    """Detect the active scheme, add the columns it needs, and add the ordered ``read_group``.
+    """Detect the active scheme (unless ``scheme`` is given), add the columns it needs, and add the ordered
+    ``read_group``.
 
     ``read_group`` is written from the scheme's *display* variant, giving a uniform N-group column
-    for plots that read it directly. Returns ``(df, scheme)``.
+    for plots that read it directly. Pass ``scheme`` when the mode was already resolved (e.g. an explicit
+    ``report_mode``) so it is not overridden by detection. Returns ``(df, scheme)``.
     """
-    scheme = resolve_scheme(data_df)
-    logger.info("Detected SRSNV split scheme: %s", scheme.mode.value)
+    if scheme is None:
+        scheme = resolve_scheme(data_df)
+        logger.info("Detected SRSNV split scheme: %s", scheme.mode.value)
+    else:
+        logger.info("Using resolved SRSNV split scheme: %s", scheme.mode.value)
     data_df = scheme.add_columns(
         data_df,
         {"adapter_version": adapter_version, "categorical_features_names": categorical_features_names},
