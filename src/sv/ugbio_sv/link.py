@@ -215,7 +215,8 @@ class Linker:
         ref_names = set(self.reference.references) if self.reference is not None else set()
         for rec in self.records:
             lo, hi = rec.info_int("CIPOS", 0), rec.info_int("CIPOS", 1)
-            opposite = _orientation(rec.alt) in ("--", "++")
+            # both breakends on the same strand (libgridss .vcfAltToStrandPair "--" / "++"): [p[t and t]p]
+            opposite = rec.alt.startswith("[") or rec.alt.endswith("]")
             if lo is None or hi is None:
                 adjust = None
             else:
@@ -580,23 +581,6 @@ class Linker:
                     by_name[r.source].filter = value
 
 
-def _orientation(alt: str) -> str:  # noqa: PLR0911
-    """libgridss ``.vcfAltToStrandPair``."""
-    if alt.startswith("."):
-        return "-"
-    if alt.endswith("."):
-        return "+"
-    if alt.startswith("]"):
-        return "-+"
-    if alt.startswith("["):
-        return "--"
-    if alt.endswith("]"):
-        return "++"
-    if alt.endswith("["):
-        return "+-"
-    return ""
-
-
 def _shift_info(rec: Record, key: str, adjust: int | None) -> None:
     values = rec.info_values(key)
     if not values:
@@ -630,9 +614,7 @@ def _gridss_event_type(b: BreakendRange, p: BreakendRange) -> str:
 
 def run(args: argparse.Namespace) -> str:
     header, records = read_vcf(args.input)
-    reference = pysam.FastaFile(args.ref) if args.ref else None
-    if reference is None:
-        logger.warning("No reference genome supplied using --ref. Not performing variant equivalence checks.")
+    reference = pysam.FastaFile(args.ref)
     linker = Linker(header, records, reference, args.min_qual)
     out = linker.run()
     path = write_vcf(args.fulloutput, header, out, filter_last=True)  # R sets fixed(header)$FILTER
@@ -644,7 +626,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     p = argparse.ArgumentParser(prog="sv_link", description=__doc__.split("\n\n")[0])
     p.add_argument("--input", required=True, help="Annotated GRIDSS VCF (sv_annotate)")
     p.add_argument("--fulloutput", required=True, help="Output VCF (.vcf.gz: bgzip-compressed, with a .tbi index)")
-    p.add_argument("--ref", default="", help="Reference FASTA (indexed)")
+    p.add_argument("--ref", required=True, help="Reference FASTA (indexed): REF bases and equivalent call links")
     p.add_argument(
         "--min_qual",
         type=float,
