@@ -75,6 +75,7 @@ from ugbio_featuremap.filter_dataframe import (
     KEY_TYPE,
     KEY_VALUE,
     KEY_VALUE_FIELD,
+    OP_ANY_OF,
     TYPE_DOWNSAMPLE,
     TYPE_RAW,
     TYPE_REGION,
@@ -340,46 +341,6 @@ def _load_read_filters(read_filters_json: str | None, read_filter_json_key: str 
         raise RuntimeError(f"Failed to load read filters from {read_filters_json}\n{e}") from e
 
 
-def _apply_id_null_handling(
-    lazy_frame: pl.LazyFrame, col_name: str, filter_name: str, op: str, value: str
-) -> pl.LazyFrame:
-    """
-    Apply special null handling for ID filters.
-
-    In VCF files, variants not in dbSNP have ID = ".". However, Polars converts
-    "." to null during TSV parsing (via null_values=["."]).
-
-    For ID filters checking for "." (not in dbSNP), we need to treat null values
-    as passing the filter, since null means the original value was ".".
-    """
-    if op == "eq" and value == ".":
-        log.debug(f"Adding null handling for ID filter: '{filter_name}' (treating null as '.')")
-        return lazy_frame.with_columns((pl.col(col_name) | pl.col(FIELD_ID).is_null()).alias(col_name))
-    return lazy_frame
-
-
-def _apply_gnomad_null_handling(lazy_frame: pl.LazyFrame, col_name: str, filter_name: str) -> pl.LazyFrame:
-    """
-    Apply special null handling for gnomAD_AF filters.
-
-    Variants not present in gnomAD have null/missing gnomAD_AF values.
-    For filtering, missing gnomAD_AF should be treated as rare (passing the filter).
-    """
-    log.debug(f"Adding null handling for gnomAD_AF filter: '{filter_name}'")
-    return lazy_frame.with_columns((pl.col(col_name) | pl.col(FIELD_GNOMAD_AF).is_null()).alias(col_name))
-
-
-def _apply_ug_hcr_null_handling(lazy_frame: pl.LazyFrame, col_name: str, filter_name: str) -> pl.LazyFrame:
-    """
-    Apply special null handling for UG_HCR filters.
-
-    For UG_HCR (Ultimagen High Confidence Region), null values indicate the variant
-    is NOT in the HCR and should be filtered out. Only non-null TRUE values pass.
-    """
-    log.debug(f"Adding NOT-null requirement for UG_HCR filter: '{filter_name}'")
-    return lazy_frame.with_columns((pl.col(col_name) & pl.col(FIELD_UG_HCR).is_not_null()).alias(col_name))
-
-
 def _prepare_filter_config(read_filters: dict | list | None) -> list[dict]:
     """
     Extract and validate filter configuration from input.
@@ -416,6 +377,26 @@ def _prepare_filter_config(read_filters: dict | list | None) -> list[dict]:
     return filters_to_apply
 
 
+def _region_null_handled_mask(rule: dict, mask: pl.Expr) -> pl.Expr:
+    """Apply the VCF-specific null handling of a region ``rule`` to its boolean ``mask`` expression.
+
+    - gnomAD_AF: null = not in gnomAD = rare (passes)
+    - ID == ".": null = "." in VCF = not in dbSNP (passes)
+    - UG_HCR != ...: null = not in HCR (fails)
+    Other rules return ``mask`` itself (identity), so callers can tell nothing was applied.
+    """
+    if rule.get(KEY_TYPE) != TYPE_REGION:
+        return mask
+    field_name = rule.get(KEY_FIELD, "")
+    if field_name == FIELD_GNOMAD_AF:
+        return mask | pl.col(FIELD_GNOMAD_AF).is_null()
+    if field_name == FIELD_ID and rule.get(KEY_OP) == "eq" and rule.get(KEY_VALUE) == ".":
+        return mask | pl.col(FIELD_ID).is_null()
+    if field_name == FIELD_UG_HCR and rule.get(KEY_OP) == "ne":
+        return mask & pl.col(FIELD_UG_HCR).is_not_null()
+    return mask
+
+
 def _apply_null_handling_to_filters(
     lazy_frame: pl.LazyFrame, filters_to_apply: list[dict], filter_cols: list[str]
 ) -> pl.LazyFrame:
@@ -425,21 +406,24 @@ def _apply_null_handling_to_filters(
     - gnomAD_AF: null = not in gnomAD = rare (should pass filter)
     - ID: null = "." in VCF = not in dbSNP (special handling)
     - UG_HCR: null = not in HCR (should fail filter)
+
+    ``filter_cols`` must be the list returned by ``_create_filter_columns`` for ``filters_to_apply``: one column
+    per rule, in rule order. Rules are paired with their columns positionally, so duplicate rule names (whose
+    columns get a ``__<n>`` suffix) and unnamed rules are handled. Composite (``any_of``) rules are handled per
+    leaf when their columns are created (see :func:`_region_null_handled_mask` / ``leaf_hook``).
     """
-    for f in filters_to_apply:
-        field_name = f.get(KEY_FIELD, "")
-        filter_name = f.get(KEY_NAME, f"{field_name}_filter")
-        col_name = f"__filter_{filter_name}"
-
-        if col_name not in filter_cols:
-            continue
-
-        if field_name == FIELD_GNOMAD_AF and f.get(KEY_TYPE) == TYPE_REGION:
-            lazy_frame = _apply_gnomad_null_handling(lazy_frame, col_name, filter_name)
-        elif field_name == FIELD_ID and f.get(KEY_TYPE) == TYPE_REGION:
-            lazy_frame = _apply_id_null_handling(lazy_frame, col_name, filter_name, f.get(KEY_OP), f.get(KEY_VALUE))
-        elif field_name == FIELD_UG_HCR and f.get(KEY_TYPE) == TYPE_REGION and f.get(KEY_OP) == "ne":
-            lazy_frame = _apply_ug_hcr_null_handling(lazy_frame, col_name, filter_name)
+    if len(filters_to_apply) != len(filter_cols):
+        raise ValueError(
+            f"filter_cols ({len(filter_cols)}) must pair 1:1 with filters_to_apply ({len(filters_to_apply)})"
+        )
+    for f, col_name in zip(filters_to_apply, filter_cols, strict=True):
+        if f.get(KEY_OP) == OP_ANY_OF:
+            continue  # handled per leaf inside the composite mask
+        col = pl.col(col_name)
+        handled = _region_null_handled_mask(f, col)
+        if handled is not col:
+            log.debug(f"Adding null handling for {f.get(KEY_FIELD)} filter column '{col_name}'")
+            lazy_frame = lazy_frame.with_columns(handled.alias(col_name))
 
     return lazy_frame
 
@@ -496,7 +480,9 @@ def _apply_read_filters(frame: pl.DataFrame, read_filters: dict | list | None) -
         log.debug(f"Applying {len(filters_to_apply)} filters to dataframe with {frame.height:,} rows")
 
         lazy_frame = frame.lazy()
-        lazy_frame, filter_cols = _create_filter_columns(lazy_frame, filters_to_apply)
+        lazy_frame, filter_cols = _create_filter_columns(
+            lazy_frame, filters_to_apply, leaf_hook=_region_null_handled_mask
+        )
         log.debug(f"Created filter columns: {filter_cols}")
 
         lazy_frame = _apply_null_handling_to_filters(lazy_frame, filters_to_apply, filter_cols)
