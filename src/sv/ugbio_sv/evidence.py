@@ -36,8 +36,6 @@ from ugbio_sv.geometry import (
     start_soft_clip,
 )
 
-ADAPTERS = ("AGATCGGAAGAG", "ATGGAATTCTCG", "CTGTCTCTTATA")
-MAX_ADAPTER_MICROHOMOLOGY = 6
 SUPPORT_READ = 0
 SUPPORT_READ_PAIR = 1
 _COMPLEMENT = {"A": "T", "C": "G", "G": "C", "T": "A"}
@@ -686,8 +684,6 @@ class EvidenceFactory:
                     cq = quals[: len(clip)]
                 if len(cq) and sum(cq) / len(cq) < self.config.soft_clip_min_average_qual:
                     return True
-            if _is_adapter_soft_clip(ctx, local.direction, len(clip)):
-                return True
         return False
 
     def _is_reference_split(self, e: Evidence) -> bool:
@@ -732,38 +728,6 @@ def _with_overlap(bs: Breakend, overlap: int) -> Breakend:
         bs.start - (overlap if bs.direction == FWD else 0),
         bs.end + (overlap if bs.direction == BWD else 0),
     )
-
-
-def _is_adapter_soft_clip(ctx: ReadContext, direction: str, clip_len: int) -> bool:
-    negative = ctx.negative
-    if direction == FWD and negative:
-        return False
-    if direction == BWD and not negative:
-        return False
-    seq = ctx.record.query_sequence
-    for adapter in ADAPTERS:
-        for i in range(MAX_ADAPTER_MICROHOMOLOGY + 1):
-            if direction == FWD:
-                if _matches_adapter(adapter, seq, len(seq) - clip_len - i, 1, complement=False):
-                    return True
-            elif _matches_adapter(adapter, seq, clip_len + i - 1, -1, complement=True):
-                return True
-    return False
-
-
-def _matches_adapter(adapter: str, read: str, start: int, step: int, *, complement: bool) -> bool:
-    compared = False
-    i = 0
-    while 0 <= start + i * step < len(read) and i < len(adapter):
-        base = read[start + i * step]
-        ab = adapter[i]
-        if complement:
-            ab = _COMPLEMENT[ab]
-        if base in "ACGT" and base != ab:
-            return False
-        compared = True
-        i += 1
-    return compared
 
 
 __all__ = [
