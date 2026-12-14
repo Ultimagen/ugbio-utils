@@ -59,6 +59,7 @@ from dataclasses import dataclass
 from io import StringIO
 from pathlib import Path
 
+import numpy as np
 import polars as pl
 from ugbio_core.logger import logger as log
 from ugbio_core.vcf_utils import get_vcf_sample_names
@@ -961,97 +962,144 @@ def _add_hmer_multi_alt_column(frame: pl.DataFrame) -> pl.DataFrame:
     return frame.with_columns(flag.fill_null(value=False).alias(HMER_MULTI_ALT_COL))
 
 
-def _enrich_hmer_multi_alt(  # noqa: PLR0913
-    merged: pl.DataFrame,
-    annotated_files: list[str],
-    min_share: float,
-    seed: int,
-) -> pl.DataFrame:
-    """Raise the multi-ALT share of the selected hmer-indel rows to ``min_share`` (never lowers it).
-
-    The hmer-row count is unchanged: ``need`` randomly chosen single-ALT hmer rows are swapped for ``need``
-    not-yet-selected multi-ALT hmer rows from the pre-downsample pool (``annotated_files``, which carry
-    :data:`HMER_MULTI_ALT_COL` and :data:`_ROW_ID_COL`). Limited by the multi-ALT rows available.
-    """
-    is_hmer = _is_hmer_indel_expr(merged.columns)
-    k = merged.filter(is_hmer).height
-    have = merged.filter(pl.col(HMER_MULTI_ALT_COL)).height
-    target = min(round(min_share * k), k)
-    need = target - have
-    pool_n = sum(
-        pl.scan_parquet(f).filter(pl.col(HMER_MULTI_ALT_COL)).select(pl.len()).collect().item() for f in annotated_files
-    )
-    log.info(
-        f"hmer multi-ALT enrichment: pool multi-ALT hmer rows={pool_n}, selected hmer rows={k}, "
-        f"multi-ALT before={have} ({have / max(k, 1):.2%}), target share={min_share:.2%} ({target})"
-    )
-    if need <= 0 or k == 0:
-        return merged
-    chosen = set(merged.filter(pl.col(HMER_MULTI_ALT_COL))[_ROW_ID_COL].to_list())
-    avail = pool_n - len(chosen)
-    need = min(need, avail)
-    if need <= 0:
-        log.warning("hmer multi-ALT enrichment: no unselected multi-ALT hmer rows left in the pool")
-        return merged
-    frac = min(1.0, need / avail * 1.05 + 1000.0 / avail)
-    adds = []
-    for i, f in enumerate(annotated_files):
-        p = pl.read_parquet(f).filter(pl.col(HMER_MULTI_ALT_COL) & ~pl.col(_ROW_ID_COL).is_in(list(chosen)))
-        if p.height:
-            adds.append(p.sample(fraction=frac, seed=seed + 7919 + i))
-    add_df = pl.concat(adds, how="vertical") if adds else merged.head(0)
-    if add_df.height > need:
-        add_df = add_df.sample(n=need, seed=seed)
-    need = add_df.height
-    single = merged.filter(is_hmer & ~pl.col(HMER_MULTI_ALT_COL))
-    drop_ids = single.sample(n=min(need, single.height), seed=seed)[_ROW_ID_COL].to_list()
-    add_df = add_df.head(len(drop_ids))
-    out = pl.concat(
-        [merged.filter(~pl.col(_ROW_ID_COL).is_in(drop_ids)), add_df.select(merged.columns)], how="vertical"
-    )
-    after = out.filter(pl.col(HMER_MULTI_ALT_COL)).height
-    log.info(f"hmer multi-ALT enrichment: swapped {len(drop_ids)} rows; multi-ALT after={after} ({after / k:.2%})")
-    return out
-
-
 def _part_seed(seed: int | None, i: int) -> int | None:
     """Per-part-file sampling seed: ``seed + i``, or ``None`` (unseeded / random) when no seed was given."""
     return None if seed is None else seed + i
 
 
-def _balanced_sample(
-    frame: pl.DataFrame,
-    n: int,
-    indel_snv_balance_fraction: float | None,
-    seed: int,
-) -> pl.DataFrame:
-    """Pick ``n`` rows from ``frame``; if a balance fraction is given, keep ~that fraction of indel rows."""
-    if frame.height <= n:
+# numpy's multivariate hypergeometric ("marginals") requires sum(colors) < 1e9.
+_MAX_HYPERGEOMETRIC_POOL = 10**9 - 1
+
+
+def _allocate_across_parts(part_counts: list[int], target: int, rng: np.random.Generator) -> list[int]:
+    """Split a uniform without-replacement sample of ``target`` pooled rows into per-part row counts.
+
+    The pool is the concatenation of ``part_counts[i]`` rows from each part; the returned ``k[i]`` are distributed
+    exactly as the per-part counts of a global simple random sample (multivariate hypergeometric), so
+    ``sum(k) == min(target, sum(part_counts))`` however small the parts are (per-part ``sample(fraction=...)``
+    truncates each part's size down and can return 0 rows from many 1-row parts). Memory is O(#parts) for
+    pools < 1e9 rows; larger pools fall back to a global index draw (O(pool) memory).
+    """
+    counts = np.asarray(part_counts, dtype=np.int64)
+    total = int(counts.sum())
+    if target >= total:
+        return counts.tolist()
+    if target <= 0:
+        return [0] * len(part_counts)
+    if total <= _MAX_HYPERGEOMETRIC_POOL:
+        return rng.multivariate_hypergeometric(counts, target, method="marginals").tolist()
+    picked = np.sort(rng.choice(total, size=target, replace=False))
+    bounds = np.concatenate([[0], np.cumsum(counts)])
+    return np.diff(np.searchsorted(picked, bounds, side="left")).tolist()
+
+
+def _take_rows(frame: pl.DataFrame, k: int, rng: np.random.Generator) -> pl.DataFrame:
+    """``k`` uniformly chosen rows of ``frame`` (without replacement, input order kept)."""
+    if k >= frame.height:
         return frame
+    if k <= 0:
+        return frame.head(0)
+    return frame[np.sort(rng.choice(frame.height, size=k, replace=False))]
 
-    def _take(sub: pl.DataFrame, k: int) -> pl.DataFrame:
-        if sub.height <= k:
-            return sub
-        return sub.sample(n=k, seed=seed)
 
-    if indel_snv_balance_fraction is None:
-        return _take(frame, n)
-    pred = (
-        pl.col(COL_X_IC).is_in(["ins", "del"]).fill_null(value=False)
-        if COL_X_IC in frame.columns
-        else pl.lit(value=False)
+def _stratum_rng(seed: int | None, offset: int) -> np.random.Generator:
+    """Independent, reproducible RNG per sampling stratum (unseeded / random when ``seed`` is None)."""
+    return np.random.default_rng(_part_seed(seed, offset))
+
+
+def _allocate_capped(total: int, weights: dict[str, int], caps: dict[str, int], order: list[str]) -> dict[str, int]:
+    """Split ``total`` over keys proportionally to ``weights`` without exceeding ``caps``; any remainder goes to
+    keys with spare capacity in ``order``. The result sums to ``min(total, sum(caps))``."""
+    w_sum = sum(weights.get(g, 0) for g in order)
+    alloc = {g: min(caps.get(g, 0), (total * weights.get(g, 0)) // w_sum if w_sum else 0) for g in order}
+    left = total - sum(alloc.values())
+    for g in order:
+        if left <= 0:
+            break
+        add = min(caps.get(g, 0) - alloc[g], left)
+        alloc[g] += add
+        left -= add
+    return alloc
+
+
+def _enrich_hmer_multi_alt(  # noqa: PLR0913
+    merged: pl.DataFrame,
+    annotated_files: list[str],
+    min_share: float,
+    seed: int | None,
+    tier_order: list[str],
+) -> pl.DataFrame:
+    """Raise the multi-ALT share of the selected hmer-indel rows toward ``min_share`` (never lowers it).
+
+    Swaps never cross ``duplex_group`` tiers: within a tier, randomly chosen selected single-ALT hmer rows are
+    swapped for the same number of not-yet-selected multi-ALT hmer rows of that tier from the pre-downsample pool
+    (``annotated_files``, which carry :data:`HMER_MULTI_ALT_COL`, :data:`_ROW_ID_COL` and the tier column). So
+    every tier keeps its row count (the priority fill / ``--duplex-group-min-fraction`` floors are preserved) and
+    the hmer-row count is unchanged. The swaps needed are split over tiers by their selected hmer rows, capped by
+    what each tier can swap; enrichment is best-effort when those caps (or the multi-ALT supply) prevent the share.
+    """
+    is_hmer = _is_hmer_indel_expr(merged.columns)
+    hma = pl.col(HMER_MULTI_ALT_COL)
+    k = merged.filter(is_hmer).height
+    have = merged.filter(hma).height
+    target = min(round(min_share * k), k)
+    need = target - have
+    log.info(
+        f"hmer multi-ALT enrichment: selected hmer rows={k}, multi-ALT before={have} ({have / max(k, 1):.2%}), "
+        f"target share={min_share:.2%} ({target})"
     )
-    indel_df = frame.filter(pred)
-    snv_df = frame.filter(~pred)
-    want_indel = min(round(indel_snv_balance_fraction * n), indel_df.height)
-    want_snv = min(n - want_indel, snv_df.height)
-    want_indel = min(indel_df.height, n - want_snv)  # refill if SNV-scarce
-    parts = []
-    if want_indel > 0:
-        parts.append(_take(indel_df, want_indel))
-    if want_snv > 0:
-        parts.append(_take(snv_df, want_snv))
-    return pl.concat(parts, how="vertical") if parts else frame.head(0)
+    if need <= 0 or k == 0:
+        return merged
+    chosen = merged.filter(hma)[_ROW_ID_COL].implode()
+    unselected = hma & ~pl.col(_ROW_ID_COL).is_in(chosen)
+    # Per tier and part: unselected multi-ALT rows (swap-in supply); per tier: selected single-ALT hmer rows.
+    pool_counts: dict[str, list[int]] = {g: [0] * len(annotated_files) for g in tier_order}
+    for i, f in enumerate(annotated_files):
+        tally = pl.scan_parquet(f).filter(unselected).group_by(DUPLEX_GROUP_COL).len().collect()
+        for g, c in tally.iter_rows():
+            pool_counts.setdefault(g, [0] * len(annotated_files))[i] = int(c)
+    order = [*tier_order, *(g for g in pool_counts if g not in tier_order)]
+    single = merged.filter(is_hmer & ~hma)
+    single_n = dict(single.group_by(DUPLEX_GROUP_COL).len().iter_rows())
+    hmer_n = dict(merged.filter(is_hmer).group_by(DUPLEX_GROUP_COL).len().iter_rows())
+    caps = {g: min(single_n.get(g, 0), sum(pool_counts.get(g, []))) for g in order}
+    alloc = _allocate_capped(need, hmer_n, caps, order)
+    swapped = sum(alloc.values())
+    if swapped < need:
+        log.warning(
+            f"hmer multi-ALT enrichment is best-effort: {swapped}/{need} swaps possible within duplex_group tiers "
+            f"(per-tier swap capacity {caps})"
+        )
+    if swapped == 0:
+        return merged
+
+    # Swap-in rows: exact per-tier global sample over the parts (bounded memory: one part at a time).
+    tier_idx = {g: j for j, g in enumerate(order)}
+    rngs = {g: _stratum_rng(seed, 7919 + tier_idx[g]) for g in order if alloc[g]}
+    per_part = {g: _allocate_across_parts(pool_counts[g], alloc[g], rngs[g]) for g in rngs}
+    adds = []
+    for i, f in enumerate(annotated_files):
+        tiers_here = [g for g in rngs if per_part[g][i]]
+        if not tiers_here:
+            continue
+        part = pl.read_parquet(f).filter(unselected)
+        for g in tiers_here:
+            adds.append(_take_rows(part.filter(pl.col(DUPLEX_GROUP_COL) == g), per_part[g][i], rngs[g]))
+    add_df = pl.concat(adds, how="vertical").select(merged.columns)
+    drop_ids = pl.concat(
+        [
+            single.filter(pl.col(DUPLEX_GROUP_COL) == g).sample(n=alloc[g], seed=_part_seed(seed, tier_idx[g]))
+            for g in rngs
+        ],
+        how="vertical",
+    )[_ROW_ID_COL].implode()
+    out = pl.concat([merged.filter(~pl.col(_ROW_ID_COL).is_in(drop_ids)), add_df], how="vertical")
+    after = out.filter(hma).height
+    log.info(
+        f"hmer multi-ALT enrichment: swapped {swapped} rows within tiers {alloc}; multi-ALT after={after} "
+        f"({after / k:.2%})"
+    )
+    return out
 
 
 def _priority_preserve_downsample(  # noqa: C901, PLR0912, PLR0913, PLR0917, PLR0915
@@ -1075,23 +1123,28 @@ def _priority_preserve_downsample(  # noqa: C901, PLR0912, PLR0913, PLR0917, PLR
     present group is guaranteed at least ``min(round(min_group_fraction * budget), its count)`` rows; the
     remaining budget is then distributed top-down by priority (so duplex enrichment still uses the surplus).
     This prevents a flooded high-priority tier (e.g. duplex_pe_full after dropping the dup filter) from
-    starving lower tiers such as SSC. With ``min_group_fraction`` unset the behavior is byte-identical to the
-    strict top-down fill (a single boundary group is subsampled; lower groups dropped).
+    starving lower tiers such as SSC. A floor whose supply-capped sum over the present groups exceeds the budget
+    is infeasible and raises ``ValueError`` (instead of silently shrinking the lower-priority floors). With
+    ``min_group_fraction`` unset the behavior is the strict top-down fill (a single boundary group is
+    subsampled; lower groups dropped).
+
+    Each subsampled group (or, when balancing, each (group, indel/SNV) stratum) is drawn as an exact global
+    simple random sample across all part-files (see :func:`_allocate_across_parts`), reading one part at a time.
 
     ``hmer_multi_alt_min_share`` (0..1, optional): after the selection, raise the share of hmer-indel rows whose
-    CS molecule has >= 2 ALT-carrying rows to at least this value by swapping selected single-ALT hmer rows for
-    unselected multi-ALT ones (hmer-row count unchanged; see :func:`_enrich_hmer_multi_alt`).
+    CS molecule has >= 2 ALT-carrying rows toward this value by swapping selected single-ALT hmer rows for
+    unselected multi-ALT ones within the same ``duplex_group`` tier (see :func:`_enrich_hmer_multi_alt`).
+
+    ``downsample_seed`` None means unseeded (random), as on the uniform / stratified paths.
     """
-    seed = downsample_seed if downsample_seed is not None else 0
+    seed = downsample_seed
     enrich = bool(hmer_multi_alt_min_share)
 
     # Pass 1: annotate each part with duplex_group (per-part is safe — molecules don't span regions) and
-    # tally global per-group counts (and per-(group, indel/SNV) counts, used to pre-sample each stratum at its
-    # own rate when balancing).
+    # tally per-part counts per (group, is_indel) stratum (is_indel only distinguished when balancing).
     balance = indel_snv_balance_fraction is not None
     annotated_files: list[str] = []
-    counts: dict[str, int] = {}
-    indel_counts: dict[str, int] = {}
+    part_strata: list[dict[tuple[str, bool | None], int]] = []
     for f in parquet_files:
         part = _add_duplex_group_column(pl.read_parquet(f))
         if enrich:
@@ -1103,12 +1156,23 @@ def _priority_preserve_downsample(  # noqa: C901, PLR0912, PLR0913, PLR0917, PLR
         tmp = f + ".dg.parquet"
         part.write_parquet(tmp)
         annotated_files.append(tmp)
-        for grp, c in part.group_by(DUPLEX_GROUP_COL).len().iter_rows():
-            counts[grp] = counts.get(grp, 0) + int(c)
-        if balance and COL_X_IC in part.columns:
-            is_indel = pl.col(COL_X_IC).is_in(["ins", "del"]).fill_null(value=False)
-            for grp, c in part.filter(is_indel).group_by(DUPLEX_GROUP_COL).len().iter_rows():
-                indel_counts[grp] = indel_counts.get(grp, 0) + int(c)
+        tally: dict[tuple[str, bool | None], int] = {}
+        if balance:
+            is_indel = _is_indel_expr(part.columns).alias("_is_indel")
+            for grp, ind, c in part.group_by(DUPLEX_GROUP_COL, is_indel).len().iter_rows():
+                tally[(grp, bool(ind))] = int(c)
+        else:
+            for grp, c in part.group_by(DUPLEX_GROUP_COL).len().iter_rows():
+                tally[(grp, None)] = int(c)
+        part_strata.append(tally)
+
+    counts: dict[str, int] = {}
+    indel_counts: dict[str, int] = {}
+    for tally in part_strata:
+        for (grp, ind), c in tally.items():
+            counts[grp] = counts.get(grp, 0) + c
+            if ind:
+                indel_counts[grp] = indel_counts.get(grp, 0) + c
 
     total = sum(counts.values())
     budget = min(downsample_reads, total)
@@ -1121,9 +1185,19 @@ def _priority_preserve_downsample(  # noqa: C901, PLR0912, PLR0913, PLR0917, PLR
     remaining = budget
     # Phase 1 (optional): reserve a per-group floor so no present group is starved below the floor.
     if min_group_fraction:
+        # Feasibility on the unrounded floors: every present group must get min(fraction * budget, its count).
+        reserved = sum(min(min_group_fraction * budget, counts[g]) for g in ordered)
+        if reserved > budget * (1 + 1e-9):
+            for f in annotated_files:
+                Path(f).unlink(missing_ok=True)
+            raise ValueError(
+                f"--duplex-group-min-fraction={min_group_fraction} is infeasible: the supply-capped floors of the "
+                f"{len(ordered)} present duplex_group(s) need {reserved:.0f} rows but the budget is {budget} "
+                f"(counts={counts}); lower the fraction to <= {1 / len(ordered):.4g} or raise --downsample-reads"
+            )
         floor = round(min_group_fraction * budget)
         for g in ordered:
-            f = min(floor, counts[g], remaining)
+            f = min(floor, counts[g], remaining)  # min(remaining): rounding slack only (feasibility checked above)
             keep_n[g] = f
             remaining -= f
     # Phase 2: distribute the remaining budget top-down by priority (surplus -> duplex enrichment).
@@ -1140,58 +1214,49 @@ def _priority_preserve_downsample(  # noqa: C901, PLR0912, PLR0913, PLR0917, PLR
         f"full_keep={full_groups} partial={partial_groups} keep_n={keep_n}"
     )
 
-    # Per-(partial group, indel/SNV) pre-sample fractions when balancing. A single uniform
-    # group fraction would decimate the (rare) indel stratum before the balanced exact-trim, so the realized indel
-    # fraction would stay at its natural rate instead of the target. Pre-sample each stratum at the rate its
-    # balanced target needs (same targets as _balanced_sample), so the trim can reach the target.
-    stratum_frac: dict[str, tuple[float, float]] = {}
-    if balance:
-        for g in partial_groups:
+    # Exact per-stratum targets for the partial groups. When balancing, a partial group's target is split into
+    # (indel, SNV) strata at the balance fraction (deficit refilled from the other stratum).
+    stratum_target: dict[tuple[str, bool | None], int] = {}
+    for g in partial_groups:
+        if balance:
             n_ind = indel_counts.get(g, 0)
             n_snv = counts[g] - n_ind
             want_ind = min(round(indel_snv_balance_fraction * keep_n[g]), n_ind)
             want_snv = min(keep_n[g] - want_ind, n_snv)
             want_ind = min(n_ind, keep_n[g] - want_snv)  # refill if SNV-scarce
-            stratum_frac[g] = (
-                min(1.0, want_ind / n_ind * 1.05 + 1000.0 / n_ind) if n_ind else 0.0,
-                min(1.0, want_snv / n_snv * 1.05 + 1000.0 / n_snv) if n_snv else 0.0,
-            )
+            stratum_target[(g, True)] = want_ind
+            stratum_target[(g, False)] = want_snv
+        else:
+            stratum_target[(g, None)] = keep_n[g]
+    rngs = {st: _stratum_rng(seed, j * len(annotated_files)) for j, st in enumerate(stratum_target)}
+    per_part = {
+        st: _allocate_across_parts([t.get(st, 0) for t in part_strata], n, rngs[st]) for st, n in stratum_target.items()
+    }
 
-    # Pass 2: collect fully-kept groups in full, and a memory-bounded per-part pre-sample of each partial group.
+    # Pass 2: collect fully-kept groups in full and the allocated rows of each partial stratum, one part at a time.
     kept: list[pl.DataFrame] = []
     for i, tmp in enumerate(annotated_files):
         part = pl.read_parquet(tmp)
         if full_groups:
             kept.append(part.filter(pl.col(DUPLEX_GROUP_COL).is_in(full_groups)))
-        for g in partial_groups:
-            b = part.filter(pl.col(DUPLEX_GROUP_COL) == g)
-            if b.height:
-                frac = min(1.0, keep_n[g] / counts[g] * 1.05 + 1000.0 / counts[g])
-                if g in stratum_frac and COL_X_IC in b.columns:
-                    frac_ind, frac_snv = stratum_frac[g]
-                    pred = pl.col(COL_X_IC).is_in(["ins", "del"]).fill_null(value=False)
-                    kept.append(b.filter(pred).sample(fraction=frac_ind, seed=seed + i))
-                    kept.append(b.filter(~pred).sample(fraction=frac_snv, seed=seed + i))
-                else:
-                    kept.append(b.sample(fraction=frac, seed=seed + i))
+        for (g, ind), alloc in per_part.items():
+            if not alloc[i]:
+                continue
+            pred = pl.col(DUPLEX_GROUP_COL) == g
+            if ind is not None:
+                pred = pred & (_is_indel_expr(part.columns) if ind else ~_is_indel_expr(part.columns))
+            kept.append(_take_rows(part.filter(pred), alloc[i], rngs[(g, ind)]))
 
     if kept:
         merged = pl.concat(kept, how="vertical")
     else:
         merged = _add_duplex_group_column(pl.read_parquet(annotated_files[0])).head(0)
 
-    # Exact-trim each partial group to its target (balanced/uniform sample); leave full-kept groups intact.
-    for g in partial_groups:
-        gdf = merged.filter(pl.col(DUPLEX_GROUP_COL) == g)
-        rest_df = merged.filter(pl.col(DUPLEX_GROUP_COL) != g)
-        gdf = _balanced_sample(gdf, keep_n[g], indel_snv_balance_fraction, seed)
-        merged = pl.concat([rest_df, gdf], how="vertical")
-
     if enrich:
-        merged = _enrich_hmer_multi_alt(merged, annotated_files, float(hmer_multi_alt_min_share), seed)
+        merged = _enrich_hmer_multi_alt(merged, annotated_files, float(hmer_multi_alt_min_share), seed, ordered)
         merged = merged.drop(HMER_MULTI_ALT_COL, _ROW_ID_COL)
 
-    # Drop the helper column, shuffle deterministically so groups interleave, write.
+    # Drop the helper column, shuffle (deterministically when seeded) so groups interleave, write.
     merged = merged.drop(DUPLEX_GROUP_COL).sample(fraction=1.0, shuffle=True, seed=seed)
     realized = merged.height
     log.info(f"Duplex priority-preserve realized: {realized} rows (target {budget})")
@@ -1203,35 +1268,41 @@ def _priority_preserve_downsample(  # noqa: C901, PLR0912, PLR0913, PLR0917, PLR
         Path(f).unlink(missing_ok=True)
 
 
-def _sample_pool_from_parts(
+def _is_indel_expr(columns: list[str]) -> pl.Expr:
+    """Null-safe indel predicate (``X_IC`` in {ins, del}); all rows are SNVs without an ``X_IC`` column."""
+    if COL_X_IC not in columns:
+        return pl.lit(value=False)
+    return pl.col(COL_X_IC).is_in(["ins", "del"]).fill_null(value=False)
+
+
+def _sample_pool_from_parts(  # noqa: PLR0913
     parquet_files: list[str],
     pool_pred: pl.Expr,
-    n_pool: int,
+    part_counts: list[int],
     target: int,
     downsample_seed: int | None,
     *,
     seed_offset: int,
 ) -> pl.DataFrame:
-    """Sample ``target`` rows matching ``pool_pred`` across part-files with bounded memory.
+    """Sample exactly ``min(target, sum(part_counts))`` rows matching ``pool_pred`` across part-files.
 
-    Each part is filtered to the pool and Bernoulli-sampled at a slightly inflated global fraction
-    (so the concatenation almost surely holds >= ``target`` rows), then trimmed exactly to ``target``.
-    Peak memory is one filtered part plus ~``target`` rows. Part ``i`` uses seed
-    ``_part_seed(downsample_seed, i + seed_offset)`` so different pools draw independent streams.
-    Returns an empty frame with the pool's schema when nothing is kept.
+    ``part_counts[i]`` is the number of pool rows in part ``i``. The rows are a global simple random sample of the
+    pool: the per-part counts are drawn jointly (:func:`_allocate_across_parts`), then each part contributes its
+    count of uniformly chosen pool rows. Peak memory is one filtered part plus ~``target`` rows. The RNG is seeded
+    with ``_part_seed(downsample_seed, seed_offset)`` so different pools draw independent streams (random when
+    unseeded). Returns an empty frame with the pool's schema when nothing is kept.
     """
-    if n_pool <= 0 or target <= 0:
+    rng = _stratum_rng(downsample_seed, seed_offset)
+    alloc = _allocate_across_parts(part_counts, target, rng)
+    parts = [
+        _take_rows(pl.read_parquet(f).filter(pool_pred), k, rng)
+        for f, k in zip(parquet_files, alloc, strict=True)
+        if k > 0
+    ]
+    if not parts:
         empty = [pl.scan_parquet(f).filter(pool_pred) for f in parquet_files]
         return pl.concat(empty, how="vertical").head(0).collect()
-    keep_frac = min(1.0, (target / n_pool) * 1.05 + 1000.0 / n_pool)
-    parts = []
-    for i, f in enumerate(parquet_files):
-        part_seed = _part_seed(downsample_seed, i + seed_offset)
-        parts.append(pl.read_parquet(f).filter(pool_pred).sample(fraction=keep_frac, seed=part_seed))
-    pool_df = pl.concat(parts, how="vertical")
-    if pool_df.height > target:
-        pool_df = pool_df.sample(n=target, seed=downsample_seed)
-    return pool_df
+    return pl.concat(parts, how="vertical")
 
 
 def _stratified_downsample_by_variant_type(
@@ -1248,8 +1319,8 @@ def _stratified_downsample_by_variant_type(
 
     This is best-effort and never upsamples/duplicates: if either pool is scarce, the
     realized fraction drifts toward what the data can supply (the deficit is refilled from
-    the other pool up to ``downsample_reads``). Both pools use the same memory-bounded
-    per-part sampling as the uniform path (see :func:`_sample_pool_from_parts`), so memory
+    the other pool up to ``downsample_reads``). Each pool is an exact, memory-bounded global
+    random sample across the part-files (see :func:`_sample_pool_from_parts`), so memory
     scales with the targets, not with the pool sizes. The combined survivors are fully
     shuffled (deterministically) so types interleave.
 
@@ -1293,13 +1364,16 @@ def _stratified_downsample_by_variant_type(
         f"(target fraction {indel_snv_balance_fraction})"
     )
 
-    # Both pools use memory-bounded per-part sampling, then an exact trim. Indels are NOT rare on WGS with hmer
+    # Both pools are sampled exactly with bounded memory (one part at a time). Indels are NOT rare on WGS with hmer
     # indels enabled (e.g. 171M post-filter indel rows at 100X), so they must never be materialized in full.
-    # SNVs keep their historical per-part seeds (offset 0 -> unchanged SNV sample); indels get an independent stream.
+    # The two pools use independent RNG streams (different seed offsets).
+    part_snv_counts = [t - i for t, i in zip(part_total_counts, part_indel_counts, strict=True)]
     indel_df = _sample_pool_from_parts(
-        parquet_files, pred, n_indel, target_indel, downsample_seed, seed_offset=len(parquet_files)
+        parquet_files, pred, part_indel_counts, target_indel, downsample_seed, seed_offset=len(parquet_files)
     )
-    snv_df = _sample_pool_from_parts(parquet_files, snv_pred, n_snv, target_snv, downsample_seed, seed_offset=0)
+    snv_df = _sample_pool_from_parts(
+        parquet_files, snv_pred, part_snv_counts, target_snv, downsample_seed, seed_offset=0
+    )
 
     # Combine and deterministically shuffle so indel/SNV rows interleave.
     merged_df = pl.concat([indel_df, snv_df], how="vertical")

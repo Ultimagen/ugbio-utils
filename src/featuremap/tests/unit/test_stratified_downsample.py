@@ -13,6 +13,7 @@ import pytest
 from ugbio_featuremap.featuremap_to_dataframe import (
     COL_X_IC,
     _merge_parquet_files_lazy,
+    _sample_pool_from_parts,
     _stratified_downsample_by_variant_type,
     main,
 )
@@ -256,3 +257,23 @@ def test_fraction_options_out_of_range_rejected_before_touching_parts(tmp_path: 
 def test_cli_rejects_out_of_range_fraction(flag: str) -> None:
     with pytest.raises(SystemExit):
         main(["--input", "x.vcf.gz", "--output", "x.parquet", flag, "2"])
+
+
+def test_pool_sample_over_many_one_row_parts_is_exact(tmp_path: Path) -> None:
+    """2000 parts x 1 pool row, target 100 -> exactly 100 rows (per-part sample(fraction=...) truncated to 0)."""
+    parts = [_write_part(tmp_path / f"p{i}.parquet", 1, 3, f"p{i}") for i in range(2000)]
+    got = _sample_pool_from_parts(parts, _indel_pred(), [1] * 2000, 100, SEED, seed_offset=0)
+    assert got.height == 100
+    assert got.select("part").n_unique() == 100
+    again = _sample_pool_from_parts(parts, _indel_pred(), [1] * 2000, 100, SEED, seed_offset=0)
+    assert again.equals(got)  # deterministic for a given seed
+
+
+def test_stratified_over_many_tiny_parts_hits_targets(tmp_path: Path) -> None:
+    parts = [_write_part(tmp_path / f"p{i}.parquet", 2, 2, f"p{i}") for i in range(1000)]
+    out = tmp_path / "out.parquet"
+    _stratified_downsample_by_variant_type(parts, str(out), 200, SEED, 0.25)
+    result_df = pl.read_parquet(out)
+    assert result_df.height == 200
+    assert result_df.filter(_indel_pred()).height == 50
+    assert result_df.select("part", "POS").n_unique() == 200

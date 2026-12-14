@@ -80,7 +80,7 @@ def test_enrichment_raises_share_keeps_hmer_count(tmp_path, pool_flags):
     assert enr.height == base.height == 1000
     assert enr.filter(HM).height == base.filter(HM).height
     assert enr["RN"].n_unique() == enr.height  # no duplicated rows
-    assert _multi_share(base, pool_flags) < 0.25
+    assert _multi_share(base, pool_flags) < 0.28  # natural share 300/1200 = 0.25 (random-sample noise)
     assert _multi_share(enr, pool_flags) == pytest.approx(0.3, abs=0.01)
 
 
@@ -123,3 +123,52 @@ def test_null_cs_hmer_rows_not_flagged_multi_alt():
     rows += [_row(f"y{k}", 600, "mol_y", "del", "hmer", "CAA", "CA") for k in range(2)]
     flags = _add_hmer_multi_alt_column(pl.DataFrame(rows))[HMER_MULTI_ALT_COL].to_list()
     assert flags == [False, False, True, True]
+
+
+def _tier_row(rn, pos, cs, tier, *, hmer=False):
+    """Row in a given duplex_group tier: full (dx=1), ssc (consensus, one strand) or singleton (nf=nr=0)."""
+    r = _row(rn, pos, cs, "del" if hmer else None, "hmer" if hmer else None, *(("CAA", "CA") if hmer else ()))
+    r["dx"] = 1 if tier == "full" else None
+    r["nf"] = 0 if tier == "singleton" else 2
+    return r
+
+
+def _write(tmp_path, parts):
+    files = []
+    for i, rows in enumerate(parts):
+        f = str(tmp_path / f"p{i}.parquet")
+        pl.DataFrame(rows, infer_schema_length=None).write_parquet(f)
+        files.append(f)
+    return files
+
+
+def test_enrichment_swaps_stay_within_duplex_group_tier(tmp_path):
+    """budget 20, floor 0.1: 16 full-duplex SNVs + 2 SSC + 2 singleton hmer rows are selected; share 1.0 must not
+    trade the singleton rows for unselected SSC multi-ALT rows (16/4/0) -- tier allocations are preserved and the
+    enrichment is best-effort."""
+    rows = [_tier_row(f"f{j}", 10 * j, f"f{j}", "full") for j in range(100)]
+    for j in range(20):  # SSC multi-ALT hmer molecules (2 ALT reads each)
+        rows += [_tier_row(f"m{j}_{k}", 5000 + 10 * j, f"m{j}", "ssc", hmer=True) for k in range(2)]
+    rows += [_tier_row(f"g{j}", 9000 + 10 * j, f"g{j}", "singleton", hmer=True) for j in range(20)]
+    files = _write(tmp_path, [rows])
+    out = str(tmp_path / "out.parquet")
+    _priority_preserve_downsample(
+        files, out, 20, 5, list(DUPLEX_PRIORITY_FP), None, min_group_fraction=0.1, hmer_multi_alt_min_share=1.0
+    )
+    res = pl.read_parquet(out)
+    tiers = dict(res.group_by(pl.col("RN").str.slice(0, 1)).len().iter_rows())
+    assert tiers == {"f": 16, "m": 2, "g": 2}
+
+
+def test_enrichment_within_tier_over_many_one_row_parts(tmp_path):
+    """Swap-in multi-ALT rows spread one molecule per tiny part are still found (no per-part truncation)."""
+    parts = [[_tier_row(f"s{j}", 10 * j, f"s{j}", "ssc", hmer=True) for j in range(200)]]
+    for j in range(500):  # one 2-read multi-ALT molecule per part
+        parts.append([_tier_row(f"m{j}_{k}", 100000 + 10 * j, f"m{j}", "ssc", hmer=True) for k in range(2)])
+    files = _write(tmp_path, parts)
+    out = str(tmp_path / "out.parquet")
+    _priority_preserve_downsample(files, out, 100, 9, list(DUPLEX_PRIORITY_FP), None, hmer_multi_alt_min_share=0.9)
+    res = pl.read_parquet(out)
+    assert res.height == 100
+    assert res["RN"].n_unique() == 100
+    assert res.filter(pl.col("RN").str.starts_with("m")).height == 90
