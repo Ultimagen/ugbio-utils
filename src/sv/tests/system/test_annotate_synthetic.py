@@ -276,7 +276,7 @@ def test_paired_end_reference_pairs(paired):
 
 def test_paired_end_input_needs_metrics(paired):
     s = paired
-    with pytest.raises(ValueError, match="is paired-end: give its --metrics"):
+    with pytest.raises(ValueError, match="has paired reads: give its --metrics"):
         annotate.main(_argv(s, "--input", str(s["reads"]), "--output_vcf", str(s["out"])))
 
 
@@ -291,7 +291,7 @@ def test_paired_end_metrics_without_pairs(paired, tmp_path):
     s = paired
     empty = tmp_path / "empty.json"
     LibraryMetrics().to_json(empty)
-    with pytest.raises(ValueError, match="has no read pairs"):
+    with pytest.raises(ValueError, match="has paired reads: give its --metrics"):
         annotate.main(_argv(s, "--input", str(s["reads"]), "--metrics", str(empty), "--output_vcf", str(s["out"])))
 
 

@@ -24,7 +24,6 @@ from __future__ import annotations
 
 import argparse
 import bisect
-import itertools
 import logging
 import os
 import sys
@@ -246,6 +245,11 @@ class SampleCoverage:
         for read in bam.fetch(self._names[tid], fetch_start, last):
             if read.is_unmapped or (self._filter_duplicates and read.is_duplicate):
                 continue
+            if read.is_paired and self._concordance is None:
+                # REFPAIR needs the concordant fragment size range of the library
+                raise ValueError(
+                    f"{self._path} has paired reads: give its --metrics (from sv_collect_metrics, with read pairs)"
+                )
             # every mapped non-duplicate record counts, secondary and supplementary too (as in GRIDSS)
             rs, re_ = read.reference_start + 1, read.reference_end
             rstarts.append(rs)
@@ -257,7 +261,7 @@ class SampleCoverage:
                 and read.next_reference_id == read.reference_id
                 and re_ < mate
                 and (rs < mate or (rs == mate and read.is_read1))
-                and (self._concordance is None or self._concordance.is_concordant(read))
+                and self._concordance.is_concordant(read)
             ):
                 pstarts.append(re_)
                 pends.append(mate)
@@ -314,12 +318,6 @@ def check_contig_order(path: str, bam_contigs: tuple[str, ...], names: list[str]
                 f"{path}: contig {i} is {contig!r} in the header but {expected!r} in the reference; "
                 "the BAM/CRAM must be aligned to the --reference FASTA (same contigs in the same order)"
             )
-
-
-def is_paired_end(path: str, reference: str, n_records: int = 10000) -> bool:
-    """Whether any of the first ``n_records`` records is paired."""
-    with pysam.AlignmentFile(path, reference_filename=reference) as bam:
-        return any(read.is_paired for read in itertools.islice(bam.fetch(until_eof=True), n_records))
 
 
 def read_assembly_evidence(
@@ -891,20 +889,11 @@ def run(args: argparse.Namespace) -> None:  # noqa: C901, PLR0912, PLR0915
     if metrics_files and len(metrics_files) != len(inputs):
         raise ValueError("--metrics must be given once per --input")
     sample_metrics: list[LibraryMetrics | None] = []
-    for i, path in enumerate(inputs):
-        if metrics_files:
-            m = LibraryMetrics.from_json(metrics_files[i])
-            if not m.read_pairs and is_paired_end(path, args.reference):
-                # without pairs every same-contig pair would count for REFPAIR
-                raise ValueError(f"{path} is paired-end but {metrics_files[i]} has no read pairs")
-            if m.read_pairs and not m.max_fragment_size:
-                raise ValueError(f"{metrics_files[i]} has no fragment sizes (no FR pair with both mates mapped)")
-            sample_metrics.append(m)
-        elif is_paired_end(path, args.reference):
-            # REFPAIR needs the library insert size distribution
-            raise ValueError(f"{path} is paired-end: give its --metrics (from sv_collect_metrics)")
-        else:
-            sample_metrics.append(None)  # single-end: the reference support needs no library metrics
+    for i in range(len(inputs)):
+        m = LibraryMetrics.from_json(metrics_files[i]) if metrics_files else None
+        if m is not None and m.read_pairs and not m.max_fragment_size:
+            raise ValueError(f"{metrics_files[i]} has no fragment sizes (no FR pair with both mates mapped)")
+        sample_metrics.append(m)  # paired reads without metrics with pairs fail in SampleCoverage
 
     with pysam.VariantFile(args.input_vcf) as template:
         columns, categories = sample_categories(template.header, inputs, args.reference)
@@ -990,7 +979,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         "--metrics",
         action="append",
         help="Metrics JSON of each input (sv_collect_metrics), once per --input (all or none); "
-        "required when an input is paired-end",
+        "required when an input has paired reads",
     )
     p.add_argument("--blacklist", help="BED of regions to ignore evidence from")
     p.add_argument("--threads", type=int, default=1, help="htslib decompression threads (per process)")
