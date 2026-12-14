@@ -7,7 +7,7 @@ from ugbio_sv.vcf_text import Header, Record
 
 
 def _be(name, start, end, strand="+", chrom="chr1"):
-    return BreakendRange(name, 0, chrom, start, start, end, strand, None, "", 0, None, 0)
+    return BreakendRange(name, 0, chrom, start, start, end, strand, None, "", 0, None)
 
 
 def test_find_overlaps_hit_order_is_nclist_order():

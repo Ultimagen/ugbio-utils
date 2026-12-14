@@ -1,8 +1,8 @@
 """Breakpoint ranges of a GRIDSS VCF, as StructuralVariantAnnotation 1.28 ``breakpointRanges`` builds them.
 
-Only the record forms GRIDSS, the linker and GRIPSS write are supported: breakpoints in breakend notation
-(``A[chr1:100[``, paired through MATEID/PARID) and single breakends (``A.`` / ``.A``). Other forms (symbolic
-alleles, simple indels, Delly/TIGRA translocations) raise, so a silent difference from R is not possible.
+Only the record forms sv_annotate, sv_link and GRIPSS write are supported: breakpoints in breakend notation
+(``A[chr1:100[``, paired through MATEID/PARID) and single breakends (``A.`` / ``.A``). Other structural records
+(symbolic alleles, simple indels) raise, so a silent difference from R is not possible.
 """
 
 from __future__ import annotations
@@ -13,13 +13,11 @@ from dataclasses import dataclass
 from ugbio_sv.vcf_text import Header, Record
 
 _BND = re.compile(r"(.*)(\[|])(.*)(\[|])(.*)")
-_SYMBOLIC_SKIP = {"CNV", "*", "NON_REF", "U", "R", "Y", "S", "W", "K", "M", "B", "D", "H", "V", "N"}
-_UNSUPPORTED = {"DEL", "INS", "DUP", "RPL", "UNK", "INV", "TRA", "CTX"}
 
 
 @dataclass
 class BreakendRange:
-    """One breakend (a GRanges row). ``start``/``end`` are the confidence interval unless nominal positions."""
+    """One breakend (a GRanges row). ``start``/``end`` are the confidence interval: CIPOS, else the homology."""
 
     name: str
     rec: int  # index of the VCF record
@@ -32,26 +30,12 @@ class BreakendRange:
     ins_seq: str
     ins_len: int
     sv_len: int | None
-    cistart: int = 0  # CIPOS start offset
-    ciwidth: int = 0  # confidence interval width (HOMSEQ/HOMLEN, then CIPOS)
-
-
-def is_symbolic(alt: str) -> bool:
-    return any(c in alt for c in "<[].")
 
 
 def is_structural(rec: Record) -> bool:
     if rec.alt in (".", "<NON_REF>"):  # R reads ALT "." as NA
         return False
-    return len(rec.ref) != len(rec.alt) or is_symbolic(rec.alt)
-
-
-def _svtype(rec: Record) -> str | None:
-    m = re.search(r"<(.*)>", rec.alt)
-    svtype = m.group(1) if m else rec.info_str("SVTYPE")
-    if "[" in rec.alt or "]" in rec.alt or rec.alt.startswith(".") or rec.alt.endswith("."):
-        svtype = "BND"
-    return None if svtype is None else svtype.split(":")[0]
+    return len(rec.ref) != len(rec.alt) or any(c in rec.alt for c in "<[].")
 
 
 def _confidence(rec: Record, header: Header) -> tuple[int, int]:
@@ -75,9 +59,7 @@ def _confidence(rec: Record, header: Header) -> tuple[int, int]:
     return cistart, ciwidth
 
 
-def breakpoint_ranges(  # noqa: C901, PLR0912, PLR0915
-    header: Header, records: list[Record], *, unpartnered: bool = False
-) -> list[BreakendRange]:
+def breakpoint_ranges(header: Header, records: list[Record], *, unpartnered: bool = False) -> list[BreakendRange]:  # noqa: C901, PLR0912
     """``breakpointRanges(vcf, unpartneredBreakends=unpartnered)`` (``nominalPosition=FALSE``).
 
     With ``unpartnered`` the single breakends are returned, otherwise the breakends of paired breakpoints.
@@ -87,71 +69,36 @@ def breakpoint_ranges(  # noqa: C901, PLR0912, PLR0915
     if len(set(names)) != len(names) or "." in names:
         raise ValueError("breakpoint_ranges needs unique record IDs")
     out: list[BreakendRange] = []
-    paired: list[BreakendRange] = []
     for i in rows:
         rec = records[i]
-        svtype = _svtype(rec)
-        if svtype in _SYMBOLIC_SKIP:
-            continue
-        if svtype != "BND":
-            if not unpartnered and (svtype in _UNSUPPORTED or not is_symbolic(rec.alt)):
-                raise NotImplementedError(f"{rec.id}: ALT {rec.alt} (SVTYPE {svtype}) is not supported")
-            if svtype not in _UNSUPPORTED and is_symbolic(rec.alt):
-                raise ValueError(f"Unrecognised format for variant {rec.id}")
-            continue
-        cistart, ciwidth = _confidence(rec, header)
         bracket = "[" in rec.alt or "]" in rec.alt
-        if bracket and not unpartnered:
-            m = _BND.match(rec.alt)
-            pre, post = m.group(1), m.group(5)
+        if not bracket and not rec.alt.startswith(".") and not rec.alt.endswith("."):
+            raise NotImplementedError(f"{rec.id}: ALT {rec.alt} is not in breakend notation")
+        if bracket == unpartnered:
+            continue
+        if bracket:
+            pre, post = _BND.match(rec.alt).group(1, 5)
             strand = "-" if pre == "" else "+"
             partner = rec.info_str("PARID") if header.has_info("PARID") else None
             if partner is None and header.has_info("MATEID"):
                 partner = rec.info_str("MATEID")
-            # R takes the REF length as elementNROWS of a character vector, which is 1
-            ins_seq = pre[1:] + post[:-1]
-            paired.append(
-                BreakendRange(
-                    rec.id,
-                    i,
-                    rec.chrom,
-                    rec.pos,
-                    rec.pos,
-                    rec.pos,
-                    strand,
-                    partner,
-                    ins_seq,
-                    len(ins_seq),
-                    None,
-                    cistart,
-                    ciwidth,
-                )
-            )
-        elif not bracket and unpartnered:
-            strand = "*" if rec.alt == "" else ("-" if rec.alt.startswith(".") else "+")
+            ins_seq = pre[1:] + post[:-1]  # R takes the REF length as elementNROWS of a character vector, which is 1
+        else:
+            strand = "-" if rec.alt.startswith(".") else "+"
+            partner = None
             ins_seq = rec.alt[1:-1]
-            out.append(
-                BreakendRange(
-                    rec.id,
-                    i,
-                    rec.chrom,
-                    rec.pos,
-                    rec.pos,
-                    rec.pos,
-                    strand,
-                    None,
-                    ins_seq,
-                    len(ins_seq),
-                    None,
-                    cistart,
-                    ciwidth,
-                )
+        cistart, ciwidth = _confidence(rec, header)
+        start = rec.pos + cistart
+        out.append(
+            BreakendRange(
+                rec.id, i, rec.chrom, rec.pos, start, start + ciwidth, strand, partner, ins_seq, len(ins_seq), None
             )
+        )
     if not unpartnered:
-        present = {b.name for b in paired}
-        paired = [b for b in paired if b.partner is not None and b.partner in present]
-        by_name = {b.name: b for b in paired}
-        for b in paired:
+        present = {b.name for b in out}
+        out = [b for b in out if b.partner is not None and b.partner in present]
+        by_name = {b.name: b for b in out}
+        for b in out:
             mate = by_name.get(b.partner)
             if mate is None:
                 raise ValueError(f"{b.name}: partner {b.partner} lost its own partner")
@@ -165,10 +112,6 @@ def breakpoint_ranges(  # noqa: C901, PLR0912, PLR0915
                     sv_len = -sv_len
                 sv_len += b.ins_len
             b.sv_len = sv_len
-        out = paired
-    for b in out:
-        b.start = b.pos + b.cistart
-        b.end = b.start + b.ciwidth
     if not unpartnered:
         by_name = {b.name: b for b in out}
         out = [b for b in out if by_name[b.partner].partner == b.name]
