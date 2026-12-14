@@ -609,7 +609,7 @@ class CallBuilder:
         """GRIDSS filters reachable with the Ultima configuration (NO_ASSEMBLY and the bias filters are off)."""
         cfg, f, bp = self.config, ann.filters, call.is_breakpoint
         if bp:
-            size = call_event_size(ann.bs, ann.untemplated)
+            size = ann.bs.indel_size(ann.untemplated)
             if size is not None and size < cfg.min_size:
                 f.append("SMALL_EVENT")
             if ann.bs.could_be_reference_allele(is_precise=not ann.imprecise) and not ann.untemplated:
@@ -699,15 +699,6 @@ def _sw_overhang(query: str, target: str, tail: int) -> int:
     if r.cigar.beg_query > 0:
         return 0
     return max(0, tail - (len(query) - 1 - r.end_query))
-
-
-def call_event_size(bp: Breakpoint, untemplated: str) -> int | None:
-    """GRIDSS VariantContextDirectedBreakpoint.getEventSize: indel/dup size including inserted bases."""
-    low, high = (bp.local, bp.remote) if bp.is_low() else (bp.remote, bp.local)
-    if low.tid != high.tid or low.direction == high.direction:
-        return None
-    adjustment = 1 if (low.direction == BWD and high.direction == FWD) else -1
-    return high.nominal - low.nominal + len(untemplated) + adjustment
 
 
 def annotate_allele_fraction(ann: Annotation, rp_exclusion_threshold: int | None) -> None:

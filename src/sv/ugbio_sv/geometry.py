@@ -223,6 +223,8 @@ class Breakpoint:
         return a.end < b.end
 
     def event_size(self) -> int | None:
+        """GRIDSS BreakpointSummary.getEventSize: from the confidence interval starts, without inserted bases; also
+        sized for inversions. Sets the allele fraction REFPAIR threshold and the inexact homology window."""
         a, b = self.local, self.remote
         if a.tid != b.tid:
             return None
@@ -231,6 +233,15 @@ class Breakpoint:
         if (a.start < b.start and a.direction == FWD) or (b.start < a.start and a.direction == BWD):
             return abs(b.start - a.start) - 1
         return abs(b.start - a.start) + 1
+
+    def indel_size(self, untemplated: str) -> int | None:
+        """GRIDSS VariantContextDirectedBreakpoint.getEventSize: from the nominal positions, with the inserted bases;
+        None for inversions and between contigs. Used by the SMALL_EVENT filter."""
+        low, high = (self.local, self.remote) if self.is_low() else (self.remote, self.local)
+        if low.tid != high.tid or low.direction == high.direction:
+            return None
+        adjustment = 1 if (low.direction == BWD and high.direction == FWD) else -1
+        return high.nominal - low.nominal + len(untemplated) + adjustment
 
     def min_size(self) -> int:
         a, b = self.local, self.remote
