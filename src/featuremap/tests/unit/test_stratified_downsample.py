@@ -208,8 +208,6 @@ def test_stratified_multipart_downsample_without_seed(tmp_path: Path) -> None:
 def test_indel_pool_sampled_per_part_not_collected_fully(tmp_path: Path, monkeypatch) -> None:
     """Indel-dominated input (WGS with hmer indels): indels must be Bernoulli-sampled per part like SNVs,
     never concatenated in full before trimming (that OOM'd PrepareRawFeatureMap on 171M indel rows)."""
-    import ugbio_featuremap.featuremap_to_dataframe as f2d  # noqa: PLC0415
-
     parts = [_write_part(tmp_path / f"p{i}.parquet", 20000, 2000, f"p{i}") for i in range(5)]
     out = tmp_path / "out.parquet"
     seen_heights: list[int] = []
@@ -221,9 +219,9 @@ def test_indel_pool_sampled_per_part_not_collected_fully(tmp_path: Path, monkeyp
             seen_heights.append(sum(x.height for x in items))
         return real_concat(items, *a, **k)
 
-    monkeypatch.setattr(f2d.pl, "concat", spy_concat)
-    f2d._stratified_downsample_by_variant_type(parts, str(out), 1000, SEED, 0.3)
-    monkeypatch.setattr(f2d.pl, "concat", real_concat)
+    monkeypatch.setattr(pl, "concat", spy_concat)
+    _stratified_downsample_by_variant_type(parts, str(out), 1000, SEED, 0.3)
+    monkeypatch.setattr(pl, "concat", real_concat)
 
     result_df = pl.read_parquet(out)
     assert result_df.height == 1000
