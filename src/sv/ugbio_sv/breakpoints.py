@@ -154,18 +154,30 @@ def simple_event_type(bes: list[BreakendRange], insertion_length_threshold: floa
 
 
 def write_vcf(
-    path: str, header: pysam.VariantHeader, records: list[pysam.VariantRecord], widths: dict[int, int] | None = None
+    path: str,
+    header: pysam.VariantHeader,
+    records: list[pysam.VariantRecord],
+    widths: dict[int, int] | None = None,
+    filters: dict[str, str] | None = None,
 ) -> str:
     """Write ``records`` sorted as R ``writeVcf(index=TRUE)`` sorts them: by contig (header order), start, end, stable.
 
     The end is ``start + width - 1``; the width is the REF length, or ``widths[id(record)]`` (sv_convert: R sorts on
-    the input ranges). A ``path`` ending in ``.gz`` is bgzip-compressed and gets a ``.tbi`` index."""
-    widths = widths or {}
+    the input ranges). ``filters``: FILTER text by record ID, written as is (sv_link: R writes ``imprecise;PASS`` and
+    repeated filters, which a pysam record cannot hold). A ``path`` ending in ``.gz`` is bgzip-compressed and gets a
+    ``.tbi`` index."""
+    widths, filters = widths or {}, filters or {}
     records = sorted(records, key=lambda r: (r.rid, r.pos, r.pos + widths.get(id(r), len(r.ref)) - 1))
     compressed = path.endswith(".gz")
-    with pysam.VariantFile(path, "wz" if compressed else "w", header=header) as out:
+    with pysam.BGZFile(path, "wb") if compressed else open(path, "wb") as out:
+        out.write(str(header).encode())
         for rec in records:
-            out.write(rec)
+            line = str(rec)
+            if rec.id in filters:
+                cols = line.split("\t", 7)
+                cols[6] = filters[rec.id]
+                line = "\t".join(cols)
+            out.write(line.encode())
     if compressed:
         pysam.tabix_index(path, preset="vcf", force=True)
     return path

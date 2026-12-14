@@ -79,8 +79,8 @@ On references whose contigs are named `chr...`, their output has the records and
 two R bugs that are fixed (marked in the code) and the FILTER definitions `link_breakpoints.R` declares but never
 writes on the germline path, which `sv_link` leaves out. The VCFs are written with pysam, so some text differs from
 the R output: empty `LOCAL_LINKED_BY` / `REMOTE_LINKED_BY` are left out, an INS END equal to POS is not written,
-floats have 6 significant digits, a FILTER is not repeated, `imprecise;PASS` is written `imprecise`, and the input
-header lines are kept.
+floats have 6 significant digits, and the input header lines are kept. The FILTER column is written as R writes
+it (including `imprecise;PASS` on linked insertions).
 
 They need no R or Bioconductor and run in seconds to a few minutes on a WGS sample.
 

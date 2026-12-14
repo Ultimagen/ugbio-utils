@@ -1,9 +1,7 @@
 """sv_link and sv_convert write the records and values link_breakpoints.R and convert_vcf_format.R write.
 
 Both outputs are read with pysam and compared by value. R also writes an empty ``LOCAL_LINKED_BY=`` /
-``REMOTE_LINKED_BY=`` (sv_link leaves them out), an INS END equal to POS (pysam leaves it out) and a FILTER twice
-when two steps set it (``imprecise``; pysam keeps one), and PASS with other filters (``imprecise;PASS``; sv_link
-drops PASS).
+``REMOTE_LINKED_BY=`` (sv_link leaves them out) and an INS END equal to POS (pysam leaves it out).
 
 Fixture (``resources/sv_link_fixture``, built by ``make_fixture.py`` there): 841 sv_annotate records of the HG002 SE
 sample around linked calls of every type (asm, bebeins, bpbeins, dsb, eqv) on chr21, chrX and chrY, moved onto mini
@@ -39,8 +37,7 @@ R_ONLY_FILTERS = re.compile(
 def _values(rec: pysam.VariantRecord) -> tuple:
     info = {k: v for k, v in rec.info.items() if v not in ("", ())}  # R writes empty strings as KEY=
     samples = [dict(s.items()) for s in rec.samples.values()]
-    filters = [f for f in dict.fromkeys(rec.filter.keys()) if f != "PASS"] or ["PASS"]
-    return rec.chrom, rec.pos, rec.id, rec.ref, rec.alts, rec.qual, filters, rec.stop, info, samples
+    return rec.chrom, rec.pos, rec.id, rec.ref, rec.alts, rec.qual, list(rec.filter.keys()), rec.stop, info, samples
 
 
 def _read(path: Path) -> tuple[list[str], list[tuple]]:

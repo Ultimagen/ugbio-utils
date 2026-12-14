@@ -186,17 +186,6 @@ def _mate(rec: pysam.VariantRecord) -> str | None:
     return info_first(rec, "MATEID")
 
 
-def _filter_text(rec: pysam.VariantRecord) -> str:
-    return ";".join(rec.filter.keys()) or "."
-
-
-def _set_filter(rec: pysam.VariantRecord, text: str) -> None:
-    """R writes e.g. ``imprecise;PASS`` on linked insertions; here PASS is dropped (no reader counts it as PASS)."""
-    rec.filter.clear()
-    for f in [f for f in text.split(";") if f != "PASS"] or ["PASS"]:
-        rec.filter.add(f)
-
-
 class Linker:
     def __init__(
         self,
@@ -542,8 +531,8 @@ class Linker:
         for rec in records:
             if not self.passes_final_filters(rec, include_existing=False) and rec.id not in rescue:
                 self._add_filter(rec.id, "qual")
-        for rec in records:
-            _set_filter(rec, self.filters[rec.id].strip(";") or "PASS")
+        for rec in records:  # the FILTER text written (see write_vcf)
+            self.filters[rec.id] = self.filters[rec.id].strip(";") or "PASS"
         self._join_linked_breakends(records, local)
         self._insertion_qual_and_filters(records, events)
         return records
@@ -588,12 +577,11 @@ class Linker:
             if rec.id in first:
                 # R quirk: the index into the sum_qual != 0 rows is used on all rows of event_link_df
                 rec.qual = events[first[rec.id]][1]
-        by_name = {rec.id: rec for rec in records}
         union: dict[str, list[str]] = defaultdict(list)
         for r, q in events:
             if q != 0:
-                union[r.linked_by].append(_filter_text(by_name[r.source]))
-        for lb in sorted(union):
+                union[r.linked_by].append(self.filters[r.source])
+        for lb in sorted(union):  # R quirk: PASS can stay next to other filters (imprecise;PASS)
             parts = []
             for f in dict.fromkeys(union[lb]):
                 parts += f.split(";")
@@ -602,7 +590,7 @@ class Linker:
                 value = "PASS"
             for r, _ in events:
                 if r.linked_by == lb:
-                    _set_filter(by_name[r.source], value)
+                    self.filters[r.source] = value
 
 
 def _shift_info(rec: pysam.VariantRecord, key: str, adjust: int | None) -> None:
@@ -634,8 +622,9 @@ def run(args: argparse.Namespace) -> str:
     with pysam.VariantFile(args.input) as vcf:
         header, records = vcf.header, list(vcf)
     reference = pysam.FastaFile(args.ref)
-    out = Linker(header, records, reference, args.min_qual).run()
-    path = write_vcf(args.fulloutput, header, out)
+    linker = Linker(header, records, reference, args.min_qual)
+    out = linker.run()
+    path = write_vcf(args.fulloutput, header, out, filters=linker.filters)
     logger.info("%d records written to %s", len(out), path)
     return path
 
