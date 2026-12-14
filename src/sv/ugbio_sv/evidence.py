@@ -50,7 +50,6 @@ class Config:
 
     min_mapq: int = 20
     soft_clip_min_length: int = 5
-    soft_clip_min_average_qual: float = 5
     min_size: int = 10
     min_reads: int = 2
     min_score: float = 50
@@ -287,7 +286,7 @@ class Evidence:
 class ReadContext:
     """Per-record derived values shared by all evidence created from a record."""
 
-    __slots__ = ("record", "tid", "pos", "cigar", "seq", "quals", "negative", "read_len", "name")
+    __slots__ = ("record", "tid", "pos", "cigar", "seq", "negative", "read_len", "name")
 
     def __init__(self, record: pysam.AlignedSegment, *, hard_clip_to_n: bool):
         self.record = record
@@ -295,18 +294,13 @@ class ReadContext:
         self.pos = record.reference_start + 1
         cigar = list(record.cigartuples)
         seq = record.query_sequence or ""
-        quals = record.query_qualities
-        quals = list(quals) if quals is not None else None
         if hard_clip_to_n and (cigar[0][0] == HARD or cigar[-1][0] == HARD):
             lead = cigar[0][1] if cigar[0][0] == HARD else 0
             trail = cigar[-1][1] if cigar[-1][0] == HARD else 0
             seq = "N" * lead + seq + "N" * trail
-            if quals is not None:
-                quals = [0] * lead + quals + [0] * trail
             cigar = [(SOFT, length) if op == HARD else (op, length) for op, length in cigar]
         self.cigar = tuple(cigar)
         self.seq = seq
-        self.quals = quals
         self.negative = record.is_reverse
         self.read_len = len(seq)
         self.name = record.query_name
@@ -326,8 +320,6 @@ class EvidenceFactory:
         if record.is_unmapped or record.is_secondary or record.cigartuples is None:
             return False
         if record.mapping_quality < self.config.min_mapq:
-            return False
-        if self.config.filter_duplicates and record.is_duplicate:
             return False
         if record.is_supplementary and record.has_tag("SA"):
             # GRIDSS treats a supplementary alignment as unmapped when its primary (first SA entry) is low MAPQ
@@ -364,7 +356,7 @@ class EvidenceFactory:
         out.extend(self._indels(ctx))
         result = []
         for e in out:
-            if e is None or self._filtered(e, ctx):
+            if e is None or self._filtered(e):
                 continue
             self._score(e)
             result.append(e)
@@ -417,8 +409,7 @@ class EvidenceFactory:
         local_ca = ChimericAlignment(ctx.tid, ctx.pos, ctx.negative, ctx.cigar, record.mapping_quality)
         loc = location.local
         strand = "-" if ctx.negative else "+"
-        segment = record.flag & (pysam.FREAD1 | pysam.FREAD2)
-        eid = f"{ctx.name}/{segment}/{ctx.tid}:{ctx.pos}{strand}/{kind}{loc.direction}{side}"
+        eid = f"{ctx.name}/{ctx.tid}:{ctx.pos}{strand}/{kind}{loc.direction}{side}"
         ev = Evidence(
             kind=kind,
             eid=eid,
@@ -661,30 +652,17 @@ class EvidenceFactory:
         return out
 
     # ------------------------------------------------------------------ filters & scoring
-    def _filtered(self, e: Evidence, ctx: ReadContext) -> bool:  # noqa: PLR0911
+    def _filtered(self, e: Evidence) -> bool:
         bs = e.bs
-        local = bs.local
-        if self.blacklist.overlaps(local.tid, local.start - 1, local.end + 1):
+        if self.blacklist.overlaps(bs.local.tid, bs.local.start - 1, bs.local.end + 1):
             return True
         if isinstance(bs, Breakpoint) and self.blacklist.overlaps(
             bs.remote.tid, bs.remote.start - 1, bs.remote.end + 1
         ):
             return True
-        if e.kind == "SR" and self._is_reference_split(e):
-            return True
-        if e.kind == "SC":
-            clip = e.breakend_seq
-            if len(clip) < self.config.soft_clip_min_length:
-                return True
-            quals = ctx.quals  # hard clips are N with quality 0, as in ctx.seq
-            if quals is not None:
-                if local.direction == FWD:
-                    cq = quals[len(quals) - len(clip) :]
-                else:
-                    cq = quals[: len(clip)]
-                if len(cq) and sum(cq) / len(cq) < self.config.soft_clip_min_average_qual:
-                    return True
-        return False
+        if e.kind == "SR":
+            return self._is_reference_split(e)
+        return e.kind == "SC" and len(e.breakend_seq) < self.config.soft_clip_min_length
 
     def _is_reference_split(self, e: Evidence) -> bool:
         if e.untemplated:

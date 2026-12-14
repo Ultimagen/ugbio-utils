@@ -326,7 +326,7 @@ def read_assembly_evidence(
         for tid, intervals in windows.items():
             for start, end in intervals:
                 for read in bam.fetch(names[tid], start - 1, end):
-                    if read.is_unmapped or not factory.accept_record(read):
+                    if not factory.accept_record(read):
                         continue
                     for ev in factory.evidence_for(read):
                         evidence.setdefault(ev.eid, ev)
