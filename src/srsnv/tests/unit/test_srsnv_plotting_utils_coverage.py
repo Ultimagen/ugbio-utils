@@ -1122,6 +1122,24 @@ def test_hmer_indel_class_conditions(tmp_path):
     np.testing.assert_array_equal(conds_h["hmer run 13+"], is_h & (run >= 13))
 
 
+def test_hmer_run_bins_partition_every_known_run(tmp_path):
+    """Every hmer row with a known X_HMER_RUN falls in exactly one run-length bin, incl. run 0 (an insertion that
+    creates a new run), which joins the first bin like the clipped plot and the hmer_indel|L1 cell (was: no bin)."""
+    fm = _add_indels(_base_df(600), non_hmer=False)
+    runs = np.arange(len(fm)) % 17  # 0..16: covers run 0 and the open 13+ bin
+    fm["X_HMER_RUN"] = runs.astype(float)
+    fm.loc[fm.index[5], "X_HMER_RUN"] = np.nan  # unknown run -> no bin
+    conds = _report(fm, tmp_path)._hmer_indel_class_conditions()
+    bins = [k for k in conds if k.startswith("hmer run ")]
+    assert bins == ["hmer run 1-3", "hmer run 4-6", "hmer run 7-9", "hmer run 10-12", "hmer run 13+"]
+    n_bins = np.sum([conds[k] for k in bins], axis=0)
+    is_h = fm["variant_type"].to_numpy() == "hmer_indel"
+    known = is_h & fm["X_HMER_RUN"].notna().to_numpy()
+    assert (n_bins[known] == 1).all()
+    assert (n_bins[~known] == 0).all()
+    assert conds["hmer run 1-3"][is_h & (runs == 0)].all()
+
+
 def test_hmer_indel_run_info_table_values(tmp_path):
     fm = _add_indels(_add_pe_duplex(_base_df(1500)))
     rep = _report(fm, tmp_path)

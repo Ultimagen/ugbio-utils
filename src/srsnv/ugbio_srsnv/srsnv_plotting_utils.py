@@ -3563,10 +3563,11 @@ class SRSNVReport:
         Always ``snv (baseline)``. When hmer-indel rows are present: ``all indel`` + ``ins`` / ``del``
         (the existing hmer axis, unchanged so hmer-only reports are byte-identical) and, when
         ``X_HMER_RUN`` is available, additional homopolymer run-length bins ``hmer run 1-3`` / ``4-6`` /
-        ``7-9`` / ``10-12`` / ``13+`` (the 13+ bin is open — not clipped at 12). When non-hmer-indel
-        rows are present, additionally: ``non-hmer indel`` + ``non-hmer ins`` / ``non-hmer del``. Masks are
-        plain numpy bool arrays aligned to ``self.data_df``. Returns ``None`` when there are no indel rows
-        of either class.
+        ``7-9`` / ``10-12`` / ``13+`` (the 13+ bin is open — not clipped at 12; run 0, an insertion
+        creating a new run, is counted in ``1-3`` like the run-length plot and the L1 recalibration cell).
+        When non-hmer-indel rows are present, additionally: ``non-hmer indel`` + ``non-hmer ins`` /
+        ``non-hmer del``. Masks are plain numpy bool arrays aligned to ``self.data_df``. Returns ``None``
+        when there are no indel rows of either class.
         """
         if VARIANT_TYPE not in self.data_df.columns:
             return None
@@ -3582,11 +3583,13 @@ class SRSNVReport:
             conditions["all indel"] = is_hmer
             conditions["ins"] = is_hmer & (cls == "ins")
             conditions["del"] = is_hmer & (cls == "del")
-            # Homopolymer run-length bins (X_HMER_RUN = affected reference run length; 13+ is open).
+            # Homopolymer run-length bins (X_HMER_RUN = affected reference run length; 13+ is open). Run 0 (an
+            # insertion creating a new run) belongs to the first bin, as in plot_hmer_indel_by_class (clipped to 1)
+            # and the recalibration cell key (hmer_indel|L1 = runs 0-1), so every known run is in exactly one bin.
             if X_HMER_RUN in data.columns:
                 run = pd.to_numeric(data[X_HMER_RUN], errors="coerce").to_numpy()
                 for _lbl, _lo, _hi in (
-                    ("hmer run 1-3", 1, 3),
+                    ("hmer run 1-3", -np.inf, 3),
                     ("hmer run 4-6", 4, 6),
                     ("hmer run 7-9", 7, 9),
                     ("hmer run 10-12", 10, 12),
