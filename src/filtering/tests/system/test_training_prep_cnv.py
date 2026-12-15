@@ -217,3 +217,29 @@ def test_insertion_outside_the_benchmark_regions_does_not_match(tmp_path):
         bed.write_text(f"chr1\t0\t{end}\n")
         train, _ = tp.training_prep_cnv(calls, truth, str(bed), ["chr1"], str(tmp_path / f"dups{end}"))
         assert dict(zip(train["id"], train["label"], strict=True)) == {"D0": label}
+
+
+def test_insertion_below_half_of_an_odd_length_duplication_does_not_match(tmp_path):
+    """A 1,001 bp duplication needs an insertion of at least 500.5 bp: 500 bp does not match, 501 bp does."""
+    h = header()
+    h.add_line('##ALT=<ID=DUP,Description="Duplication">')
+    calls = str(tmp_path / "dups.vcf.gz")
+    with pysam.VariantFile(calls, "wz", header=h) as out:
+        for k, start in enumerate((200_000, 400_000)):
+            r = out.new_record(contig="chr1", start=start, stop=start + 1001, alleles=("N", "<DUP>"), id=f"D{k}")
+            r.info["SVTYPE"], r.info["SVLEN"], r.info["CN_MEAN"], r.info["BASE_CN"] = "DUP", 1001, 3.0, 2
+            r.samples["S"]["GT"] = (0, 1)
+            out.write(r)
+    pysam.tabix_index(calls, preset="vcf", force=True)
+    truth = str(tmp_path / "ins.vcf.gz")
+    with pysam.VariantFile(truth, "wz", header=header()) as out:
+        for k, (pos, n) in enumerate(((200_900, 500), (400_900, 501))):
+            r = out.new_record(contig="chr1", start=pos - 1, alleles=("A", "A" + "C" * n), id=f"I{k}")
+            r.info["SVTYPE"], r.info["SVLEN"] = "INS", n
+            r.samples["S"]["GT"] = (0, 1)
+            out.write(r)
+    pysam.tabix_index(truth, preset="vcf", force=True)
+    bed = tmp_path / "benchmark.bed"
+    bed.write_text("chr1\t0\t5000000\n")
+    train, _ = tp.training_prep_cnv(calls, truth, str(bed), ["chr1"], str(tmp_path / "dups"))
+    assert dict(zip(train["id"], train["label"], strict=True)) == {"D0": 0, "D1": 1}

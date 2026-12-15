@@ -14,8 +14,8 @@ def test_insertion_inside_a_duplication_matches():
     [
         ((9_500, 600), True),  # DUP_SLACK before the start
         ((9_499, 600), False),
-        ((11_500, 600), True),  # DUP_SLACK after the end
-        ((11_501, 600), False),
+        ((11_499, 600), True),  # DUP_SLACK after the last base (10,999)
+        ((11_500, 600), False),
         ((10_500, 500), True),  # half the duplication length
         ((10_500, 499), False),
         ((10_500, 50_000), True),  # no upper size bound
@@ -37,7 +37,7 @@ def test_one_to_one_closest_first():
     # two overlapping duplications, a (10,000-11,000) and b (10,100-10,800); 10,900 is inside a only
     dups = [("a", "chr1", 10_000, 1000), ("b", "chr1", 10_100, 700)]
     assert tp.match_dups_inside(dups, {"chr1": [(10_900, 600)]}) == {"a": ("chr1", 10_900)}
-    # with two insertions, each call gets one: b takes the one 100 bp past its end
+    # with two insertions, each call gets one: b takes the one 101 bp past its last base
     matched = tp.match_dups_inside(dups, {"chr1": [(10_400, 600), (10_900, 600)]})
     assert matched == {"a": ("chr1", 10_400), "b": ("chr1", 10_900)}
 

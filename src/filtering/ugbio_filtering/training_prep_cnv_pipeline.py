@@ -95,7 +95,8 @@ def match_dups_inside(
     Parameters
     ----------
     dups : list of (key, chrom, start, length)
-        Duplications to match (those truvari left unmatched); start is the VCF position.
+        Duplications to match (those truvari left unmatched); start is the VCF position (1-based), length the
+        number of bases (start .. start + length - 1).
     insertions : dict
         read_insertions output: the truth insertions still free (truvari's unmatched truth records, inside the
         benchmark regions). Each record is matched at most once, also when several share a position (haplotypes).
@@ -109,7 +110,7 @@ def match_dups_inside(
     pairs = []
     for key, chrom, start, length in dups:
         chrom_insertions = insertions.get(chrom, [])
-        end = start + length
+        end = start + length - 1  # last base
         lo = bisect.bisect_left(chrom_insertions, (start - DUP_SLACK, -1))
         hi = bisect.bisect_right(chrom_insertions, (end + DUP_SLACK, math.inf))
         for i in range(lo, hi):
@@ -176,7 +177,7 @@ def label_calls(call_vcf: str, truth_vcf: str, benchmark_bed: str, workdir: str,
         for r in vcf:
             rows.append((r.chrom, r.pos, r.id, 0))
             if r.info.get("SVTYPE") == "DUP":
-                dups.append(((r.chrom, r.pos, r.id), r.chrom, r.pos, r.stop - r.pos))
+                dups.append(((r.chrom, r.pos, r.id), r.chrom, r.pos, r.stop - r.start))
     labels = pd.DataFrame(rows, columns=[*KEY_COLUMNS, "label"]).drop_duplicates(KEY_COLUMNS)
     if dups:
         # truvari's unmatched truth records (fn): inside the benchmark regions, none already matched to a call
