@@ -171,6 +171,21 @@ def test_stratified_via_merge_singlepart(tmp_path: Path) -> None:
     assert frac == pytest.approx(0.4, abs=0.02)
 
 
+def test_stratified_via_merge_upper_case_x_ic(tmp_path: Path) -> None:
+    """Upper-case X_IC ("INS"/"DEL") is an indel for the balance gate and both sampling pools (was: 0 indels ->
+    uniform downsample, or the indel pool treated as SNV)."""
+    p = tmp_path / "p0.parquet"
+    _write_part(p, 3000, 3000, "p0")
+    pl.read_parquet(p).with_columns(pl.col(COL_X_IC).str.to_uppercase()).write_parquet(p)
+    out = tmp_path / "out.parquet"
+    _merge_parquet_files_lazy(
+        [str(p)], str(out), downsample_reads=2000, downsample_seed=SEED, indel_snv_balance_fraction=0.2
+    )
+    result_df = pl.read_parquet(out)
+    assert result_df.height == 2000
+    assert result_df.filter(pl.col(COL_X_IC).is_in(["INS", "DEL"])).height == 400  # exact stratified target
+
+
 def test_stratified_via_merge_multipart(tmp_path: Path) -> None:
     parts = [_write_part(tmp_path / f"p{i}.parquet", 1000, 1000, f"p{i}") for i in range(4)]
     out = tmp_path / "out.parquet"

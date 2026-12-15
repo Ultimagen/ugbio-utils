@@ -64,7 +64,15 @@ import polars as pl
 from ugbio_core.logger import logger as log
 from ugbio_core.vcf_utils import get_vcf_sample_names
 
-from ugbio_featuremap.featuremap_utils import CELL_HMER_INDEL, CELL_SEP, FeatureMapFields, cell_key_expr
+from ugbio_featuremap.featuremap_utils import (
+    CELL_HMER_INDEL,
+    CELL_SEP,
+    FeatureMapFields,
+    cell_key_expr,
+    is_hmer_indel_expr,
+    is_indel_expr,
+    is_non_hmer_indel_expr,
+)
 from ugbio_featuremap.filter_dataframe import (
     FIELD_GNOMAD_AF,
     FIELD_ID,
@@ -943,14 +951,8 @@ def _molecule_variant_keys(columns: list[str]) -> list[str]:
 
 
 def _is_hmer_indel_expr(columns: list[str]) -> pl.Expr:
-    """hmer-indel rows: X_IC in {ins, del} and X_INDEL_CLASS hmer (absent/null class -> indels count as hmer)."""
-    is_indel = (
-        pl.col(COL_X_IC).is_in(["ins", "del"]).fill_null(value=False) if COL_X_IC in columns else pl.lit(value=False)
-    )
-    if COL_X_INDEL_CLASS in columns:
-        cls = pl.col(COL_X_INDEL_CLASS).cast(pl.Utf8)
-        return is_indel & (cls.is_null() | (cls == "hmer"))
-    return is_indel
+    """hmer-indel rows: an indel that is not non-hmer (absent/null class -> hmer); see :func:`is_hmer_indel_expr`."""
+    return is_hmer_indel_expr(columns)
 
 
 def _add_hmer_multi_alt_column(frame: pl.DataFrame) -> pl.DataFrame:
@@ -1280,10 +1282,8 @@ def _priority_preserve_downsample(  # noqa: C901, PLR0912, PLR0913, PLR0917, PLR
 
 
 def _is_indel_expr(columns: list[str]) -> pl.Expr:
-    """Null-safe indel predicate (``X_IC`` in {ins, del}); all rows are SNVs without an ``X_IC`` column."""
-    if COL_X_IC not in columns:
-        return pl.lit(value=False)
-    return pl.col(COL_X_IC).is_in(["ins", "del"]).fill_null(value=False)
+    """Null-safe, case-insensitive indel predicate (``X_IC`` in {ins, del}); see :func:`is_indel_expr`."""
+    return is_indel_expr(columns)
 
 
 def _sample_pool_from_parts(  # noqa: PLR0913
@@ -1351,8 +1351,8 @@ def _stratified_downsample_by_variant_type(
     """
     # Null-safe predicates: SNV rows carry a null X_IC, and `null.is_in(...)` yields null
     # (not False), so negating the raw predicate would silently drop SNV rows. fill_null(False)
-    # makes "not an indel" == "SNV" hold for null/other values.
-    pred = pl.col(COL_X_IC).is_in(["ins", "del"]).fill_null(value=False)
+    # makes "not an indel" == "SNV" hold for null/other values (shared, case-insensitive class predicate).
+    pred = _is_indel_expr(pl.scan_parquet(parquet_files[0]).collect_schema().names() if parquet_files else [])
     snv_pred = ~pred
 
     # Count indel vs SNV rows across parts lazily (bounded memory).
@@ -1410,22 +1410,21 @@ def _write_per_class_counts(parquet_files: list[str], out_json: str) -> dict:
     These are the raw-after-filter counts per class (snv / hmer_indel / non_hmer_indel) used as the
     per-class error numerator for per-class SNVQ recalibration; they must be taken before downsampling
     because the training downsample is class-stratified (indel balance + duplex priority). Lazy per-file
-    scans keep this memory-bounded. Class predicate mirrors compute_variant_type_column: indel iff X_IC in
-    {ins,del}; non-hmer iff X_INDEL_CLASS=="non_hmer"; else hmer; SNV otherwise.
+    scans keep this memory-bounded. Class predicate = the shared case-insensitive :func:`is_indel_expr` /
+    :func:`is_non_hmer_indel_expr` used by :func:`cell_key_expr` and the samplers: indel iff X_IC in {ins,del};
+    non-hmer iff X_INDEL_CLASS=="non_hmer"; else hmer; SNV otherwise.
     """
     schema = pl.scan_parquet(parquet_files[0]).collect_schema().names() if parquet_files else []
     has_ic = COL_X_IC in schema
-    has_cls = COL_X_INDEL_CLASS in schema
+    indel = is_indel_expr(schema)
+    nh = is_non_hmer_indel_expr(schema)
     total = n_indel = n_nonhmer = 0
     for f in parquet_files:
         lf = pl.scan_parquet(f)
         total += lf.select(pl.len()).collect().item()
         if has_ic:
-            indel = pl.col(COL_X_IC).is_in(["ins", "del"]).fill_null(value=False)
             n_indel += lf.filter(indel).select(pl.len()).collect().item()
-            if has_cls:
-                nh = indel & (pl.col(COL_X_INDEL_CLASS).cast(pl.Utf8).str.to_lowercase() == "non_hmer")
-                n_nonhmer += lf.filter(nh).select(pl.len()).collect().item()
+            n_nonhmer += lf.filter(nh).select(pl.len()).collect().item()
     counts = {
         "snv": total - n_indel,
         "hmer_indel": n_indel - n_nonhmer,
@@ -1717,7 +1716,7 @@ def _merge_parquet_files_dispatch(  # noqa: PLR0912, PLR0915, C901
         except Exception:  # noqa: BLE001 - be conservative; fall back to uniform on any schema error
             schema_names = []
         if COL_X_IC in schema_names:
-            pred = pl.col(COL_X_IC).is_in(["ins", "del"])
+            pred = _is_indel_expr(schema_names)
             n_indel = sum(pl.scan_parquet(f).filter(pred).select(pl.len()).collect().item() for f in parquet_files)
             total_rows = sum(pl.scan_parquet(f).select(pl.len()).collect().item() for f in parquet_files)
             if n_indel > 0 and total_rows > downsample_reads:
