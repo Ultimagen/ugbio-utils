@@ -12,7 +12,8 @@ data, calling, changing the format and combining callsets.
 The package is designed to work with the following CNV callers:
 
 - **Depth CNV caller** (this package) - cohort-free germline read-depth caller, see below
-- **cn.mops** - cohort read-depth caller (R scripts in `cnmops/`), optional extra candidates for the depth caller
+- **Cohort CNV caller** (`call_cohort_cnvs`, `build_cohort_counts`, this package) - cohort read-depth caller, the
+  cn.mops method reimplemented in python (replaces the R cn.mops scripts); optional extra candidates for the depth caller
 - **ControlFREEC** - Control-FREEC for somatic CNV detection
 
 ## Installation
@@ -49,6 +50,58 @@ process_cnvs \
 - `--cnv_lcr_file` - UG-CNV-LCR BED file for filtering low-complexity regions (see workflows for the BED)
 - `--min_cnv_length` - CNVs below this length will be marked (default: 10000)
 - `--intersection_cutoff` - Overlap threshold with the cnv lcr(default: 0.5)
+
+#### `call_cohort_cnvs`
+Cohort CNV caller: CNV calls of one sample against the genome's cohort of read counts, or of every sample of a
+cohort. Replaces the R scripts of the cn.mops paths (rebin, bedGraph window means, merge into the cohort,
+`normalize_reads_count.R` with a ploidy file, `cnv_calling_using_cnmops.R` and the coverage BED exports). The model is
+the cn.mops method (Klambauer et al. 2012), reimplemented for the part these paths use
+(`ugbio_cnv/cohort_cnv_model.py`: the per-bin EM, the fast segmentation and the integer copy numbers); the calls are
+the same as the R package's.
+
+```bash
+# one sample against the cohort of the genome
+call_cohort_cnvs --cohort solaris_max_pe_66samples_cohort_v1.0.hg38.ReadsCount.parquet \
+  --bedgraph S.per-base.bed.gz --sample-name S \
+  --ploidy solaris_max_pe_66samples_cohort_v1.0.plus_male.ploidy --out-dir out
+# every sample of a cohort (cohort mode: no --bedgraph)
+call_cohort_cnvs --cohort cohort.parquet --ploidy cohort.ploidy --out-dir out
+```
+
+- `--cohort` - the cohort of read counts, a parquet made by `build_cohort_counts` (below)
+- `--bedgraph` - per-base depth of the reads with MAPQ >= 1 (mosdepth per-base; plain or bgzip), averaged
+  over each cohort bin as `bedtools map -o mean` does (the mean of the records overlapping the bin, not length-weighted;
+  the cohort holds the same values). The bins must have this definition: mosdepth `--by` means differ
+  Several bedGraphs of the sample (e.g. per lane): their bin means are summed
+  Depth-0 records are skipped (`awk '$4 > 0'`): the bedGraphs of the sequencing data, which the cohorts are built
+  from, have none, and mosdepth's `per-base.bed.gz` has them; both give the same means, so either can be given
+- `--ploidy` - chrX ploidy of the cohort samples and then of the sample (1 male, 2 female), one per line; without it
+  the ploidy is estimated from the chrX coverage (as `normalize_reads_count.R` without `--ploidy`)
+- `--mod-cnv` / `--no-mod-cnv` - also call moderate CNVs (CN1.5 / CN2.5), default on; `--min-width` (bins, default 2)
+- `--threads` - decompression (`bgzip -@`), bedGraph parsing and the local modeling, default all cores
+- Outputs in `--out-dir`, for every called sample `S`: `S.cnvs.csv` (calls of the sample, as cn.mops `cnvs()`),
+  `S.cnvs.bed` (the `process_cnvs` input), `S.cov.bed` (normalized coverage), `S.raw.cov.bed` (coverage before
+  normalization); and `cohort.cov.bed` (mean normalized coverage). The BEDs are as rtracklayer `export.bed` writes
+  them: the value is in column 5
+
+#### `build_cohort_counts`
+Builds a cohort for `call_cohort_cnvs` from the per-base depth of its samples (replaces
+`convert_bedGraph_to_Granges.R` and `create_reads_count_cohort_matrix.R`): the chromosomes of the fasta index tiled with
+`--window-length` bins (the last bin cut at the chromosome end), and the mean depth of every sample in every bin.
+
+```bash
+build_cohort_counts --bedgraphs A.per-base.bed.gz B.per-base.bed.gz --sample-names A B \
+  --fasta-index Homo_sapiens_assembly38.fasta.fai --output cohort.parquet
+```
+
+The cohort parquet has the columns `chrom`, `start` (0-based), `end`, then one float64 column per sample (zstd).
+`--chromosomes` (default chr1-22, X, Y), `--bedgraphs-list` / `--sample-names-list` (one per line), `--threads`.
+A cohort is rebinned to larger bins (a multiple of its bin length, counts summed) by `call_cohort_cnvs --window-length`.
+
+#### Differences from the R cn.mops scripts
+- In cohort mode, chrY of female samples: the calls can differ from R's. Their chrY bins are nearly all 0, so the
+  segmentation threshold is 0 and differences at the 15th digit of the normalized counts (R computes them with BLAS,
+  which differs between machines) move the breakpoints. All other calls are the same as R's.
 
 #### `add_cipos_to_vcf`
 Add CIPOS (± half the window size) to the calls of a cn.mops VCF.
@@ -220,64 +273,7 @@ The module depends on:
 - **Python 3.11+**
 - **ugbio_core** - Core utilities from this workspace
 - **Bioinformatics tools**: samtools, bedtools, bcftools
-- **R** with cn.mops (Ultimagen fork), argparse, magrittr, rhdf5, rtracklayer, GenomicRanges: only for the optional
-  cn.mops path (`cnmops/`; in the cnv image)
 
-## Key R Scripts
-
-The module includes R scripts in the `cnmops/` directory. They are used by cn.mops pipeline and are not intended for standalone usage.
-
-- `cnv_calling_using_cnmops.R` - Main cn.mops calling script
-- `get_reads_count_from_bam.R` - Extract read counts from BAM files
-- `create_reads_count_cohort_matrix.R` - Build cohort matrix for cn.mops
-- `normalize_reads_count.R` - Normalize read counts across samples
-- `rebin_cohort_reads_count.R` - Re-bin existing cohort to larger bin sizes
-
-### Re-binning CNmops Cohorts
-
-#### `rebin_cohort_reads_count.R`
-
-Re-bin an existing cn.mops cohort from smaller bins to larger bins by aggregating read counts. This allows you to adjust the resolution of existing cohorts without regenerating from BAM files, which is useful for:
-- Reducing computational memory requirements for large cohorts
-- Faster CNV calling with coarser resolution
-- Testing different bin sizes without re-processing BAM files
-
-**Usage:**
-```bash
-Rscript cnmops/rebin_cohort_reads_count.R \
-  -i cohort_1000bp.rds \
-  -owl 1000 \
-  -nwl 5000 \
-  -o cohort_5000bp.rds \
-  --save_csv
-```
-
-**Parameters:**
-- `-i, --input_cohort_file` - Input cohort RDS file (required)
-- `-owl, --original_window_length` - Original bin size in bp (optional), autodetected if not given
-- `-nwl, --new_window_length` - New bin size in bp (required, must be divisible by original)
-- `-o, --output_file` - Output RDS file (default: `rebinned_cohort_reads_count.rds`)
-- `--save_csv` - Also save as CSV format
-- `--save_hdf` - Also save as HDF5 format
-
-**Important Notes:**
-- New window length must be larger than and divisible by the original window length
-- Genomic coordinates use 1-based, right-closed format (e.g., 1-1000, 1001-2000, ...)
-- Partial bins at chromosome ends are preserved without artificial extension
-- Read counts are summed from all original bins within each new bin
-- Total read counts per sample are preserved across the rebinning
-
-**Example:**
-```bash
-# Re-bin HapMap2 cohort from 1000 bp to 5000 bp
-Rscript cnmops/rebin_cohort_reads_count.R \
-  -i HapMap2_65samples_cohort_v2.0.hg38.ReadsCount.rds \
-  -nwl 5000 \
-  -o HapMap2_65samples_cohort_v2.0.hg38.ReadsCount.5000bp.rds
-
-# Result: 3,088,281 bins → 617,665 bins (5x reduction)
-# Last bin on chr1: 248955001-248956422 (partial bin, not extended to 248960000)
-```
 ## Notes
 
 - See germline and somatic CNV calling workflows published in GH repository `Ultimagen\healthomics-workflows`
