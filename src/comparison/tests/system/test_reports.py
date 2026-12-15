@@ -9,6 +9,7 @@ import papermill
 import pytest
 from nbconvert import HTMLExporter
 from ugbio_comparison import sv_stats_collect
+from ugbio_core.vcfbed import vcftools
 
 RESOURCES_DIR = Path(__file__).parent.parent / "resources"
 REPORTS_DIR = files("ugbio_comparison.reports")
@@ -79,6 +80,34 @@ def test_sv_report(tmp_path):
         tmp_path,
     )
     assert not pd.read_hdf(h5outfile, "type_counts").empty
+
+
+def test_sv_report_with_concordance(tmp_path):
+    """The concordance sections run, including the FP table indexed by the categorical length bins"""
+    sv_vcf = str(RESOURCES_DIR / "GRCh38_HG2-T2TQ100-V1.1_stvar.chr9.vcf.gz")
+    variants = vcftools.get_vcf_df(sv_vcf, custom_info_fields=["SVLEN", "SVTYPE"])
+    variants["svlen_int"] = variants["svlen"].apply(lambda x: x[0] if isinstance(x, tuple) else x).fillna(0)
+    variants = variants[["svtype", "svlen_int"]].reset_index(drop=True)
+    variants["qual"] = variants.index % 50
+    concordance_h5 = tmp_path / "sv.concordance.h5"
+    variants.assign(label=["TP" if i % 2 else "FN" for i in variants.index]).to_hdf(concordance_h5, key="base")
+    variants.assign(label=["TP" if i % 2 else "FP" for i in variants.index]).to_hdf(concordance_h5, key="calls")
+    statistics_file = tmp_path / "sv.stats.pkl"
+    sv_stats_collect.run(["collect_sv_stats", sv_vcf, str(statistics_file), "--concordance_h5", str(concordance_h5)])
+    h5outfile = tmp_path / "sv_report.h5"
+    run_report(
+        "createSVReport.ipynb",
+        {
+            "run_id": "test",
+            "pipeline_version": "1.0",
+            "statistics_file": str(statistics_file),
+            "h5outfile": str(h5outfile),
+        },
+        tmp_path,
+    )
+    fp_counts = pd.read_hdf(h5outfile, "fp_counts_per_length_and_type")
+    assert fp_counts.to_numpy().sum() > 0
+    assert not pd.read_hdf(h5outfile, "recall_per_length_and_type").empty
 
 
 @pytest.mark.parametrize("is_somatic", [False, True])
