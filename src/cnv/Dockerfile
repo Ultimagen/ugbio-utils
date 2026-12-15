@@ -36,6 +36,7 @@ RUN python -c "import urllib.request; urllib.request.urlretrieve('https://cdn.po
     ln -s /opt/R/${R_VERSION}/bin/R /usr/local/bin/R && ln -s /opt/R/${R_VERSION}/bin/Rscript /usr/local/bin/Rscript && \
     rm -rf /var/lib/apt/lists/* /tmp/r.deb
 RUN mkdir -p /opt/rlib && \
+    Rscript -e "install.packages('https://cran.r-project.org/src/contrib/Archive/BH/BH_1.90.0-1.tar.gz', lib='/opt/rlib', repos=NULL, type='source')" && \
     Rscript -e "install.packages(c('argparse', 'magrittr', 'BiocManager'), lib='/opt/rlib', repos='https://cloud.r-project.org', Ncpus=4)" && \
     R_LIBS=/opt/rlib Rscript -e "BiocManager::install(c('GenomicRanges', 'rhdf5', 'rtracklayer', 'Rsamtools', 'Biobase', 'GenomeInfoDb'), lib='/opt/rlib', ask=FALSE, update=FALSE, Ncpus=4)" && \
     R_LIBS=/opt/rlib Rscript -e "stopifnot(all(sapply(c('argparse', 'magrittr', 'GenomicRanges', 'rhdf5', 'rtracklayer', 'Rsamtools', 'Biobase', 'GenomeInfoDb'), requireNamespace)))"
