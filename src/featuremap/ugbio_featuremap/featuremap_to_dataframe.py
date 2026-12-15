@@ -163,6 +163,11 @@ def _validate_duplex_oversample_priority(duplex_oversample_priority: list[str] |
         raise ValueError(
             f"Unknown duplex_oversample_priority tier(s) {unknown}; valid tiers: {', '.join(DUPLEX_PRIORITY_FP)}"
         )
+    dupes = sorted({t for t in duplex_oversample_priority if duplex_oversample_priority.count(t) > 1})
+    if dupes:
+        raise ValueError(
+            f"duplex_oversample_priority lists tier(s) {dupes} more than once: {duplex_oversample_priority}"
+        )
 
 
 def _validate_unit_fractions(**fractions: float | None) -> None:
@@ -1177,9 +1182,11 @@ def _priority_preserve_downsample(  # noqa: C901, PLR0912, PLR0913, PLR0917, PLR
     total = sum(counts.values())
     budget = min(downsample_reads, total)
 
-    # Priority order: configured groups first (in order), then any unlisted groups (stable) last.
+    # Priority order: configured groups first (in order), then unlisted groups in the default ladder order (not the
+    # group_by order, which is not deterministic), then anything else sorted.
     ordered = [g for g in duplex_oversample_priority if g in counts]
-    ordered += [g for g in counts if g not in ordered]
+    ordered += [g for g in DUPLEX_PRIORITY_FP if g in counts and g not in ordered]
+    ordered += sorted(g for g in counts if g not in ordered)
 
     keep_n: dict[str, int] = dict.fromkeys(ordered, 0)
     remaining = budget

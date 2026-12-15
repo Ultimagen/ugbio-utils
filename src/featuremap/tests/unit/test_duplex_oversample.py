@@ -451,3 +451,47 @@ def test_default_flags_keep_uniform_streaming_sample_on_pair_dx_schema(tmp_path,
         fn(files, out, downsample_reads=250, downsample_seed=seed)
         got = pl.read_parquet(out).drop("sample_weight", strict=False)
         assert got.equals(expected), sub
+
+
+def test_duplicate_priority_tier_is_rejected(tmp_path):
+    # A repeated tier would take the min-fraction floor twice while writing one allocation (budget underfilled).
+    rows = [_row("chr1", j, "C", "T", f"m{j}", 3, 0) for j in range(50)]
+    files = _write_parts(tmp_path, [rows])
+    out = str(tmp_path / "out.parquet")
+    with pytest.raises(ValueError, match="more than once"):
+        _merge_parquet_files_lazy(
+            files,
+            out,
+            downsample_reads=20,
+            downsample_seed=1,
+            duplex_oversample_priority=[DUPLEX_GROUP_SSC, DUPLEX_GROUP_SSC, DUPLEX_GROUP_SINGLETON],
+        )
+    assert not Path(out).exists()
+
+
+def test_partial_priority_fills_unlisted_tiers_in_default_order(tmp_path):
+    # Only ssc is listed: the remaining budget goes to the unlisted tiers in DUPLEX_PRIORITY_FP order (duplex before
+    # singleton), whatever order the rows (and the polars group_by) present them in.
+    singles = [_row("chr1", 100 + j, "C", "T", f"n{j}", 0, 0, po="F1R2") for j in range(10)]
+    dup = []
+    for j in range(5):
+        dup += [
+            _row("chr1", 200 + j, "C", "T", f"d{j}", 3, 0, po="F1R2"),
+            _row("chr1", 200 + j, "C", "T", f"d{j}", 0, 3, po="F2R1"),
+        ]
+    ssc = [_row("chr1", 300 + j, "C", "T", f"s{j}", 3, 0, po="F1R2") for j in range(10)]
+    for parts in ([singles + dup + ssc], [singles, ssc, dup], [dup, singles + ssc]):
+        files = _write_parts(tmp_path, parts)
+        out = str(tmp_path / "out.parquet")
+        _priority_preserve_downsample(
+            files,
+            out,
+            downsample_reads=20,
+            downsample_seed=1,
+            duplex_oversample_priority=[DUPLEX_GROUP_SSC],
+            indel_snv_balance_fraction=None,
+        )
+        counts = dict(_add_duplex_group_column(pl.read_parquet(out)).group_by(DUPLEX_GROUP_COL).len().iter_rows())
+        assert counts.get(DUPLEX_GROUP_SSC, 0) == 10
+        assert counts.get(DUPLEX_GROUP_DUPLEX, 0) == 10
+        assert counts.get(DUPLEX_GROUP_SINGLETON, 0) == 0
