@@ -16,69 +16,56 @@ KEY_COMBINATIONS = "combinations"
 KEY_COMBINATIONS_TOTAL = "combinations_total"
 
 
-def _has_pass_in_any_shard(sections: list[dict[str, Any]], name: str) -> bool:
-    """Check if any shard has a 'pass' field for a given filter."""
-    return any(TYPE_PASS in section[KEY_FILTERS][name] for section in sections)
+class _SectionAccumulator:
+    """
+    Running sum of stats sections (filters funnel/pass, combinations, combinations_total).
 
+    Shards are added one at a time so memory stays bounded by one shard plus the merged result,
+    independent of the number of shards. The merged output is identical to summing all shards at once:
+    filter metadata comes from the first shard, a filter gets a ``pass`` count if any shard has one, and
+    combination patterns keep first-seen order.
+    """
 
-def _sum_filters(sections: list[dict[str, Any]], filter_names: list[str]) -> dict[str, dict[str, Any]]:
-    """Sum funnel/pass values across shards for each filter."""
-    merged: dict[str, dict[str, Any]] = {}
-    for name in filter_names:
-        entry = dict(sections[0][KEY_FILTERS][name])
-        entry[TYPE_FUNNEL] = 0
-        if _has_pass_in_any_shard(sections, name):
-            entry[TYPE_PASS] = 0
-        merged[name] = entry
+    def __init__(self) -> None:
+        self.filter_names: list[str] | None = None
+        self.filters: dict[str, dict[str, Any]] = {}
+        self.combinations: dict[str, int] = {}
+        self.combinations_total = 0
 
-    for section in sections:
+    def add(self, section: dict[str, Any]) -> None:
         section_filters = section[KEY_FILTERS]
-        if list(section_filters.keys()) != filter_names:
+        if self.filter_names is None:
+            self.filter_names = list(section_filters.keys())
+            for name in self.filter_names:
+                entry = dict(section_filters[name])
+                entry[TYPE_FUNNEL] = 0
+                if TYPE_PASS in entry:
+                    entry[TYPE_PASS] = 0
+                self.filters[name] = entry
+        elif list(section_filters.keys()) != self.filter_names:
             raise ValueError(
-                f"Filter mismatch across shards: expected {filter_names}, got {list(section_filters.keys())}"
+                f"Filter mismatch across shards: expected {self.filter_names}, got {list(section_filters.keys())}"
             )
-        for name in filter_names:
-            merged[name][TYPE_FUNNEL] += section_filters[name][TYPE_FUNNEL]
-            if TYPE_PASS in merged[name]:
-                merged[name][TYPE_PASS] += section_filters[name].get(TYPE_PASS, 0)
 
-    return merged
+        for name in self.filter_names:
+            merged = self.filters[name]
+            shard_filter = section_filters[name]
+            merged[TYPE_FUNNEL] += shard_filter[TYPE_FUNNEL]
+            if TYPE_PASS in shard_filter:
+                merged[TYPE_PASS] = merged.get(TYPE_PASS, 0) + shard_filter[TYPE_PASS]
 
+        for pattern, count in section.get(KEY_COMBINATIONS, {}).items():
+            self.combinations[pattern] = self.combinations.get(pattern, 0) + count
+        self.combinations_total += section.get(KEY_COMBINATIONS_TOTAL, 0)
 
-def _sum_combinations(sections: list[dict[str, Any]]) -> tuple[dict[str, int], int]:
-    """Sum combination counts across shards."""
-    merged: dict[str, int] = {}
-    total = 0
-    for section in sections:
-        if KEY_COMBINATIONS in section:
-            for pattern, count in section[KEY_COMBINATIONS].items():
-                merged[pattern] = merged.get(pattern, 0) + count
-        if KEY_COMBINATIONS_TOTAL in section:
-            total += section[KEY_COMBINATIONS_TOTAL]
-    return merged, total
-
-
-def _merge_stats_section(sections: list[dict[str, Any]]) -> dict[str, Any]:
-    """
-    Merge multiple stats sections by summing numeric fields.
-
-    Each section has:
-        filters: dict of filter_name -> {funnel: N, pass: N, name, type, field, op, value, ...}
-        combinations: dict of binary_pattern -> count
-        combinations_total: int
-    """
-    if not sections:
-        raise ValueError("No sections to merge")
-
-    filter_names = list(sections[0][KEY_FILTERS].keys())
-    merged_filters = _sum_filters(sections, filter_names)
-    merged_combinations, merged_total = _sum_combinations(sections)
-
-    return {
-        KEY_FILTERS: merged_filters,
-        KEY_COMBINATIONS: merged_combinations,
-        KEY_COMBINATIONS_TOTAL: merged_total,
-    }
+    def result(self) -> dict[str, Any]:
+        if self.filter_names is None:
+            raise ValueError("No sections to merge")
+        return {
+            KEY_FILTERS: self.filters,
+            KEY_COMBINATIONS: self.combinations,
+            KEY_COMBINATIONS_TOTAL: self.combinations_total,
+        }
 
 
 def merge_snvfind_stats(input_files: list[str | Path], output_file: str | Path) -> None:
@@ -86,7 +73,9 @@ def merge_snvfind_stats(input_files: list[str | Path], output_file: str | Path) 
     Merge multiple snvfind stats JSON files into one.
 
     Handles the unified format (with filters_full_output/filters_random_sample sections)
-    and the simple format (section directly at top level).
+    and the simple format (section directly at top level). Files are read and summed one at a
+    time, so memory does not grow with the number of shards (deep samples have ~800+ shards,
+    each with up to 2^n_filters combination patterns per section).
 
     Parameters
     ----------
@@ -95,32 +84,32 @@ def merge_snvfind_stats(input_files: list[str | Path], output_file: str | Path) 
     output_file
         Path to write merged JSON
     """
-    all_data = []
-    for f in input_files:
-        with open(f, encoding="utf-8") as fh:
-            all_data.append(json.load(fh))
-
-    if not all_data:
+    if not input_files:
         raise ValueError("No input files provided")
 
-    first = all_data[0]
-    is_unified = "filters_full_output" in first
+    is_unified: bool | None = None
+    accumulators: dict[str, _SectionAccumulator] = {}
+    for f in input_files:
+        with open(f, encoding="utf-8") as fh:
+            data = json.load(fh)
+        if is_unified is None:
+            is_unified = "filters_full_output" in data
+            keys = ["filters_full_output", "filters_random_sample"] if is_unified else [""]
+            accumulators = {k: _SectionAccumulator() for k in keys}
+        for key, acc in accumulators.items():
+            acc.add(data[key] if key else data)
+        del data
 
     if is_unified:
-        full_output_sections = [d["filters_full_output"] for d in all_data]
-        random_sample_sections = [d["filters_random_sample"] for d in all_data]
-        merged = {
-            "filters_full_output": _merge_stats_section(full_output_sections),
-            "filters_random_sample": _merge_stats_section(random_sample_sections),
-        }
+        merged = {key: acc.result() for key, acc in accumulators.items()}
     else:
-        merged = _merge_stats_section(all_data)
+        merged = accumulators[""].result()
 
     output_path = Path(output_file)
     with output_path.open("w", encoding="utf-8") as fh:
         json.dump(merged, fh, indent=2)
 
-    logger.info("Merged %d stats files into %s", len(all_data), output_path)
+    logger.info("Merged %d stats files into %s", len(input_files), output_path)
 
 
 def merge_trinuc_freq(input_files: list[str | Path], output_file: str | Path) -> None:
