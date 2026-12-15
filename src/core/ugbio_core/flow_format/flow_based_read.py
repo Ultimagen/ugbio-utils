@@ -126,6 +126,64 @@ def generate_key_from_sequence(
     return np.array(key)
 
 
+def decode_tp_tag(sam_record: pysam.AlignedSegment) -> np.ndarray:
+    """Decode the tp tag of a record to a dense per-base int array (values -1, 0, +1).
+
+    Supports the old format (tp:B:c, one value per base, no mq needed) and the sparse format
+    (tp:Z). In the sparse format every base whose QUAL (phred) is below ``mq`` - a single
+    Phred+33 character declared on the @HD header line (``@HD ... mq:@`` is Q31, ``mq:?`` is Q30) - consumes the next tp character:
+    '+' -> +1, '-' -> -1, '0' (NaN) -> 0. Bases with QUAL >= mq are 0 and consume no character.
+    An absent tp tag means all zeros (the @HD mq is still required).
+
+    Raises
+    ------
+    ValueError
+        If the sparse tp has a wrong number of characters (too short or leftover), contains a
+        character other than '+', '-', '0', or the file has no (valid) @HD mq (an mq that is not exactly one
+        character, e.g. the integer ``mq:31``, is invalid).
+    """
+    tp = sam_record.get_tag("tp") if sam_record.has_tag("tp") else None
+    if tp is not None and not isinstance(tp, str):
+        return np.array(tp, dtype=int)  # old tp:B:c format
+
+    quals = sam_record.query_qualities
+    n = len(quals) if quals is not None else 0
+    mq_char = _get_header_mq(sam_record)
+    if mq_char is None:
+        raise ValueError(f"{sam_record.query_name}: sparse/missing tp requires @HD mq, which was not found")
+    mq = ord(mq_char) - 33
+    tp = tp or ""
+    bad = set(tp) - {"+", "-", "0"}
+    if bad:
+        raise ValueError(f"{sam_record.query_name}: invalid characters in tp: {sorted(bad)}")
+    dense = np.zeros(n, dtype=int)
+    below = np.asarray(quals, dtype=int) < mq if n else np.zeros(0, dtype=bool)
+    if int(below.sum()) != len(tp):
+        raise ValueError(
+            f"{sam_record.query_name}: tp length {len(tp)} != number of bases with QUAL < mq={mq_char} (Q{mq}) ({int(below.sum())})"
+        )
+    if len(tp):
+        chars = np.frombuffer(tp.encode("ascii"), dtype=np.uint8)
+        dense[below] = np.where(chars == ord("+"), 1, np.where(chars == ord("-"), -1, 0))
+    return dense
+
+
+def _get_header_mq(sam_record: pysam.AlignedSegment) -> str | None:
+    """Return the @HD mq value (file level) as its single Phred+33 character, or None if absent
+
+    Raises ValueError if the value is not exactly one printable character ('!'..'~'), e.g. the integer form.
+    """
+    if sam_record.header is None:
+        return None
+    mq = sam_record.header.to_dict().get("HD", {}).get("mq")
+    if mq is None:
+        return None
+    mq = str(mq)
+    if len(mq) != 1 or not ("!" <= mq <= "~"):
+        raise ValueError(f"{sam_record.query_name}: invalid @HD mq '{mq}': must be exactly one Phred+33 character")
+    return mq
+
+
 class SupportedFormats(Enum):
     MATT = "matt"
     ILYA = "ilya"
@@ -351,7 +409,7 @@ class FlowBasedRead:
             flow_matrix = cls._matrix_from_qual_tp(
                 dct["key"],
                 np.array(sam_record.query_qualities, dtype=int),
-                tp_tag=np.array(sam_record.get_tag("tp"), dtype=int),
+                tp_tag=decode_tp_tag(sam_record),
                 t0_tag=t0,
                 fallback_filler=filler,
                 min_call_prob=min_call_prob,
@@ -1128,7 +1186,7 @@ def _extract_location(block: str) -> str:
     str: chrom:start-end
     """
 
-    return block.split("\n")[0].strip()
+    return block.split("\n", maxsplit=1)[0].strip()
 
 
 def _parse_active_region(block: str) -> list:
