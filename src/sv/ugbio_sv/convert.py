@@ -85,7 +85,7 @@ def _genotype(af: tuple | None) -> tuple:
     return (1, 1)
 
 
-def convert(records: list[pysam.VariantRecord], reference: pysam.FastaFile) -> list[pysam.VariantRecord]:  # noqa: C901, PLR0912
+def convert(records: list[pysam.VariantRecord], reference: pysam.FastaFile) -> list[pysam.VariantRecord]:  # noqa: C901
     """Convert records in place; returns the records to write."""
     bps = breakpoint_ranges(records)
     event = dict(zip((b.rec for b in bps), simple_event_type(bps), strict=True))
@@ -95,13 +95,11 @@ def convert(records: list[pysam.VariantRecord], reference: pysam.FastaFile) -> l
     end: list[int | None] = [None if svlen[i] is None else rec.pos + svlen[i] for i, rec in enumerate(records)]
 
     keep = [i for i in range(len(records)) if svlen[i] is None or abs(svlen[i]) >= MIN_EVENT_SIZE]
-    records = [records[i] for i in keep]
-    svtype, svlen, end = [svtype[i] for i in keep], [svlen[i] for i in keep], [end[i] for i in keep]
+    records, svtype, svlen, end = ([column[i] for i in keep] for column in (records, svtype, svlen, end))
 
     dropped = _select_left_breakends(records, svtype)
     keep = [i for i in range(len(records)) if i not in dropped]
-    records = [records[i] for i in keep]
-    svtype, svlen, end = [svtype[i] for i in keep], [svlen[i] for i in keep], [end[i] for i in keep]
+    records, svtype, svlen, end = ([column[i] for i in keep] for column in (records, svtype, svlen, end))
 
     out = []
     for i, rec in enumerate(records):

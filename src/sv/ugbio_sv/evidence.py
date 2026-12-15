@@ -309,7 +309,7 @@ class EvidenceFactory:
         self.blacklist = blacklist
 
     # ------------------------------------------------------------------ record level
-    def accept_record(self, record: pysam.AlignedSegment) -> bool:  # noqa: PLR0911
+    def accept_record(self, record: pysam.AlignedSegment) -> bool:
         if record.is_unmapped or record.is_secondary or record.cigartuples is None:
             return False
         if record.mapping_quality < self.config.min_mapq:
@@ -341,10 +341,9 @@ class EvidenceFactory:
         if start_clip(ctx.cigar) != ctx.read_len:
             has_fwd = any(e.bs.local.direction == FWD for e in split)
             has_bwd = any(e.bs.local.direction == BWD for e in split)
-            raw_cigar = record.cigartuples
-            if not has_fwd and end_clip(raw_cigar) > 0:
+            if not has_fwd and end_clip(ctx.cigar) > 0:
                 out.append(self._soft_clip(ctx, FWD))
-            if not has_bwd and start_clip(raw_cigar) > 0:
+            if not has_bwd and start_clip(ctx.cigar) > 0:
                 out.append(self._soft_clip(ctx, BWD))
         out.extend(self._indels(ctx))
         result = []
@@ -399,7 +398,6 @@ class EvidenceFactory:
         else:
             location = location.clipped(self.ref.length(location.tid))
         record = ctx.record
-        local_ca = ChimericAlignment(ctx.tid, ctx.pos, ctx.negative, ctx.cigar, record.mapping_quality)
         loc = location.local
         strand = "-" if ctx.negative else "+"
         eid = f"{ctx.name}/{ctx.tid}:{ctx.pos}{strand}/{kind}{loc.direction}{side}"
@@ -419,7 +417,7 @@ class EvidenceFactory:
             involves_primary=not record.is_supplementary,
             record_pos=ctx.pos,
             record_cigar=ctx.cigar,
-            local_ca_offset=local_ca.first_aligned_offset,
+            local_ca_offset=end_clip(ctx.cigar) if ctx.negative else start_clip(ctx.cigar),
             assembly=AssemblySupport.from_record(record),
         )
         nominal_offset = local_end - 1 if loc.direction == FWD else local_start
@@ -489,15 +487,18 @@ class EvidenceFactory:
         if not sa:
             return []
         chim = ChimericAlignment(ctx.tid, ctx.pos, ctx.negative, ctx.cigar, ctx.record.mapping_quality)
-        offset = chim.first_aligned_offset
+        start_offset = chim.first_aligned_offset
         pre = max(
-            (ca for ca in sa if ca.first_aligned_offset < offset), key=lambda c: c.first_aligned_offset, default=None
+            (ca for ca in sa if ca.first_aligned_offset < start_offset),
+            key=lambda c: c.first_aligned_offset,
+            default=None,
         )
         post = min(
-            (ca for ca in sa if ca.first_aligned_offset > offset), key=lambda c: c.first_aligned_offset, default=None
+            (ca for ca in sa if ca.first_aligned_offset > start_offset),
+            key=lambda c: c.first_aligned_offset,
+            default=None,
         )
         rl = ctx.read_len
-        start_offset = chim.first_aligned_offset
         end_offset = chim.last_aligned_offset + 1
         out = []
         if pre is not None:
@@ -555,7 +556,7 @@ class EvidenceFactory:
         return out
 
     def _soft_clip(self, ctx: ReadContext, direction: str) -> Evidence | None:
-        rl = ctx.record.query_length
+        rl = ctx.read_len
         start, end = start_clip(ctx.cigar), end_clip(ctx.cigar)
         if direction == BWD:
             return self._make("SC", ctx, Breakend.at(ctx.tid, BWD, ctx.pos), start, rl - end, 0, start)
@@ -563,7 +564,7 @@ class EvidenceFactory:
         return self._make("SC", ctx, loc, start, rl - end, rl - end, rl)
 
     def _indels(self, ctx: ReadContext) -> list[Evidence]:
-        cigar = ctx.record.cigartuples
+        cigar = ctx.cigar
         if len(cigar) < MIN_INDEL_CIGAR_OPERATIONS:
             return []
         out = []
@@ -685,12 +686,3 @@ def _with_overlap(bs: Breakend, overlap: int) -> Breakend:
         bs.start - (overlap if bs.direction == FWD else 0),
         bs.end + (overlap if bs.direction == BWD else 0),
     )
-
-
-__all__ = [
-    "Config",
-    "Evidence",
-    "EvidenceFactory",
-    "ReferenceCache",
-    "AssemblySupport",
-]

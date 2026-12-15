@@ -33,7 +33,8 @@ from collections import defaultdict
 import numpy as np
 import parasail
 import pysam
-from ugbio_sv.calls import Call, CallIndex, info_value, parse_breakend
+from ugbio_sv.breakpoints import info_first
+from ugbio_sv.calls import Call, CallIndex, parse_breakend
 from ugbio_sv.evidence import Config, Evidence, EvidenceFactory, ReferenceCache
 from ugbio_sv.geometry import (
     BWD,
@@ -108,15 +109,12 @@ def load_calls(vcf_path: str, tid_of: dict[str, int], regions: IntervalSet | Non
             bs = parse_breakend(rec, tid_of)
             if bs is None:
                 continue
-            mate = info_value(rec, "MATEID")
-            if isinstance(mate, tuple):
-                mate = mate[0] if mate else None
             calls.append(
                 Call(
                     record=rec,
                     id=rec.id,
-                    mate_id=mate,
-                    event=info_value(rec, "EVENT"),
+                    mate_id=info_first(rec, "MATEID"),
+                    event=info_first(rec, "EVENT"),
                     score=rec.qual or 0.0,
                     bs=bs,
                     order=i,
@@ -170,9 +168,8 @@ class PairConcordance:
 
     def __init__(self, metrics: LibraryMetrics):
         self.min_fragment, self.max_fragment = max(1, metrics.min_fragment_size), metrics.max_fragment_size
-        # SAMEvidenceSource.getMaxConcordantFragmentSize / getMinConcordantFragmentSize
+        # SAMEvidenceSource.getMaxConcordantFragmentSize
         self.max_concordant_fragment_size = max(metrics.max_read_length, self.max_fragment)
-        self.min_concordant_fragment_size = self.min_fragment
 
     def is_concordant(self, read: pysam.AlignedSegment) -> bool:
         return self.min_fragment <= fragment_size(read) <= self.max_fragment  # 0: not FR on one contig
@@ -208,7 +205,7 @@ class SampleCoverage:
     """REF / REFPAIR coverage of one sample file over the call windows: per window the sorted starts and ends of the
     reads, and of the gaps between the mates of the concordant pairs."""
 
-    def __init__(  # noqa: PLR0913
+    def __init__(
         self,
         path: str,
         reference: str,
@@ -249,14 +246,8 @@ class SampleCoverage:
             rstarts.append(rs)
             rends.append(re_)  # the read supports no break after p when rs <= p < re_
             mate = read.next_reference_start + 1
-            if (
-                read.is_paired
-                and not read.mate_is_unmapped
-                and read.next_reference_id == read.reference_id
-                and re_ < mate
-                and (rs < mate or (rs == mate and read.is_read1))
-                and self._concordance.is_concordant(read)
-            ):
+            # a concordant pair has its mate mapped on the same contig (fragment_size)
+            if read.is_paired and re_ < mate and self._concordance.is_concordant(read):
                 pstarts.append(re_)
                 pends.append(mate)
 
@@ -378,9 +369,7 @@ class Annotation:
         self.call = call
         self.bs: Breakend | Breakpoint = call.bs
         self.untemplated = ""
-        self.homology = info_value(call.record, "HOMSEQ") or ""
-        if isinstance(self.homology, tuple):
-            self.homology = self.homology[0] if self.homology else ""
+        self.homology = info_first(call.record, "HOMSEQ") or ""
         self.imprecise = False  # set by CallBuilder._update_position
         self.cigar_bs: Breakend | Breakpoint = call.bs
         self.qual = 0.0
@@ -474,7 +463,7 @@ class CallBuilder:
         ann = Annotation(call, n)
         info, fmt = ann.info, ann.fmt
         a_s, ras, cas = _split_breakpoint_assemblies(call.support) if bp else ([], [], [])
-        assemblies = a_s + ras + cas if bp else list(call.support)
+        assemblies = a_s + ras + cas if bp else list(call.support)  # this order sets BEIDL on BEID ties
         prorata = self._prorata(assemblies, overlap)
 
         # quality
@@ -713,21 +702,6 @@ def annotate_allele_fraction(ann: Annotation, rp_exclusion_threshold: int | None
 
 
 # ---------------------------------------------------------------------------------------------- output
-INT_FIELDS = {
-    "AS",
-    "RAS",
-    "CAS",
-    "ASSR",
-    "ASRP",
-    "BASSR",
-    "BASRP",
-    "VF",
-    "BVF",
-    "REF",
-    "REFPAIR",
-}
-
-
 def sample_categories(template: pysam.VariantHeader, inputs: list[str], reference: str) -> list[int]:
     """The sample column of each input: the candidate VCF column named by its read group SM (IdentifyVariants
     ``SAMPLE_NAMES``). Inputs of one sample share a column."""
@@ -764,10 +738,6 @@ def build_header(template: pysam.VariantHeader) -> pysam.VariantHeader:
     for name in template.samples:
         header.add_sample(name)
     return header
-
-
-def _fmt_float(x: float) -> float:
-    return float(round(x, 2)) if isinstance(x, float) else x
 
 
 def write_record(  # noqa: C901, PLR0912
@@ -809,24 +779,19 @@ def write_record(  # noqa: C901, PLR0912
         info["HOMSEQ"] = ann.homology
         info["HOMLEN"] = len(ann.homology)
     for key, value in ann.info.items():
-        if key in INT_FIELDS:
-            info[key] = int(value)
-        elif key == "SB":
-            info[key] = float(value)
-        else:  # lists (BEID, BEIDL, IHOMPOS) and SC
-            info[key] = value
+        info[key] = value
     for i, sample in enumerate(rec.samples.values()):
         sample["GT"] = (None,)
-        for key in sorted(ann.fmt[i]):
+        for key in sorted(ann.fmt[i]):  # pysam writes FORMAT in the order set; floats (QUAL, BQ, BAQ, AF) rounded
             v = ann.fmt[i][key]
-            sample[key] = int(v) if key in INT_FIELDS else (round(float(v), 3) if key == "AF" else _fmt_float(float(v)))
+            sample[key] = round(v, 3 if key == "AF" else 2) if isinstance(v, float) else v
     for flt in ann.filters or ["PASS"]:
         rec.filter.add(flt)
     out.write(rec)
 
 
 # ---------------------------------------------------------------------------------------------- main
-def run(args: argparse.Namespace) -> None:  # noqa: C901, PLR0912, PLR0915
+def run(args: argparse.Namespace) -> None:  # noqa: PLR0915
     fasta = pysam.FastaFile(args.reference)
     ref = ReferenceCache(fasta)
     names = list(fasta.references)
@@ -883,7 +848,7 @@ def run(args: argparse.Namespace) -> None:  # noqa: C901, PLR0912, PLR0915
     if pe:
         # AlleleFractionAnnotator: REFPAIR is ignored for events smaller than maxFS + (maxFS - minFS)
         max_fs = max(c.max_concordant_fragment_size for c in pe)
-        min_fs = min(c.min_concordant_fragment_size for c in pe)
+        min_fs = min(c.min_fragment for c in pe)
         rp_threshold = max_fs + (max_fs - min_fs)
 
     builder = CallBuilder(config, len(header.samples))

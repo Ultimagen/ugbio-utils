@@ -51,7 +51,7 @@ def _ref(seq, start, end):
     return seq[start - 1 : end]
 
 
-def _record(header, name, flag, pos, cigar, seq, tags=(), mate_pos=None):  # noqa: PLR0913
+def _record(header, name, flag, pos, cigar, seq, tags=(), mate_pos=None):
     a = pysam.AlignedSegment(header)
     a.query_name = name
     a.flag = flag
@@ -79,7 +79,7 @@ def _write_bam(path, header, records):
     pysam.index(str(path))
 
 
-def _event_reads(header, seq, k, start, end, *, paired, extra_split):  # noqa: PLR0913
+def _event_reads(header, seq, k, start, end, *, paired, extra_split):
     reads = []
     for i in range(extra_split):
         # split reads that no assembly lists: not evidence, so they change no count
@@ -127,7 +127,7 @@ def _event_reads(header, seq, k, start, end, *, paired, extra_split):  # noqa: P
     return reads
 
 
-def _assembly(header, seq, k, start, end, *, n_support=None, one_sided=False, two_samples=False):  # noqa: PLR0913
+def _assembly(header, seq, k, start, end, *, n_support=None, one_sided=False, two_samples=False):
     """The contig of event ``k``: a deletion alignment (both breakends), or with ``one_sided`` only the primary of a
     split alignment (the low breakend). It lists the first ``n_support`` split and deletion reads, all in sample 0,
     or with ``two_samples`` the split reads in sample 0 and the deletion reads in sample 1."""
@@ -160,7 +160,7 @@ with pysam.VariantFile(
     FIELD_DEFINITIONS = "".join(str(r) for r in _f.header.records if r.type in ("INFO", "FORMAT", "FILTER"))
 
 
-def make_synthetic(tmp_path, *, n_events=1, paired=False, extra_split=0, samples=("sample",), **assembly):  # noqa: PLR0913
+def make_synthetic(tmp_path, *, n_events=1, paired=False, extra_split=0, samples=("sample",), **assembly):
     """Deletions at DEL_START + k * EVENT_SPACING; returns the input paths. ``samples``: the candidate VCF columns;
     ``assembly``: see ``_assembly``."""
     tmp_path.mkdir(parents=True, exist_ok=True)

@@ -86,7 +86,7 @@ def test_r_round(x, expected):
 def test_joined_single_breakends_name_the_contig():
     """Fixed R quirk: R writes chr23 for chrX, chrY and chrM in the joined ALT; the contig name is written."""
     header, recs = _vcf(*(f"chrX {p} {i} A A. 500 PASS SVTYPE=BND" for p, i in ((1000, "a"), (1040, "b"))))
-    link.Linker(header, recs, None)._join_linked_breakends(recs, {"a": "bebeins1", "b": "bebeins1"})  # noqa: SLF001
+    link.Linker(header, recs, None)._join_linked_breakends(recs, {"a": "bebeins1", "b": "bebeins1"})
     assert [r.alts[0] for r in recs] == ["A.NNNNNNNNNNA.[chrX:1040[", "]chrX:1000]A.NNNNNNNNNNA."]
     assert [(r.info["MATEID"], r.info["EVENT"]) for r in recs] == [(("b",), "bebeins1"), (("a",), "bebeins1")]
 
@@ -94,15 +94,15 @@ def test_joined_single_breakends_name_the_contig():
 def test_edit_distance_and_cigar_width():
     assert link.edit_distance("ACGT", "ACGT") == 0
     assert link.edit_distance("ACGT", "AGT") == 1
-    assert link.edit_distance("ACGT", "TGCA") == 4  # noqa: PLR2004
-    assert link.edit_distance("", "ACG") == 3  # noqa: PLR2004
-    assert link.cigar_reference_width("5S10M2D3I4M1X") == 17  # noqa: PLR2004
+    assert link.edit_distance("ACGT", "TGCA") == 4
+    assert link.edit_distance("", "ACG") == 3
+    assert link.cigar_reference_width("5S10M2D3I4M1X") == 17
     assert link.reverse_complement("ACGTN") == "NACGT"
 
 
 def test_top1_keeps_ties_and_order():
     rows = [(0, 1, 5.0), (0, 2, 7.0), (1, 3, 2.0), (0, 4, 7.0)]
-    assert link._top1(rows, 0, 2) == [(0, 2, 7.0), (1, 3, 2.0), (0, 4, 7.0)]  # noqa: SLF001
+    assert link._top1(rows, 0, 2) == [(0, 2, 7.0), (1, 3, 2.0), (0, 4, 7.0)]
 
 
 def test_align_single_breakend_shifts_cipos_not_pos():
@@ -112,7 +112,7 @@ def test_align_single_breakend_shifts_cipos_not_pos():
         "chr1 2000 s2 A A. 100 PASS IHOMPOS=-1,1;SVTYPE=BND",
     )
     link.Linker(header, [shifted, no_ci], None).align_breakpoints()
-    assert shifted.pos == 1000  # noqa: PLR2004
+    assert shifted.pos == 1000
     assert shifted.info["CIPOS"] == (-3, 3)
     assert shifted.info["IHOMPOS"] == (-3, 3)
     assert "IHOMPOS" not in no_ci.info
@@ -142,12 +142,12 @@ def test_breakpoint_ranges_insseq_and_svlen():
 
 
 def test_convert_insertion_alt():
-    assert convert._insertion("ACGTNNNNNNNNNNTTGG[chr23:1100[") == ("<INS>", "ACGT", "TTGG")  # noqa: SLF001
+    assert convert._insertion("ACGTNNNNNNNNNNTTGG[chr23:1100[") == ("<INS>", "ACGT", "TTGG")
 
 
 def test_convert_genotype_from_af():
     afs = [(0.05,), (0.1,), (0.79,), (0.8,), None]
-    assert [convert._genotype(v) for v in afs] == [(0, 0), (0, 1), (0, 1), (1, 1), (None,)]  # noqa: SLF001
+    assert [convert._genotype(v) for v in afs] == [(0, 0), (0, 1), (0, 1), (1, 1), (None,)]
 
 
 def test_convert_left_breakend_selection_alternates_on_equal_positions():
@@ -157,7 +157,7 @@ def test_convert_left_breakend_selection_alternates_on_equal_positions():
             for p, i, m in ((100, "a", "b"), (200, "b", "a"), (300, "c", "d"), (300, "d", "c"), (400, "e", "x"))
         )
     )
-    dropped = convert._select_left_breakends(recs, ["DEL"] * 5)  # noqa: SLF001
+    dropped = convert._select_left_breakends(recs, ["DEL"] * 5)
     assert dropped == {1, 3}
     assert [("MATEID" in r.info) for r in recs] == [False, True, False, True, False]
 
@@ -188,14 +188,14 @@ def test_sum_qual_index_quirk():
         (link.LinkRow("a", "bebeins1"), 700.0),
         (link.LinkRow("b", "bebeins1"), 700.0),
     ]
-    linker._insertion_qual_and_filters(recs, events)  # noqa: SLF001
+    linker._insertion_qual_and_filters(recs, events)
     assert [r.qual for r in recs] == [100, 0, 700]
 
 
 def test_single_breakends_linked_across_chromosomes_are_joined():
     """R stops here (stopifnot on the contig numbers); the port joins them with the contig names."""
     header, recs = _vcf("chr1 1000 a A A. 500 PASS SVTYPE=BND", "chr2 2000 b A A. 500 PASS SVTYPE=BND")
-    link.Linker(header, recs, None)._join_linked_breakends(recs, {"a": "bebeins1", "b": "bebeins1"})  # noqa: SLF001
+    link.Linker(header, recs, None)._join_linked_breakends(recs, {"a": "bebeins1", "b": "bebeins1"})
     assert [r.alts[0] for r in recs] == ["A.NNNNNNNNNNA.[chr2:2000[", "]chr1:1000]A.NNNNNNNNNNA."]
 
 
@@ -212,4 +212,4 @@ def test_align_breakpoint_with_colon_in_partner_contig():
 
 @pytest.mark.parametrize("alt", ["ACGTAC[chr1:1001[", "ACGTAC[chrUn_KI270742v1:1001[", "]HLA-A*01:01:01:1001]ACGTAC"])
 def test_convert_insertion_alt_drops_any_partner_location(alt):
-    assert convert._insertion(alt)[0] == "ACGTAC"  # noqa: SLF001
+    assert convert._insertion(alt)[0] == "ACGTAC"

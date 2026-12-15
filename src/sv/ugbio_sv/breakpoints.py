@@ -34,9 +34,11 @@ class BreakendRange:
 
 
 def info_first(rec: pysam.VariantRecord, key: str):
-    """First value of an INFO field (None when absent or not in the header)."""
+    """First value of an INFO field (None when absent, empty or not in the header)."""
     value = rec.info.get(key) if key in rec.header.info else None
-    return value[0] if isinstance(value, tuple) else value
+    if isinstance(value, tuple):
+        return value[0] if value else None
+    return value
 
 
 def alt(rec: pysam.VariantRecord) -> str:
@@ -117,8 +119,6 @@ def breakpoint_ranges(records: list[pysam.VariantRecord], *, unpartnered: bool =
                     sv_len = -sv_len
                 sv_len += b.ins_len
             b.sv_len = sv_len
-    if not unpartnered:
-        by_name = {b.name: b for b in out}
         out = [b for b in out if by_name[b.partner].partner == b.name]
         names_left = {b.name for b in out}
         if any(b.partner not in names_left for b in out):
@@ -137,7 +137,7 @@ def simple_event_type(bes: list[BreakendRange], insertion_length_threshold: floa
     by_name = {b.name: b for b in bes}
     result = []
     for b in bes:
-        p = by_name.get(b.partner) if b.partner is not None else None
+        p = by_name.get(b.partner)
         if b.partner is None:
             result.append("BND")
         elif b.chrom != p.chrom:

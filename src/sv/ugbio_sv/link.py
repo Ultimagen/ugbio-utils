@@ -28,6 +28,7 @@ from __future__ import annotations
 
 import argparse
 import bisect
+import functools
 import logging
 import math
 import re
@@ -77,7 +78,6 @@ NEW_FILTERS = (  # the filters this germline port writes (R declares its somatic
 # R (libgridss.R align_breakpoints) uses [^:]+ and writes NA into ALT for those contigs.
 _PARTNER_ALT = re.compile(r"^([^\]\[]*)[\]\[]([^\]\[]+):([0-9]+)([\]\[])([^\]\[]*)$")
 _COMPLEMENT = str.maketrans("ACGTMRWSYKVHDBNacgtmrwsykvhdbn", "TGCAKYWSRMBDHVNtgcakywsrmbdhvn")
-_EDIT_MATRIX = None
 
 
 def reverse_complement(seq: str) -> str:
@@ -86,14 +86,16 @@ def reverse_complement(seq: str) -> str:
 
 def edit_distance(a: str, b: str) -> int:
     """Levenshtein distance (R ``stringdist(method="lv")``)."""
-    global _EDIT_MATRIX  # noqa: PLW0603
     if a == b:
         return 0
     if not a or not b:
         return max(len(a), len(b))
-    if _EDIT_MATRIX is None:
-        _EDIT_MATRIX = parasail.matrix_create("ACGTNMRWSYKVHDB", 0, -1)
-    return -parasail.nw(a, b, 1, 1, _EDIT_MATRIX).score
+    return -parasail.nw(a, b, 1, 1, _edit_matrix()).score
+
+
+@functools.cache
+def _edit_matrix():
+    return parasail.matrix_create("ACGTNMRWSYKVHDB", 0, -1)
 
 
 def r_round(x: float, digits: int) -> float:
@@ -468,7 +470,7 @@ class Linker:
             anchor_seq.append(reverse_complement(seq) if strand == "-" else seq)
         pairs = []
         for q, s in find_overlaps(gr, gr, EQV_MAXGAP, ignore_strand=False):
-            if not (q < s and gr[q].name != (gr[s].partner or "NA_placeholder")):
+            if not (q < s and gr[q].name != gr[s].partner):
                 continue
             seqs = []
             for i in (q, s):
@@ -506,7 +508,7 @@ class Linker:
         self.imprecise_filter()
         # transitive_calls: always empty (see module docstring)
 
-        link_rows = self.assembly_links() if records else []
+        link_rows = self.assembly_links()
         event_rows = (
             self.breakend_insertion_links(begr)
             + self.breakpoint_breakend_insertion_links(bpgr, begr)
@@ -516,7 +518,7 @@ class Linker:
         events = self.event_links(event_rows)
         partner = {b.name: b.partner for b in bpgr}
         rescue = {r.source for r in link_rows} | {r.source for r, _ in events}
-        rescue |= {partner[s] for s in list(rescue) if s in partner}
+        rescue |= {partner[s] for s in rescue if s in partner}
         eqv_rows = self.equivalent_links(bpgr, begr, rescue) if self.reference is not None else []
 
         linked_by: dict[str, list[str]] = defaultdict(list)
@@ -539,7 +541,7 @@ class Linker:
 
     def _join_linked_breakends(self, records: list[pysam.VariantRecord], local: dict[str, str]) -> None:
         """A pair of single breakends linked together becomes one breakpoint."""
-        linked = [rec for rec in records if _mate(rec) is None and local.get(rec.id, "") != ""]
+        linked = [rec for rec in records if _mate(rec) is None and rec.id in local]
         first = [local[rec.id].split(",", 1)[0] for rec in linked]
         alts = [alt(rec) for rec in linked]
         mate: list[str | None] = [None] * len(linked)
@@ -565,7 +567,7 @@ class Linker:
                 rec.info["EVENT"] = first[k]
                 rec.info["MATEID"] = mate[k]
 
-    def _insertion_qual_and_filters(  # noqa: C901
+    def _insertion_qual_and_filters(
         self, records: list[pysam.VariantRecord], events: list[tuple[LinkRow, float]]
     ) -> None:
         """Linked insertions: QUAL of both sides summed, FILTER the union of both sides."""
@@ -582,10 +584,7 @@ class Linker:
             if q != 0:
                 union[r.linked_by].append(self.filters[r.source])
         for lb in sorted(union):  # R quirk: PASS can stay next to other filters (imprecise;PASS)
-            parts = []
-            for f in dict.fromkeys(union[lb]):
-                parts += f.split(";")
-            value = ";".join(dict.fromkeys(parts))
+            value = ";".join(dict.fromkeys(part for f in union[lb] for part in f.split(";")))
             if value in ("PASS;cohortMinSize", "cohortMinSize;PASS"):
                 value = "PASS"
             for r, _ in events:

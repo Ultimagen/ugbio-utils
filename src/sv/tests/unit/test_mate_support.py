@@ -17,7 +17,7 @@ def _ann(call_id, mate_id, qual, assr, vf, *, is_breakpoint=True):
 
 def _builder():
     b = CallBuilder.__new__(CallBuilder)
-    b._filters = lambda ann, call: ann.filters.extend([] if ann.qual > 0 else ["LOW_QUAL"])  # noqa: SLF001
+    b._filters = lambda ann, call: ann.filters.extend([] if ann.qual > 0 else ["LOW_QUAL"])
     return b
 
 
