@@ -35,7 +35,6 @@ RUN python -c "import urllib.request; urllib.request.urlretrieve('https://cdn.po
     apt-get update && apt-get install -y --no-install-recommends /tmp/r.deb libssl-dev libxml2-dev && \
     ln -s /opt/R/${R_VERSION}/bin/R /usr/local/bin/R && ln -s /opt/R/${R_VERSION}/bin/Rscript /usr/local/bin/Rscript && \
     rm -rf /var/lib/apt/lists/* /tmp/r.deb
-# BH (Boost headers) 1.90: BiocParallel 1.44 does not compile against BH 1.93 (its Boost.Interprocess patch is for 1.87)
 RUN mkdir -p /opt/rlib && \
     Rscript -e "install.packages('https://cran.r-project.org/src/contrib/Archive/BH/BH_1.90.0-1.tar.gz', lib='/opt/rlib', repos=NULL, type='source')" && \
     Rscript -e "install.packages(c('argparse', 'magrittr', 'BiocManager'), lib='/opt/rlib', repos='https://cloud.r-project.org', Ncpus=4)" && \
