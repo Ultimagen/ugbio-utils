@@ -41,7 +41,7 @@ pysam, numpy and parasail).
 
 ```bash
 sv_collect_metrics --input tumor.cram --reference Homo_sapiens_assembly38.fasta --processes 8 \
-    --output tumor.sv_metrics.json --alignment_summary_metrics tumor.alignment_summary_metrics
+    --output tumor.sv_metrics.json
 sv_annotate \
     --input_vcf candidates.vcf.gz \
     --assembly sample.assembly.support.bam \
@@ -62,8 +62,7 @@ sv_annotate \
 
 `sv_collect_metrics` gives the same values as GRIDSS `CollectGridssMetrics`: the pair count, the read lengths, the
 concordant fragment size range (the central 99.5% of the insert size histogram) and PCT_CHIMERAS. `--processes N`
-splits the genome into chunks and counts each read once.
-`--alignment_summary_metrics` writes PCT_CHIMERAS in the Picard table format, for the pipeline QC gate.
+splits the genome into chunks and counts each read once. The pipeline QC gate reads `pct_chimeras` from the JSON.
 
 ```bash
 sv_link --input sample.ann.vcf.gz --fulloutput sample_linked.vcf.gz --ref Homo_sapiens_assembly38.fasta --min_qual 300

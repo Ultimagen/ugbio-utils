@@ -2,8 +2,8 @@
 
 For paired-end libraries the annotation needs the concordant fragment size range (the central 99.5% of the FR
 insert size histogram, as GRIDSS) and the longest read: concordant pairs give the REFPAIR reference support, and the
-allele fraction leaves REFPAIR out for events shorter than the fragments. The chimeric read rate feeds the pipeline's
-read quality gate. The histogram is only collected; the JSON keeps the range.
+allele fraction leaves REFPAIR out for events shorter than the fragments. The chimeric read rate (``pct_chimeras``)
+feeds the pipeline's read quality gate. The histogram is only collected; the JSON keeps the range.
 """
 
 from __future__ import annotations
@@ -106,11 +106,14 @@ class LibraryMetrics:
 
     def to_json(self, path: str | Path) -> None:
         payload = {f.name: getattr(self, f.name) for f in fields(self) if f.name != "insert_sizes"}
+        payload["pct_chimeras"] = self.pct_chimeras  # read by the pipeline's read quality gate
         Path(path).write_text(json.dumps(payload, indent=1))
 
     @staticmethod
     def from_json(path: str | Path) -> LibraryMetrics:
-        return LibraryMetrics(**json.loads(Path(path).read_text()))
+        payload = json.loads(Path(path).read_text())
+        payload.pop("pct_chimeras", None)  # computed from the counts
+        return LibraryMetrics(**payload)
 
 
 def _pair_orientation_fr(read: pysam.AlignedSegment) -> bool:

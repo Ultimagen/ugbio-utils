@@ -1,6 +1,7 @@
-"""sv_collect_metrics: --processes and the alignment summary table."""
+"""sv_collect_metrics: --processes and the JSON read by the pipeline QC gate."""
 
 import argparse
+import json
 
 import pysam
 import pytest
@@ -82,9 +83,8 @@ def test_tasks_cut_long_contigs_and_group_small_ones():
     assert cm.plan_tasks(("a",), (10,), processes=1, chunk_size=1000) == [[(None, 0, 0)]]
 
 
-def test_alignment_summary_table_is_read_by_the_chimeric_rate_check(tmp_path):
+def test_json_has_the_chimeric_rate_of_the_qc_gate(tmp_path):
     m = LibraryMetrics(read_pairs=1, chimeras=1, chimeras_denominator=4)
-    cm.write_alignment_summary(m, str(tmp_path / "a"))
-    lines = (tmp_path / "a").read_text().splitlines()
-    row = dict(zip(lines[1].split("\t"), lines[2].split("\t"), strict=True))
-    assert (row["CATEGORY"], row["PCT_CHIMERAS"]) == ("PAIR", "0.250000")
+    m.to_json(tmp_path / "m.json")
+    assert json.loads((tmp_path / "m.json").read_text())["pct_chimeras"] == 0.25
+    assert LibraryMetrics.from_json(tmp_path / "m.json") == m

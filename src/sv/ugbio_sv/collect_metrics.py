@@ -7,7 +7,7 @@ Collects, in one pass over the reads:
   used for read pair concordance (REFPAIR),
 * PCT_CHIMERAS (CollectAlignmentSummaryMetrics), used by the pipeline QC gate.
 
-The output JSON is read by ``sv_annotate --metrics``.
+The output JSON is read by ``sv_annotate --metrics`` and by the pipeline QC gate (``pct_chimeras``).
 """
 
 from __future__ import annotations
@@ -97,15 +97,6 @@ def collect(args: argparse.Namespace) -> LibraryMetrics:
     return metrics
 
 
-def write_alignment_summary(metrics: LibraryMetrics, path: str) -> None:
-    """The Picard ``alignment_summary_metrics`` columns read by the pipeline's chimeric rate check."""
-    columns = ["CATEGORY", "PCT_CHIMERAS"]
-    row = ["PAIR" if metrics.read_pairs else "UNPAIRED", f"{metrics.pct_chimeras:.6f}"]
-    with open(path, "w") as out:
-        out.write("## METRICS CLASS\tpicard.analysis.AlignmentSummaryMetrics\n")
-        out.write("\t".join(columns) + "\n" + "\t".join(row) + "\n\n")
-
-
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     ap = argparse.ArgumentParser(prog="sv_collect_metrics", description=__doc__.split("\n")[0])
     ap.add_argument("--input", required=True, help="CRAM/BAM")
@@ -114,10 +105,6 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     ap.add_argument("--threads", type=int, default=1, help="decompression threads (with --processes 1)")
     ap.add_argument("--processes", type=int, default=1, help="worker processes, each reading part of the genome")
     ap.add_argument("--chunk_size", type=int, default=5_000_000, help="bases per task with --processes > 1")
-    ap.add_argument(
-        "--alignment_summary_metrics",
-        help="also write PCT_CHIMERAS as a Picard alignment_summary_metrics table",
-    )
     ap.add_argument("--verbose", action="store_true")
     return ap.parse_args(argv)
 
@@ -131,8 +118,6 @@ def main(argv: list[str] | None = None) -> None:
     )
     metrics = collect(args)
     metrics.to_json(args.output)
-    if args.alignment_summary_metrics:
-        write_alignment_summary(metrics, args.alignment_summary_metrics)
 
 
 if __name__ == "__main__":
