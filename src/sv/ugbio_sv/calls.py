@@ -3,11 +3,13 @@
 from __future__ import annotations
 
 import bisect
+import functools
 import re
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING
 
 import pysam
+from ugbio_sv.breakpoints import info
 from ugbio_sv.geometry import BWD, FWD, Breakend, Breakpoint
 
 if TYPE_CHECKING:
@@ -36,6 +38,7 @@ class Call:
     def is_breakpoint(self) -> bool:
         return isinstance(self.bs, Breakpoint)
 
+    @functools.cached_property
     def allocation_key(self) -> tuple:
         """Larger is better: score, then lower position, then event/id (GRIDSS ByScoreAscPositionDesc)."""
         if isinstance(self.bs, Breakpoint):
@@ -46,20 +49,13 @@ class Call:
         return (self.score, pos_key, self.event or "", self.id)
 
 
-def info_value(record: pysam.VariantRecord, key: str, default=None):
-    """INFO value, or ``default`` when the field is absent or not declared in the header."""
-    if key not in record.header.info:
-        return default
-    return record.info.get(key, default)
-
-
 def parse_breakend(record: pysam.VariantRecord, tid_of: dict[str, int]) -> Breakend | Breakpoint | None:
     alt = record.alts[0] if record.alts else ""
     tid = tid_of.get(record.chrom)
     if tid is None:
         raise ValueError(f"{record.id}: contig {record.chrom!r} of the candidate VCF is not in the reference")
     pos = record.pos
-    cipos = info_value(record, "CIPOS")
+    cipos = info(record, "CIPOS")
     start, end = (pos + cipos[0], pos + cipos[1]) if cipos else (pos, pos)
     if alt.startswith("."):
         return Breakend(tid, BWD, pos, start, end)
@@ -74,7 +70,7 @@ def parse_breakend(record: pysam.VariantRecord, tid_of: dict[str, int]) -> Break
     if remote_tid is None:
         raise ValueError(f"{record.id}: contig {m.group('chrom')!r} of the candidate VCF is not in the reference")
     rpos = int(m.group("pos"))
-    cirpos = info_value(record, "CIRPOS")
+    cirpos = info(record, "CIRPOS")
     rstart, rend = (rpos + cirpos[0], rpos + cirpos[1]) if cirpos else (rpos, rpos)
     return Breakpoint(Breakend(tid, direction, pos, start, end), Breakend(remote_tid, remote_dir, rpos, rstart, rend))
 
@@ -111,7 +107,7 @@ class CallIndex:
         best = None
         best_key = None
         for c in self.overlapping(bs):
-            key = c.allocation_key()
+            key = c.allocation_key
             if best is None or key > best_key:
                 best, best_key = c, key
         return best

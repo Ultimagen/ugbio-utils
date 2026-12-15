@@ -33,9 +33,14 @@ class BreakendRange:
     sv_len: int | None
 
 
+def info(rec: pysam.VariantRecord, key: str):
+    """INFO value (None when absent or not in the header: pysam raises for a field the header does not define)."""
+    return rec.info.get(key) if key in rec.header.info else None
+
+
 def info_first(rec: pysam.VariantRecord, key: str):
     """First value of an INFO field (None when absent, empty or not in the header)."""
-    value = rec.info.get(key) if key in rec.header.info else None
+    value = info(rec, key)
     if isinstance(value, tuple):
         return value[0] if value else None
     return value
@@ -61,7 +66,7 @@ def _confidence(rec: pysam.VariantRecord) -> tuple[int, int]:
     homlen = info_first(rec, "HOMLEN")
     if homlen is not None:
         ciwidth = homlen
-    cipos = rec.info.get("CIPOS") if "CIPOS" in rec.header.info else None
+    cipos = info(rec, "CIPOS")
     if cipos is None:
         return 0, ciwidth
     return cipos[0], cipos[1] - cipos[0]

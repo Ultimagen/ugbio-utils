@@ -13,9 +13,9 @@ def test_histogram_median_matches_htsjdk():
 
 
 def test_finalise_trims_insert_histogram_to_median_plus_10_mad():
-    m = LibraryMetrics(insert_sizes={**dict.fromkeys(range(290, 311), 100), 5000: 1})
+    # 10 of 2110 pairs at 5000 are above the 99.75% quantile: without the trimming the range would end at 5000
+    m = LibraryMetrics(insert_sizes={**dict.fromkeys(range(290, 311), 100), 5000: 10})
     m.finalise()
-    assert 5000 not in m.insert_sizes and max(m.insert_sizes) == 310
     assert (m.min_fragment_size, m.max_fragment_size) == (290, 310)
 
 

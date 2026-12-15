@@ -56,8 +56,6 @@ def bam(tmp_path):
 def _args(**kw):
     base = {
         "processes": 1,
-        "chunk_size": 1_000,
-        "threads": 1,
         "reference": None,
     }
     base.update(kw)
@@ -66,7 +64,7 @@ def _args(**kw):
 
 def test_processes_and_chunks_give_the_whole_file_metrics(bam):
     whole = cm.collect(_args(input=bam))
-    chunked = cm.collect(_args(input=bam, processes=2))
+    chunked = cm.collect(_args(input=bam, processes=2), chunk_size=1_000)
     assert whole.read_pairs == 20 + 1 + 1  # the supplementary is not counted, the unplaced pair is
     assert chunked.__dict__ == whole.__dict__
 

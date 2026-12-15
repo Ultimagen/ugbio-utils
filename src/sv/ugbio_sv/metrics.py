@@ -65,10 +65,7 @@ class LibraryMetrics:
     def _add_alignment_summary(self, read: pysam.AlignedSegment) -> None:
         """CollectAlignmentSummaryMetrics, for a mapped primary PF record."""
         if read.is_paired and not read.mate_is_unmapped:
-            try:
-                mate_mq = read.get_tag("MQ")
-            except KeyError:
-                mate_mq = None
+            mate_mq = read.get_tag("MQ") if read.has_tag("MQ") else None
             if mate_mq is None or (mate_mq >= HQ_MAPQ and read.mapping_quality >= HQ_MAPQ):
                 self.chimeras_denominator += 1
                 if (
@@ -101,7 +98,6 @@ class LibraryMetrics:
         counts = np.array([self.insert_sizes[s] for s in sizes])
         median = _median(sizes, counts)
         keep = sizes <= int(median + deviations * _median(np.abs(sizes - median), counts))
-        self.insert_sizes = dict(zip(sizes[keep].tolist(), counts[keep].tolist(), strict=True))
         self.min_fragment_size, self.max_fragment_size = insert_size_bounds(sizes[keep], counts[keep])
 
     def to_json(self, path: str | Path) -> None:

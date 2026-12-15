@@ -28,7 +28,10 @@ import functools
 import logging
 import os
 import sys
+import tempfile
 from collections import defaultdict
+from concurrent.futures import ProcessPoolExecutor
+from multiprocessing import get_context
 
 import numpy as np
 import parasail
@@ -213,7 +216,6 @@ class SampleCoverage:
         windows: IntervalSet,
         *,
         category: int,
-        threads: int,
         filter_duplicates: bool = True,
         concordance: PairConcordance | None = None,
     ):
@@ -225,7 +227,7 @@ class SampleCoverage:
         self._bam: pysam.AlignmentFile | None = None
         # per window: (tid, start, end, read starts, read ends, pair starts, pair ends)
         self.coverage: list[tuple[int, int, int, np.ndarray, np.ndarray, np.ndarray, np.ndarray]] = []
-        with pysam.AlignmentFile(path, reference_filename=reference, threads=threads) as bam:
+        with pysam.AlignmentFile(path, reference_filename=reference) as bam:
             check_contig_order(path, bam.references, names)
             for tid, intervals in windows.items():
                 for start, end in intervals:
@@ -306,11 +308,11 @@ def check_contig_order(path: str, bam_contigs: tuple[str, ...], names: list[str]
 
 
 def read_assembly_evidence(
-    path: str, reference: str, windows: IntervalSet, names: list[str], factory: EvidenceFactory, threads: int
+    path: str, reference: str, windows: IntervalSet, names: list[str], factory: EvidenceFactory
 ) -> list[Evidence]:
     """The evidence of the assembly contigs in ``windows`` (each once, in file order)."""
     evidence: dict[str, Evidence] = {}
-    with pysam.AlignmentFile(path, reference_filename=reference, threads=threads) as bam:
+    with pysam.AlignmentFile(path, reference_filename=reference) as bam:
         check_contig_order(path, bam.references, names)
         for tid, intervals in windows.items():
             for start, end in intervals:
@@ -823,7 +825,7 @@ def run(args: argparse.Namespace) -> None:  # noqa: PLR0915
 
     # assembly evidence
     factory = EvidenceFactory(config, ref, tid_of, blacklist)
-    evidence = read_assembly_evidence(args.assembly, args.reference, windows, names, factory, args.threads)
+    evidence = read_assembly_evidence(args.assembly, args.reference, windows, names, factory)
     logger.info("%d assembly evidence", len(evidence))
 
     # reference coverage (REF/REFPAIR) from the sample reads
@@ -834,7 +836,6 @@ def run(args: argparse.Namespace) -> None:  # noqa: PLR0915
             names,
             windows,
             category=categories[i],
-            threads=args.threads,
             filter_duplicates=config.filter_duplicates,
             concordance=concordances[i],
         )
@@ -892,9 +893,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         "required when an input has paired reads",
     )
     p.add_argument("--blacklist", help="BED of regions to ignore evidence from")
-    p.add_argument("--threads", type=int, default=1, help="htslib decompression threads (per process)")
     p.add_argument("--processes", type=int, default=1, help="annotate genome chunks in this many processes")
-    p.add_argument("--verbose", action="store_true")
     return p.parse_args(argv)
 
 
@@ -922,9 +921,7 @@ def chunk_regions(keys: list[tuple[int, int]], lengths: list[int], n_chunks: int
 
 
 def _setup_logging(args: argparse.Namespace) -> None:
-    logging.basicConfig(
-        level=logging.DEBUG if args.verbose else logging.INFO, format="%(asctime)s %(name)s %(message)s"
-    )
+    logging.basicConfig(level=logging.INFO, format="%(asctime)s %(name)s %(message)s")
 
 
 def _run_chunk(args: argparse.Namespace) -> str:
@@ -939,10 +936,6 @@ def run_parallel(args: argparse.Namespace) -> None:
     Every chunk loads the calls whose event it owns (lowest breakend inside the chunk) and scans the reads around
     them, so the records are the same as from a single process run.
     """
-    import tempfile  # noqa: PLC0415
-    from concurrent.futures import ProcessPoolExecutor  # noqa: PLC0415
-    from multiprocessing import get_context  # noqa: PLC0415
-
     with pysam.FastaFile(args.reference) as fasta:
         names, lengths = list(fasta.references), list(fasta.lengths)
     tid_of = {n: i for i, n in enumerate(names)}
