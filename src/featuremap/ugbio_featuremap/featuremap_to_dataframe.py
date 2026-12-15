@@ -1128,8 +1128,9 @@ def _priority_preserve_downsample(  # noqa: C901, PLR0912, PLR0913, PLR0917, PLR
     present group is guaranteed at least ``min(round(min_group_fraction * budget), its count)`` rows; the
     remaining budget is then distributed top-down by priority (so duplex enrichment still uses the surplus).
     This prevents a flooded high-priority tier (e.g. duplex_pe_full after dropping the dup filter) from
-    starving lower tiers such as SSC. A floor whose supply-capped sum over the present groups exceeds the budget
-    is infeasible and raises ``ValueError`` (instead of silently shrinking the lower-priority floors). With
+    starving lower tiers such as SSC. A floor whose supply-capped sum over the present groups (of those same
+    rounded integer floors) exceeds the budget is infeasible and raises ``ValueError`` (instead of silently
+    shrinking the lower-priority floors). With
     ``min_group_fraction`` unset the behavior is the strict top-down fill (a single boundary group is
     subsampled; lower groups dropped).
 
@@ -1192,21 +1193,24 @@ def _priority_preserve_downsample(  # noqa: C901, PLR0912, PLR0913, PLR0917, PLR
     remaining = budget
     # Phase 1 (optional): reserve a per-group floor so no present group is starved below the floor.
     if min_group_fraction:
-        # Feasibility on the unrounded floors: every present group must get min(fraction * budget, its count).
-        reserved = sum(min(min_group_fraction * budget, counts[g]) for g in ordered)
-        if reserved > budget * (1 + 1e-9):
+        # Feasibility on exactly the integer floors reserved below: every present group gets
+        # min(round(fraction * budget), its count). Checking unrounded floors would let rounding up overshoot the
+        # budget and silently starve the last tier(s) (budget 6, 4 tiers, 0.25 -> 2/2/2/0).
+        floor = round(min_group_fraction * budget)
+        floors = {g: min(floor, counts[g]) for g in ordered}
+        reserved = sum(floors.values())
+        if reserved > budget:
             for f in annotated_files:
                 Path(f).unlink(missing_ok=True)
             raise ValueError(
-                f"--duplex-group-min-fraction={min_group_fraction} is infeasible: the supply-capped floors of the "
-                f"{len(ordered)} present duplex_group(s) need {reserved:.0f} rows but the budget is {budget} "
+                f"--duplex-group-min-fraction={min_group_fraction} is infeasible: the supply-capped floors "
+                f"(round({min_group_fraction} * {budget}) = {floor} rows, capped at each group's count) of the "
+                f"{len(ordered)} present duplex_group(s) need {reserved} rows but the budget is {budget} "
                 f"(counts={counts}); lower the fraction to <= {1 / len(ordered):.4g} or raise --downsample-reads"
             )
-        floor = round(min_group_fraction * budget)
         for g in ordered:
-            f = min(floor, counts[g], remaining)  # min(remaining): rounding slack only (feasibility checked above)
-            keep_n[g] = f
-            remaining -= f
+            keep_n[g] = floors[g]
+            remaining -= floors[g]
     # Phase 2: distribute the remaining budget top-down by priority (surplus -> duplex enrichment).
     for g in ordered:
         take = min(counts[g] - keep_n[g], remaining)

@@ -260,6 +260,30 @@ def test_priority_infeasible_min_group_fraction_raises(tmp_path):
     assert min(counts["f"], counts["d"], counts["s"]) >= 30
 
 
+def test_priority_min_group_fraction_feasibility_uses_rounded_floors(tmp_path):
+    """Budget 6, 4 well-supplied tiers, fraction 0.25: the unrounded floors (4 x 1.5 = 6) fit, but the reserved
+    integer floors round(1.5) = 2 need 8 rows. Must raise (was: 2/2/2/0, starving the last tier)."""
+    rows = []
+    for j in range(10):
+        rows += [
+            _row("chr1", 2000 + j, "C", "T", f"d{j}", 3, 0, po="F1R2"),
+            _row("chr1", 2000 + j, "C", "T", f"d{j}", 0, 3, po="F2R1"),
+        ]
+    rows += [_row("chr1", 1000 + j, "C", "T", f"f{j}", 3, 0, dx=1) for j in range(10)]
+    rows += [_row("chr1", 3000 + j, "C", "T", f"s{j}", 3, 0) for j in range(10)]
+    rows += [_row("chr1", 4000 + j, "C", "T", f"g{j}", 0, 0) for j in range(10)]  # singleton
+    files = _write_parts(tmp_path, [rows])
+    with pytest.raises(ValueError, match="infeasible"):
+        _priority(files, str(tmp_path / "out.parquet"), 6, min_frac=0.25)
+    assert not list(tmp_path.glob("*.dg.parquet"))  # annotated temp files cleaned up
+    # Rounding DOWN keeps it feasible and every tier gets its integer floor: round(0.2 * 6) = 1 -> 1/1/1/1 + 2.
+    res = _priority(files, str(tmp_path / "out.parquet"), 6, min_frac=0.2)
+    counts = dict(res.group_by(pl.col("CS").str.slice(0, 1)).len().iter_rows())
+    assert res.height == 6
+    assert set(counts) == {"f", "d", "s", "g"}
+    assert min(counts.values()) >= 1
+
+
 def test_merge_gate_noop_without_cs_column(tmp_path):
     # priority set but no CS column -> falls through to the uniform downsample (still trims to budget).
     rows = [{"CHROM": "chr1", "POS": j, "REF": "C", "ALT": "T"} for j in range(100)]
