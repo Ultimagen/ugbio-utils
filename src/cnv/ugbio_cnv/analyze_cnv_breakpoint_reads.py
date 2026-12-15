@@ -9,7 +9,8 @@ alignment in the same orientation, with the first part after the second on the r
 or before it (deletion).
 
 Discordant read pairs (CNV_*_PAIRS, CNV_*_PAIRS_FRAC, *_PAIRS_MEDIAN_SPAN): an everted (RF) pair
-(duplication) or an FR pair (deletion) bracketing both breakpoints and spanning at least --min-pair-span.
+(duplication) whose mates start more than MIN_RF_GAP apart, or an FR pair (deletion) spanning at least
+--min-pair-span, bracketing both breakpoints.
 Unpaired reads never qualify, so single-end input gets 0.
 
 Supporting reads go to the evidence BAM under read group DUP / DEL, and pair-only support under PAIR.
@@ -30,8 +31,10 @@ from ugbio_core.logger import logger
 # CIGAR operation constants
 CIGAR_SOFT_CLIP = CIGAR_OPS["S"]
 
-# Shortest span (template length) a discordant pair may have
+# Shortest span (template length) of a deletion (FR) pair
 MIN_PAIR_SPAN = 800
+# Everted (RF) pairs: the mates must start more than this apart (overlapping short fragments also read RF)
+MIN_RF_GAP = 50
 # Lowest mapping quality of an alignment whose pair may count as evidence (the mate's is not available)
 MIN_PAIR_MAPPING_QUALITY = 20
 # Evidence BAM read group for discordant pair mates
@@ -630,19 +633,21 @@ def check_pair_cnv_consistency(
     cushion: int,
     min_pair_span: int,
     min_pair_mapping_quality: int = MIN_PAIR_MAPPING_QUALITY,
+    min_rf_gap: int = MIN_RF_GAP,
 ) -> tuple[bool, bool, int | None]:
     """
     Check if a read's pair is discordant consistently with duplication or deletion.
 
-    It must bracket both breakpoints, span >= min_pair_span and have mapping quality >= min_pair_mapping_quality.
-    Deletions read FR; duplications read RF ("everted"). Returns (is_dup, is_del, span).
+    It must bracket both breakpoints and have mapping quality >= min_pair_mapping_quality. Deletions read FR and
+    span >= min_pair_span; duplications read RF ("everted") with mate starts more than min_rf_gap apart, with no span
+    floor. Returns (is_dup, is_del, span).
     """
     if not _pair_is_analyzable(read, min_pair_mapping_quality):
         return False, False, None
 
-    # One span floor for both classes. For FR pairs it sits above the span tail of ordinary pairs; for
-    # everted pairs it is only a smallest believable duplication, since background eversions are
-    # 0.04% of pairs on production data with spans in the hundreds of kb
+    # FR pairs need a span above the tail of ordinary pairs. Everted pairs are discordant by orientation, and one lies
+    # inside the duplicated copy, so its span is at most the duplication length: a span floor would drop every pair
+    # of a duplication shorter than the floor (as pair_candidates, which creates candidates from these pairs)
     svtype = pair_svtype(
         is_reverse=read.is_reverse,
         mate_is_reverse=read.mate_is_reverse,
@@ -650,7 +655,7 @@ def check_pair_cnv_consistency(
         mate_pos=read.next_reference_start,
         tlen=read.template_length,
         min_del_span=min_pair_span,
-        min_dup_span=min_pair_span,
+        min_dup_gap=min_rf_gap,
     )
     regions = _calculate_breakpoint_regions(interval_start, interval_end, cushion)
     if svtype is None or not _pair_brackets_breakpoints(read, regions):
@@ -940,7 +945,8 @@ def analyze_interval_breakpoints(
     cushion : int
         Number of bases to extend search around breakpoints
     min_pair_span : int, optional
-        Shortest span of a discordant read pair that counts as evidence (default: MIN_PAIR_SPAN)
+        Shortest span of an FR (deletion) read pair that counts as evidence; everted (duplication) pairs have no
+        span floor (default: MIN_PAIR_SPAN)
     min_pair_mapping_quality : int, optional
         Lowest mapping quality of an alignment whose pair counts as evidence (default: MIN_PAIR_MAPPING_QUALITY)
 
@@ -1006,7 +1012,8 @@ def _process_variants(
     bam_out : pysam.AlignmentFile | None
         Optional output BAM file for supporting reads
     min_pair_span : int, optional
-        Shortest span of a discordant read pair that counts as evidence (default: MIN_PAIR_SPAN)
+        Shortest span of an FR (deletion) read pair that counts as evidence; everted (duplication) pairs have no
+        span floor (default: MIN_PAIR_SPAN)
     min_pair_mapping_quality : int, optional
         Lowest mapping quality of an alignment whose pair counts as evidence (default: MIN_PAIR_MAPPING_QUALITY)
 
@@ -1073,7 +1080,8 @@ def analyze_cnv_breakpoints(
         Path to output BAM file with reads supporting CNV calls: split reads under read group DUP/DEL
         and discordant pair mates under PAIR (default: None, no BAM output)
     min_pair_span : int, optional
-        Shortest span of a discordant read pair that counts as evidence (default: MIN_PAIR_SPAN)
+        Shortest span of an FR (deletion) read pair that counts as evidence; everted (duplication) pairs have no
+        span floor (default: MIN_PAIR_SPAN)
     min_pair_mapping_quality : int, optional
         Lowest mapping quality of an alignment whose pair counts as evidence (default: MIN_PAIR_MAPPING_QUALITY)
     threads : int, optional
@@ -1092,7 +1100,9 @@ def analyze_cnv_breakpoints(
             threads=threads,
         )
         return
-    logger.info(f"Discordant pairs: minimum span {min_pair_span}, minimum mapping quality {min_pair_mapping_quality}")
+    logger.info(
+        f"Discordant pairs: minimum deletion span {min_pair_span}, minimum mapping quality {min_pair_mapping_quality}"
+    )
     alignment_file = pysam.AlignmentFile(bam_file, "r", reference_filename=reference_fasta)
 
     # Open input VCF and add new INFO fields to header
@@ -1308,8 +1318,8 @@ def get_parser(parser: argparse.ArgumentParser | None = None) -> argparse.Argume
         "--min-pair-span",
         type=int,
         default=MIN_PAIR_SPAN,
-        help="Minimum span (template length), in bases, of a discordant read pair for it to count as "
-        f"duplication or deletion evidence (default: {MIN_PAIR_SPAN})",
+        help="Minimum span (template length), in bases, of an FR read pair for it to count as deletion evidence; "
+        f"everted (duplication) pairs have no span floor (default: {MIN_PAIR_SPAN})",
     )
     parser.add_argument(
         "--threads",

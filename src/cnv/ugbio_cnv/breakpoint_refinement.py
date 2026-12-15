@@ -13,7 +13,8 @@ a small indel near a large event cannot shrink it, and no call is refined below 
 minimum). Without a junction, DEL calls are shrunk to the interval allowed by FR discordant pairs spanning both edges
 (BREAKPOINT_SOURCE=pair), also to no less than min_len. Otherwise the call is unchanged
 (BREAKPOINT_SOURCE=depth). The depth breakpoints are kept in DEPTH_START / DEPTH_END; BREAKPOINT_SUPPORT is the
-number of reads or pairs used.
+number of reads or pairs used. REF_REPEAT_FRAC is the share of the reference 12-mers in the depth interval that occur
+more than once in it (tandem repeats are high), written when the reference is given.
 """
 
 import argparse
@@ -33,6 +34,31 @@ from ugbio_cnv.cnv_vcf_consts import CNV_INFO_TAGS, CNV_SOURCE_DEPTH, CNV_SOURCE
 from ugbio_core.logger import logger
 
 CIGAR_PATTERN = re.compile(r"(\d+)([MIDNSHP=X])")
+REPEAT_KMER = 12
+REPEAT_MAX_LEN = 20_000  # longer intervals: the first and last REPEAT_MAX_LEN / 2 bases
+
+
+def reference_repeat_frac(fasta: pysam.FastaFile, chrom: str, start: int, end: int, k: int = REPEAT_KMER) -> float:
+    """Share of the reference k-mers in [start, end) (0-based) that occur more than once in it; N k-mers skipped."""
+    if end - start > REPEAT_MAX_LEN:
+        half = REPEAT_MAX_LEN // 2
+        seq = fasta.fetch(chrom, start, start + half).upper() + fasta.fetch(chrom, end - half, end).upper()
+    else:
+        seq = fasta.fetch(chrom, start, end).upper()
+    counts = Counter(seq[i : i + k] for i in range(len(seq) - k + 1))
+    counts = {kmer: n for kmer, n in counts.items() if "N" not in kmer}
+    total = sum(counts.values())
+    return sum(n for n in counts.values() if n > 1) / total if total else 0.0
+
+
+def _add_ref_repeat_frac(records: list, reference: str | None):
+    """REF_REPEAT_FRAC over each call's depth interval (DEPTH_START - DEPTH_END); skipped without a reference (BAM)."""
+    if not reference:
+        return
+    with pysam.FastaFile(reference) as fasta:
+        for r in records:
+            frac = reference_repeat_frac(fasta, r.chrom, r.info["DEPTH_START"] - 1, r.info["DEPTH_END"])
+            r.info["REF_REPEAT_FRAC"] = round(frac, 3)
 
 
 @dataclass
@@ -273,7 +299,7 @@ def refine_cnv_breakpoints(
             refined.update(r)
     with pysam.VariantFile(input_vcf) as vin:
         header = vin.header.copy()
-        for tag in ("BREAKPOINT_SOURCE", "BREAKPOINT_SUPPORT", "DEPTH_START", "DEPTH_END", "CIEND"):
+        for tag in ("BREAKPOINT_SOURCE", "BREAKPOINT_SUPPORT", "DEPTH_START", "DEPTH_END", "CIEND", "REF_REPEAT_FRAC"):
             if tag not in header.info:
                 header.info.add(*CNV_INFO_TAGS[tag][:-1])
         records = []
@@ -289,6 +315,7 @@ def refine_cnv_breakpoints(
                 ci = (-10, 10) if source == CNV_SOURCE_SPLIT_READ else (-200, 200)
                 new.info["CIPOS"], new.info["CIEND"] = ci, ci
             records.append(new)
+    _add_ref_repeat_frac(records, reference)
     order = {c: i for i, c in enumerate(header.contigs)}
     records.sort(key=lambda r: (order[r.chrom], r.start))
     with pysam.VariantFile(output_vcf, "wz", header=header) as vout:
