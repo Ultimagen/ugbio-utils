@@ -29,7 +29,7 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
     ap.add_argument("--output-h5", default="report.h5", help="Output metrics HDF5 file (default: %(default)s)")
     ap.add_argument("--input-crams", nargs="+", required=True, help="Paths of the input CRAMs the reads came from")
     ap.add_argument("--target-coverage", type=int, required=True, help="Coverage the detected genomes were set to")
-    ap.add_argument("--min-median-depth", type=int, required=True, help="Detection threshold on the median depth")
+    ap.add_argument("--min-site-depth", type=int, required=True, help="Detection threshold on the depth at each site")
     ap.add_argument("--genomes", nargs="+", required=True, help="Genome names")
     ap.add_argument("--median-depths", nargs="+", type=int, required=True, help="Median depth per genome")
     ap.add_argument("--detected", nargs="+", required=True, choices=["true", "false"], help="Detected, per genome")
@@ -123,8 +123,8 @@ def build_report(args: argparse.Namespace) -> tuple[str, pd.DataFrame]:
         "<ul>" + "".join(f"<li>{html.escape(c)}</li>" for c in args.input_crams) + "</ul>",
         f"<p>Downsampled to {args.target_coverage}x</p>",
         "<h2>Detected spikes</h2>",
-        "<p>A sequins spike is detected when its median depth at the truth-variant sites (duplicates counted) "
-        f"is above {args.min_median_depth}.</p>",
+        "<p>A sequins spike is detected when its depth at each truth-variant sites "
+        f"is above {args.min_site_depth}.</p>",
         f"<p>Detected: {html.escape(' '.join(names))}</p>" if names else "<p>No sequins spike was detected.</p>",
         _table(summary),
     ]
