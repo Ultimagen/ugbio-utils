@@ -44,6 +44,7 @@
 from __future__ import annotations
 
 import argparse
+import gzip
 import json
 import logging
 import multiprocessing as _mp
@@ -1404,7 +1405,74 @@ def _stratified_downsample_by_variant_type(
         Path(f).unlink(missing_ok=True)
 
 
-def _write_per_class_counts(parquet_files: list[str], out_json: str) -> dict:
+def _load_count_regions(path: str) -> dict[str, tuple[np.ndarray, np.ndarray]]:
+    """Per-contig sorted, merged 1-based closed intervals ``(starts, ends)`` from a Picard interval_list or BED.
+
+    interval_list (``.interval_list`` or ``@``-header lines): 1-based closed ``contig start end ...``.
+    BED (optionally ``.gz``): 0-based half-open, converted to 1-based closed. Overlapping/adjacent intervals merge.
+    """
+    opener = gzip.open if str(path).endswith(".gz") else open
+    is_interval_list = str(path).endswith(".interval_list")
+    raw: dict[str, list[tuple[int, int]]] = {}
+    with opener(path, "rt") as fh:
+        for line in fh:
+            if line.startswith("@"):
+                is_interval_list = True
+                continue
+            if not line.strip() or line.startswith(("#", "track", "browser")):
+                continue
+            fields = line.split("\t")
+            start, end = int(fields[1]), int(fields[2])
+            if not is_interval_list:
+                start += 1  # BED 0-based half-open -> 1-based closed
+            if end >= start:
+                raw.setdefault(fields[0], []).append((start, end))
+    regions = {}
+    for contig, ivs in raw.items():
+        ivs.sort()
+        merged = [list(ivs[0])]
+        for start, end in ivs[1:]:
+            if start <= merged[-1][1] + 1:
+                merged[-1][1] = max(merged[-1][1], end)
+            else:
+                merged.append([start, end])
+        arr = np.asarray(merged, dtype=np.int64)
+        regions[contig] = (arr[:, 0], arr[:, 1])
+    return regions
+
+
+def _in_regions_mask(chrom: np.ndarray, pos: np.ndarray, regions: dict[str, tuple[np.ndarray, np.ndarray]]):
+    """Boolean mask: row (CHROM, 1-based POS) falls inside a region of :func:`_load_count_regions`."""
+    mask = np.zeros(len(pos), dtype=bool)
+    for contig in np.unique(chrom):
+        ivs = regions.get(contig)
+        if ivs is None:
+            continue
+        rows = np.flatnonzero(chrom == contig)
+        starts, ends = ivs
+        idx = np.searchsorted(starts, pos[rows], side="right") - 1
+        ok = idx >= 0
+        ok[ok] = pos[rows][ok] <= ends[idx[ok]]
+        mask[rows] = ok
+    return mask
+
+
+def _scan_in_regions(
+    parquet_file: str, region_map: dict[str, tuple[np.ndarray, np.ndarray]], flag_cols: dict[str, pl.Expr]
+) -> pl.LazyFrame:
+    """The part-file's in-region rows as (CHROM, POS, <flag columns>) -- see :func:`_write_per_class_counts`."""
+    located = (
+        pl.scan_parquet(parquet_file)
+        .select([pl.col(COL_CHROM), pl.col(COL_POS)] + [e.alias(n) for n, e in flag_cols.items()])
+        .collect()
+    )
+    keep = _in_regions_mask(
+        located[COL_CHROM].cast(pl.Utf8).to_numpy(), located[COL_POS].cast(pl.Int64).to_numpy(), region_map
+    )
+    return located.filter(pl.Series(keep)).lazy()
+
+
+def _write_per_class_counts(parquet_files: list[str], out_json: str, regions: str | None = None) -> dict:
     """Tally post-filter, PRE-downsample row counts per variant class and write them as JSON.
 
     These are the raw-after-filter counts per class (snv / hmer_indel / non_hmer_indel) used as the
@@ -1413,35 +1481,51 @@ def _write_per_class_counts(parquet_files: list[str], out_json: str) -> dict:
     scans keep this memory-bounded. Class predicate = the shared case-insensitive :func:`is_indel_expr` /
     :func:`is_non_hmer_indel_expr` used by :func:`cell_key_expr` and the samplers: indel iff X_IC in {ins,del};
     non-hmer iff X_INDEL_CLASS=="non_hmer"; else hmer; SNV otherwise.
+
+    ``regions`` (interval_list or BED): count only rows whose (CHROM, POS) lies in these intervals -- the
+    recalibration's training intervals, over which it counts the per-class opportunities (bases, homopolymer
+    runs, STR loci). Without it every row of the (possibly wider, e.g. genome-wide) FeatureMap is counted.
     """
     schema = pl.scan_parquet(parquet_files[0]).collect_schema().names() if parquet_files else []
     has_ic = COL_X_IC in schema
     indel = is_indel_expr(schema)
     nh = is_non_hmer_indel_expr(schema)
+    with_bins = has_ic and COL_X_HMER_RUN in schema
+    region_map = _load_count_regions(regions) if regions else None
+
+    # With regions: per part-file, materialize (CHROM, POS) + the class flags, keep the in-region rows, and tally the
+    # precomputed flag columns; without regions the lazy scans are unchanged.
+    flag_cols = {"_indel": indel, "_nh": nh} if has_ic else {}
+    if with_bins:
+        flag_cols["_cell"] = cell_key_expr(schema)
+
+    def _pred(expr, name):
+        return pl.col(name) if region_map is not None else expr
+
     total = n_indel = n_nonhmer = 0
+    per_cell: dict[str, int] = {}
     for f in parquet_files:
-        lf = pl.scan_parquet(f)
+        lf = pl.scan_parquet(f) if region_map is None else _scan_in_regions(f, region_map, flag_cols)
         total += lf.select(pl.len()).collect().item()
         if has_ic:
-            n_indel += lf.filter(indel).select(pl.len()).collect().item()
-            n_nonhmer += lf.filter(nh).select(pl.len()).collect().item()
+            n_indel += lf.filter(_pred(indel, "_indel")).select(pl.len()).collect().item()
+            n_nonhmer += lf.filter(_pred(nh, "_nh")).select(pl.len()).collect().item()
+        # Per hmer run-length bin (cell keys "hmer_indel|<bin>", from X_HMER_RUN): the per-bin error numerators.
+        if with_bins:
+            cell = _pred(cell_key_expr(schema), "_cell").alias("_cell")
+            for key, n in lf.select(cell).group_by("_cell").len().collect().iter_rows():
+                if key.startswith(CELL_HMER_INDEL + CELL_SEP):
+                    per_cell[key] = per_cell.get(key, 0) + int(n)
     counts = {
         "snv": total - n_indel,
         "hmer_indel": n_indel - n_nonhmer,
         "non_hmer_indel": n_nonhmer,
         "total": total,
     }
-    # Per hmer run-length bin (cell keys "hmer_indel|<bin>", from X_HMER_RUN): the per-bin error numerators.
-    if has_ic and COL_X_HMER_RUN in schema:
-        cell = cell_key_expr(schema).alias("_cell")
-        per_cell: dict[str, int] = {}
-        for f in parquet_files:
-            for key, n in pl.scan_parquet(f).select(cell).group_by("_cell").len().collect().iter_rows():
-                if key.startswith(CELL_HMER_INDEL + CELL_SEP):
-                    per_cell[key] = per_cell.get(key, 0) + int(n)
-        counts.update(dict(sorted(per_cell.items())))
+    counts.update(dict(sorted(per_cell.items())))
     Path(out_json).write_text(json.dumps(counts, indent=2))
-    log.info(f"Per-class pre-downsample counts -> {out_json}: {counts}")
+    where = f" (in {regions})" if regions else ""
+    log.info(f"Per-class pre-downsample counts{where} -> {out_json}: {counts}")
     return counts
 
 
@@ -1584,6 +1668,7 @@ def _merge_parquet_files_lazy(  # noqa: PLR0913
     duplex_group_min_fraction: float | None = None,
     per_class_counts_json: str | None = None,
     hmer_multi_alt_min_share: float | None = None,
+    per_class_counts_regions: str | None = None,
 ) -> None:
     """Merge part-files (optionally downsampling) and record what the downsample kept.
 
@@ -1603,7 +1688,7 @@ def _merge_parquet_files_lazy(  # noqa: PLR0913
         hmer_multi_alt_min_share=hmer_multi_alt_min_share,
     )
     if per_class_counts_json and parquet_files:
-        _write_per_class_counts(parquet_files, per_class_counts_json)
+        _write_per_class_counts(parquet_files, per_class_counts_json, per_class_counts_regions)
 
     pre_counts = None
     if downsample_reads is not None and parquet_files:
@@ -2059,6 +2144,7 @@ def vcf_to_parquet(  # noqa: PLR0915, C901, PLR0912, PLR0913, PLR0917
     duplex_group_min_fraction: float | None = None,
     per_class_counts_json: str | None = None,
     hmer_multi_alt_min_share: float | None = None,
+    per_class_counts_regions: str | None = None,
 ) -> None:
     """
     Convert VCF to Parquet using region-based parallel processing.
@@ -2312,6 +2398,7 @@ def vcf_to_parquet(  # noqa: PLR0915, C901, PLR0912, PLR0913, PLR0917
                 duplex_group_min_fraction,
                 per_class_counts_json,
                 hmer_multi_alt_min_share,
+                per_class_counts_regions,
             )
 
         final_row_count = pl.scan_parquet(out).select(pl.len()).collect().item()
@@ -2796,6 +2883,15 @@ def main(argv: list[str] | None = None) -> None:
             "recalibration (must precede the class-stratified training downsample)."
         ),
     )
+    parser.add_argument(
+        "--per-class-counts-regions",
+        default=None,
+        help=(
+            "Interval list or BED: --per-class-counts-json counts only rows inside these intervals. Pass the "
+            "recalibration's training intervals (where it counts per-class opportunities) when the FeatureMap "
+            "covers more (e.g. genome-wide scatter, panel training intervals)."
+        ),
+    )
     parser.add_argument("--verbose", action="store_true", help="Enable debug logging")
     args = parser.parse_args(argv)
 
@@ -2845,6 +2941,7 @@ def main(argv: list[str] | None = None) -> None:
         duplex_group_min_fraction=args.duplex_group_min_fraction,
         per_class_counts_json=args.per_class_counts_json,
         hmer_multi_alt_min_share=args.hmer_multi_alt_min_share,
+        per_class_counts_regions=args.per_class_counts_regions,
     )
 
 

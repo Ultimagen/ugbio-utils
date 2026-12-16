@@ -67,3 +67,49 @@ def test_shared_class_predicates_mixed_case():
     assert out["indel"].to_list() == [True, True, True, True, False, True]
     assert out["hmer"].to_list() == [True, True, True, False, False, True]
     assert out["cell"].to_list() == ["hmer_indel", "hmer_indel", "hmer_indel", "non_hmer_indel", "snv", "hmer_indel"]
+
+
+def _located_part(path):
+    # chr1 panel rows at 100/200 (in), 150 (gap), 300 (in, last base); chr2 off-panel; chrX not in the regions
+    pl.DataFrame(
+        {
+            "CHROM": ["chr1", "chr1", "chr1", "chr1", "chr1", "chr2", "chrX"],
+            "POS": [100, 150, 200, 300, 301, 100, 100],
+            "X_IC": [None, "ins", "del", "ins", None, "del", "ins"],
+            "X_INDEL_CLASS": [None, "hmer", "non_hmer", "hmer", None, "hmer", "hmer"],
+            "X_HMER_RUN": [None, 2, None, 5, None, 2, 2],
+        }
+    ).write_parquet(path)
+    return str(path)
+
+
+def _interval_list(path, rows):
+    path.write_text("@HD\tVN:1.6\n@SQ\tSN:chr1\tLN:1000\n" + "".join(f"{c}\t{s}\t{e}\t+\t.\n" for c, s, e in rows))
+    return str(path)
+
+
+def test_counts_restricted_to_regions_interval_list(tmp_path):
+    """Off-region FPs (genome-wide FeatureMap vs panel training intervals) are not counted as panel errors."""
+    p = _located_part(tmp_path / "p.parquet")
+    regions = _interval_list(tmp_path / "r.interval_list", [("chr1", 90, 120), ("chr1", 180, 300), ("chr1", 200, 210)])
+    counts = _write_per_class_counts([p], str(tmp_path / "c.json"), regions)
+    # in: chr1:100 (snv), chr1:200 (non-hmer del), chr1:300 (hmer ins, run 5, last base); out: 150, 301, chr2, chrX
+    assert counts == {"snv": 1, "hmer_indel": 1, "non_hmer_indel": 1, "total": 3, "hmer_indel|L5-6": 1}
+    unrestricted = _write_per_class_counts([p], str(tmp_path / "u.json"))
+    assert unrestricted["total"] == 7 and unrestricted["hmer_indel"] == 4
+
+
+def test_counts_regions_bed_is_zero_based(tmp_path):
+    p = _located_part(tmp_path / "p.parquet")
+    bed = tmp_path / "r.bed"
+    bed.write_text("chr1\t99\t100\nchr1\t299\t301\n")  # 1-based 100 and 300..301
+    counts = _write_per_class_counts([p], str(tmp_path / "c.json"), str(bed))
+    assert (counts["total"], counts["snv"], counts["hmer_indel"]) == (3, 2, 1)
+
+
+def test_counts_regions_covering_everything_match_unrestricted(tmp_path):
+    p = _located_part(tmp_path / "p.parquet")
+    regions = _interval_list(tmp_path / "r.interval_list", [("chr1", 1, 1000), ("chr2", 1, 1000), ("chrX", 1, 1000)])
+    assert _write_per_class_counts([p], str(tmp_path / "c.json"), regions) == _write_per_class_counts(
+        [p], str(tmp_path / "u.json")
+    )
