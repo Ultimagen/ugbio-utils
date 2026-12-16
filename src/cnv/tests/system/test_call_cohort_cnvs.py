@@ -39,27 +39,53 @@ def read_bed(path) -> pd.DataFrame:
     return pd.read_csv(path, sep="\t", header=None)
 
 
+def recycled_bins() -> np.ndarray:
+    """
+    The chrX / chrY bins the R goldens set to 0 and call_cohort_cnvs does not: R applies the autosome index of the
+    low-count bins (every sample < 1) to the whole genome, recycled, so the sex chromosome bins at the same positions
+    are zeroed too. The chrX / chrY calls and these bins of the coverage BEDs are not compared with R.
+    """
+    cohort = read_cohort_parquet(str(RESOURCES / "cohort.parquet"))
+    sample = pd.read_csv(RESOURCES / "expected_sample.win.bedGraph", sep="\t", header=None)
+    x = np.column_stack([cohort.iloc[:, 3:].to_numpy(), sample[3].to_numpy()])
+    chrom = cohort["chrom"].to_numpy()
+    auto = ~np.isin(chrom, ["chrX", "chrY"])
+    low = (x[auto] < 1).all(axis=1)
+    return ~auto & low[np.arange(len(chrom)) % auto.sum()]
+
+
+def autosomes(calls: pd.DataFrame) -> pd.DataFrame:
+    return calls[~calls["seqnames"].isin(["chrX", "chrY"])].reset_index(drop=True)
+
+
+def assert_cov_bed_matches_r(ours: pd.DataFrame, expected: pd.DataFrame) -> None:
+    assert ours[[0, 1, 2, 3, 5]].equals(expected[[0, 1, 2, 3, 5]])
+    recycled = recycled_bins()
+    assert recycled.any()
+    assert (expected.loc[recycled, 4] == 0).all()
+    np.testing.assert_allclose(ours.loc[~recycled, 4], expected.loc[~recycled, 4], rtol=1e-12)
+
+
 @pytest.mark.parametrize("mode", ["mod", "nomod"])
 def test_call_cohort_cnvs_matches_r(tmp_path, mode):
     prefix = str(tmp_path / "TEST")
     run_call_cohort_cnvs(tmp_path, mod=mode == "mod")
-    ours = pd.read_csv(f"{prefix}.cnvs.csv")
-    expected = pd.read_csv(RESOURCES / f"expected_TEST.{mode}.cnvs.csv")
-    assert len(ours) > 10
+    ours = autosomes(pd.read_csv(f"{prefix}.cnvs.csv"))
+    expected = autosomes(pd.read_csv(RESOURCES / f"expected_TEST.{mode}.cnvs.csv"))
+    assert len(ours) > 5  # noqa: PLR2004
     cols = ["seqnames", "start", "end", "width", "strand", "sampleName", "CN"]
     assert ours[cols].equals(expected[cols])
     np.testing.assert_allclose(ours[["median", "mean"]], expected[["median", "mean"]], rtol=1e-10, atol=1e-12)
 
     bed = read_bed(f"{prefix}.cnvs.bed")
+    bed = bed[~bed[0].isin(["chrX", "chrY"])]
     assert bed.to_numpy().tolist() == [[r.seqnames, r.start - 1, r.end, r.CN] for r in expected.itertuples()]
 
     for ours_bed, expected_bed in (
         ("TEST.cov.bed", "expected_TEST.cov.bed"),
         ("cohort.cov.bed", "expected_coverage.cohort.bed"),
     ):
-        a, b = read_bed(tmp_path / ours_bed), read_bed(RESOURCES / expected_bed)
-        assert a[[0, 1, 2, 3, 5]].equals(b[[0, 1, 2, 3, 5]])
-        np.testing.assert_allclose(a[4], b[4], rtol=1e-12)
+        assert_cov_bed_matches_r(read_bed(tmp_path / ours_bed), read_bed(RESOURCES / expected_bed))
     raw = read_bed(f"{prefix}.raw.cov.bed")
     expected_raw = read_bed(RESOURCES / "expected_sample.win.bedGraph")
     np.testing.assert_array_equal(raw[4], expected_raw[3])  # the values of bedtools map
@@ -161,8 +187,8 @@ def test_cohort_mode_matches_r(tmp_path, mode, width):
     per_sample = [pd.read_csv(out / f"{n}.cnvs.csv") for n in names]
     ours = pd.concat([c for c in per_sample if len(c)], ignore_index=True)  # samples with no calls: empty CSVs
     key = ["sampleName", "seqnames", "start"]
-    ours = ours.sort_values(key, ignore_index=True)
-    expected = expected.sort_values(key, ignore_index=True)
+    ours = autosomes(ours).sort_values(key, ignore_index=True)
+    expected = autosomes(expected).sort_values(key, ignore_index=True)
     cols = ["seqnames", "start", "end", "width", "strand", "sampleName", "CN"]
     assert ours[cols].equals(expected[cols])
     np.testing.assert_allclose(ours[["median", "mean"]], expected[["median", "mean"]], rtol=1e-10, atol=1e-12)
@@ -171,13 +197,11 @@ def test_cohort_mode_matches_r(tmp_path, mode, width):
         ("TEST.cov.bed", "expected_TEST.cov.bed"),
         ("cohort.cov.bed", "expected_coverage.cohort.bed"),
     ):
-        a, b = read_bed(out / ours_bed), read_bed(RESOURCES / expected_bed)
-        assert a[[0, 1, 2, 3, 5]].equals(b[[0, 1, 2, 3, 5]])
-        np.testing.assert_allclose(a[4], b[4], rtol=1e-12)
+        assert_cov_bed_matches_r(read_bed(out / ours_bed), read_bed(RESOURCES / expected_bed))
 
 
 def test_call_cohort_cnvs_needs_both_sample_args(tmp_path):
-    with pytest.raises(SystemExit):
+    with pytest.raises(ValueError, match="both the bedgraph and the sample name"):
         cohort_cnv_caller.run(
             [
                 "call_cohort_cnvs",
@@ -211,3 +235,16 @@ def test_call_cohort_cnvs_bedgraphs_summed(tmp_path):
     )
     one, two = (read_bed(tmp_path / d / "TEST.raw.cov.bed")[4] for d in ("one", "two"))
     np.testing.assert_allclose(two, 2 * one)  # the bin means of the two bedGraphs are summed
+
+
+def test_call_cohort_cnvs_rebins_the_sample_with_the_cohort(tmp_path):
+    """With --window-length, the sample's bin means are on the cohort's bins, then summed as the cohort's."""
+    bg = RESOURCES / "sample.bedGraph.gz"
+    common = ["--cohort", str(RESOURCES / "cohort.parquet"), "--ploidy", str(RESOURCES / "cohort_plus_sample.ploidy")]
+    common += ["--sample-name", "TEST", "--bedgraph", str(bg)]
+    cohort_cnv_caller.run(["call_cohort_cnvs", *common, "--out-dir", str(tmp_path / "w1")])
+    cohort_cnv_caller.run(["call_cohort_cnvs", *common, "--window-length", "2000", "--out-dir", str(tmp_path / "w2")])
+    w1, w2 = (read_bed(tmp_path / d / "TEST.raw.cov.bed") for d in ("w1", "w2"))
+    w1["pair"] = w1.groupby(0).cumcount() // 2
+    expected = w1.groupby([0, "pair"], sort=False)[4].sum().to_numpy()
+    np.testing.assert_allclose(w2[4].to_numpy(), expected)

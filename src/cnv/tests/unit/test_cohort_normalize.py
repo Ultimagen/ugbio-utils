@@ -10,21 +10,16 @@ import numpy as np
 import pandas as pd
 import pytest
 from ugbio_cnv.cohort_io import read_cohort_parquet, sample_columns
-from ugbio_cnv.cohort_normalize import estimate_chrx_ploidy, normalize_genomewide, r_density, rebin
+from ugbio_cnv.cohort_normalize import estimate_chrx_ploidy, kde_mode, normalize_genomewide, rebin
 
 RESOURCES = Path(__file__).parent.parent / "resources" / "cohort_cnv"
 
 
-def test_r_density():
-    """R: q <- quantile(v, 0.95); d <- density(v, from=0, to=q, n=q*100)."""
+def test_kde_mode_matches_r():
+    """R: q <- quantile(v, 0.95); d <- density(v, from=0, to=q, n=q*100); d$x[which.max(d$y)]."""
     v = np.loadtxt(RESOURCES / "r_density_input.txt.gz")
     q = np.quantile(v, 0.95)
-    assert q == pytest.approx(1.6251490132248163, rel=1e-15)
-    grid, dens = r_density(v, 0.0, q, q * 100)
-    assert len(grid) == 163
-    assert grid[np.argmax(dens)] == pytest.approx(0.94298769903168356, rel=1e-14)
-    assert dens.max() == pytest.approx(1.7464805013791354, rel=1e-12)
-    np.testing.assert_allclose(dens[[49, 99]], [0.07518919791085657, 1.6695015795419228], rtol=1e-12)
+    assert kde_mode(v, q) == pytest.approx(0.94298769903168356, rel=1e-14)
 
 
 def test_normalize_matches_r():
@@ -35,11 +30,18 @@ def test_normalize_matches_r():
     ours = normalize_genomewide(x, cohort["chrom"].to_numpy(), ploidy)
     expected = pd.read_csv(RESOURCES / "expected_norm.csv.gz")
     expected = expected[[*sample_columns(cohort), "TEST"]].to_numpy()
-    np.testing.assert_allclose(ours, expected, rtol=1e-12, atol=1e-12)
-    # the R recycling of the autosome low-count index zeroes chrY bins 200-229 (as chr1 bins 1200-1229)
-    chry = np.flatnonzero(cohort["chrom"].to_numpy() == "chrY")
-    assert (ours[chry[200:230]] == 0).all()
-    assert (ours[chry[230:300], 1] > 0).all()
+    # R applies the autosome index of the low-count bins (every sample < 1) to the whole genome, recycled: it also
+    # zeroes the chrX / chrY bins at the same positions (e.g. chrY 200-229, as chr1 1200-1229); ours only zeroes the
+    # autosome bins, and is the same as R everywhere else
+    chrom = cohort["chrom"].to_numpy()
+    auto = ~np.isin(chrom, ["chrX", "chrY"])
+    low = (x[auto] < 1).all(axis=1)
+    recycled = ~auto & low[np.arange(len(chrom)) % auto.sum()]
+    assert recycled.any()
+    assert (expected[recycled] == 0).all()
+    np.testing.assert_array_equal(ours[recycled] > 0, x[recycled] > 0)
+    assert (ours[np.flatnonzero(auto)[low]] == 0).all()
+    np.testing.assert_allclose(ours[~recycled], expected[~recycled], rtol=1e-12, atol=1e-12)
 
 
 def test_normalize_one_ploidy_is_no_sex_correction():

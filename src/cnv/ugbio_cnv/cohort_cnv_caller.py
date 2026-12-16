@@ -1,19 +1,18 @@
 """
-Cohort CNV caller: CNV calls against the genome's cohort of read counts (the cn.mops method, reimplemented; replaces
-the R scripts of the cn.mops paths: rebin, bedGraph to window counts, merge into the cohort, normalization, cn.mops and
-the coverage BEDs, with the same outputs).
+Cohort CNV caller: CNV calls against a cohort of read counts with the cn.mops method (cohort_cnv_model).
 
 call_cohort_cnvs:
-1. the cohort read counts (cohort parquet, build_cohort_counts) at --window-length bins
-2. single-sample mode (--bedgraph, --sample-name): the sample's mean depth in every cohort bin (the values of bedtools
-   map -o mean of the per-base bedGraph, depth-0 records skipped, no data: 0; with several bedGraphs, the sum of
-   their means), added to the
-   cohort. Cohort mode (no --bedgraph): the samples of the cohort are called
-3. the read counts normalized (normalize_reads_count.R with the ploidy file, or the ploidy estimated from chrX)
-4. the copy-number model and the segmentation of every called sample (cohort_cnv_model) with the classes of --mod-cnv
-Outputs in --out-dir, for every called sample S: S.cnvs.csv (calls of the sample, as cn.mops cnvs()), S.cnvs.bed
-(chrom, start, end, CN: the process_cnvs input), S.cov.bed (normalized coverage), S.raw.cov.bed (coverage before
-normalization); and cohort.cov.bed (mean normalized coverage of all the samples).
+1. the cohort's read counts (a parquet from build_cohort_counts)
+2. single-sample mode (--bedgraph, --sample-name): the sample's mean depth in every cohort bin (see
+   cohort_io.bedgraph_bin_means; with several bedGraphs, the sum of their means) is added to the cohort. Cohort mode
+   (no --bedgraph): every sample of the cohort is called
+3. all the samples rebinned to --window-length (consecutive bins summed)
+4. the read counts normalized (cohort_normalize), with the chrX ploidy of the ploidy file or estimated from chrX
+5. the copy-number model and the segmentation of every called sample (cohort_cnv_model), with the moderate classes
+   CN1.5 / CN2.5 if --mod-cnv
+Outputs in --out-dir, for every called sample S: S.cnvs.csv (the calls), S.cnvs.bed (chrom, start, end, CN: the
+process_cnvs input), S.cov.bed (normalized coverage), S.raw.cov.bed (coverage before normalization); and cohort.cov.bed
+(mean normalized coverage of all the samples).
 """
 
 import argparse
@@ -64,40 +63,65 @@ def call_cohort_cnvs(  # noqa: PLR0913
     threads: int = 4,
 ) -> pd.DataFrame:
     """
-    Call the CNVs of one sample against the cohort (bedgraph and sample_name given; bedgraph can be a list of
-    bedGraphs of the sample, their means are summed) or of every sample of the cohort (bedgraph None); returns the
-    calls of the called samples (also written, see the module doc).
+    Call the CNVs of one sample against the cohort, or of every sample of the cohort.
+
+    Parameters
+    ----------
+    cohort_path : str
+        cohort parquet (build_cohort_counts)
+    ploidy_file : str | None
+        chrX ploidy of the cohort samples (and then of the sample), one per line; None: estimated from chrX
+    out_dir : str
+        output directory (see the module doc)
+    bedgraph : str | list[str] | None
+        per-base depth bedGraph(s) of the sample (several: their bin means are summed); None: cohort mode
+    sample_name : str | None
+        name of the sample (with bedgraph)
+    window_length : int
+        bin length of the calling, a multiple of the cohort's
+    chrx_name, chry_name : str
+        sex chromosome names in the cohort
+    params : CohortCnvParams | None
+        model parameters; None: CohortCnvParams.mod_cnv()
+    threads : int
+        threads of the bedGraph parsing and of the segmentation
+
+    Returns
+    -------
+    pd.DataFrame
+        the calls of the called samples
     """
     if (bedgraph is None) != (sample_name is None):
         raise ValueError("give both the bedgraph and the sample name of the sample, or neither (cohort mode)")
     p = params or CohortCnvParams.mod_cnv()
     t0 = time.time()
-    cohort = rebin(read_cohort_parquet(cohort_path), window_length)
+    cohort = read_cohort_parquet(cohort_path)
     samples = sample_columns(cohort)
     logger.info(f"cohort {cohort_path}: {len(cohort)} bins, {len(samples)} samples ({time.time() - t0:.0f}s)")
-    bins = cohort[["chrom", "start", "end"]]
-    x = cohort[samples].to_numpy(dtype=np.float64)
-    del cohort
     if bedgraph is not None:
         if sample_name in samples:
             raise ValueError(f"sample {sample_name} is already in the cohort {cohort_path}")
-        raw = np.zeros(len(bins))
+        raw = np.zeros(len(cohort))
         for path in [bedgraph] if isinstance(bedgraph, str) else bedgraph:
-            raw += bedgraph_bin_means(path, bins, threads)
+            raw += bedgraph_bin_means(path, cohort[["chrom", "start", "end"]], threads)
             logger.info(f"{path}: mean depth of the bins ({time.time() - t0:.0f}s)")
-        x = np.column_stack([x, raw])
+        cohort[sample_name] = raw  # on the cohort's bins, so that the sample is rebinned as the cohort samples
         names = [*samples, sample_name]
         called = [len(samples)]
     else:
         names = samples
         called = list(range(len(samples)))
+    cohort = rebin(cohort, window_length)
+    bins = cohort[["chrom", "start", "end"]]
+    x = cohort[names].to_numpy(dtype=np.float64)
+    del cohort
     x_norm = normalize_genomewide(
         x, bins["chrom"].to_numpy(), read_ploidy(ploidy_file) if ploidy_file else None, chrx_name, chry_name
     )
     logger.info(f"normalized ({time.time() - t0:.0f}s)")
     os.makedirs(out_dir, exist_ok=True)
     out = os.path.join
-    with ThreadPoolExecutor(1) as writer:  # the coverage BEDs are written while the model runs (it releases the GIL)
+    with ThreadPoolExecutor(1) as writer:  # the coverage BEDs are written in a thread while the model runs
         prefixes = writer.submit(bed_prefixes, bins).result
         written = [
             writer.submit(lambda: write_cov_bed(bins, x_norm.mean(axis=1), out(out_dir, "cohort.cov.bed"), prefixes()))
@@ -170,8 +194,6 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
 
 def run(argv: list[str]):
     a = parse_args(argv[1:])
-    if (a.bedgraph is None) != (a.sample_name is None):
-        raise SystemExit("call_cohort_cnvs: give --bedgraph with --sample-name, or neither (cohort mode)")
     threads = a.threads if a.threads > 0 else (os.cpu_count() or 1)
     numba.set_num_threads(min(threads, numba.config.NUMBA_NUM_THREADS))
     params = CohortCnvParams.mod_cnv(a.min_width) if a.mod_cnv else CohortCnvParams(min_width=a.min_width)

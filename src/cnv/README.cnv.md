@@ -101,7 +101,15 @@ A cohort is rebinned to larger bins (a multiple of its bin length, counts summed
 #### Differences from the R cn.mops scripts
 - In cohort mode, chrY of female samples: the calls can differ from R's. Their chrY bins are nearly all 0, so the
   segmentation threshold is 0 and differences at the 15th digit of the normalized counts (R computes them with BLAS,
-  which differs between machines) move the breakpoints. All other calls are the same as R's.
+  which differs between machines) move the breakpoints.
+- chrX / chrY: R's normalization applied the index of the empty autosome bins (every sample < 1 read) to the whole
+  genome, recycled, so it also zeroed the sex chromosome bins at the same positions, e.g. chrX:125-143 Mb (the
+  position of the chr1 centromere). call_cohort_cnvs only zeroes the autosome bins, so it can call there. On HG002
+  613168 this adds 101 chrX calls (95 of them in that region) and removes 2.
+- With `--window-length` larger than the cohort's bins, the sample is averaged on the cohort's bins and then summed
+  into the larger bins, like the cohort samples (R averaged it over the larger bins directly).
+
+All other calls are the same as R's.
 
 #### `add_cipos_to_vcf`
 Add CIPOS (± half the window size) to the calls of a cn.mops VCF.

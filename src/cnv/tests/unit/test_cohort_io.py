@@ -12,13 +12,11 @@ import pytest
 from ugbio_cnv import cohort_io
 from ugbio_cnv.cohort_cnv_model import _exp
 from ugbio_cnv.cohort_io import (
-    _format_score,
     bedgraph_bin_means,
     genome_bins,
     read_cohort_parquet,
     write_cohort_parquet,
 )
-from ugbio_cnv.cohort_normalize import _median_is_zero
 
 RESOURCES = Path(__file__).parent.parent / "resources" / "cohort_cnv"
 
@@ -197,18 +195,6 @@ def test_genome_bins(tmp_path):
         genome_bins(str(fai), 1000, ["chr1", "chrX"])
 
 
-def test_format_score():
-    assert _format_score(np.array([55.0, 0.1, -0.0, np.nan, 1 / 3, 1e15, 2.5e-7])) == [
-        "55",
-        "0.1",
-        "0",
-        "NA",
-        "0.333333333333333",
-        "1e+15",
-        "2.5e-07",
-    ]
-
-
 def test_exp_within_two_ulp():
     rng = np.random.default_rng(3)
     a = np.concatenate([rng.uniform(-700, 700, 200000), rng.uniform(-2, 2, 200000), [0.0, -700.0, 700.0]])
@@ -217,10 +203,3 @@ def test_exp_within_two_ulp():
     ref = np.array([math.exp(v) for v in a])
     assert (np.abs(ours - ref) / np.spacing(ref)).max() <= 2
     assert _exp(-800.0) == _exp(-700.0)  # clamped: the E-step floors those terms anyway
-
-
-def test_median_is_zero():
-    rng = np.random.default_rng(5)
-    for _ in range(200):
-        v = rng.choice([0.0, 0.0, 1.0, 2.5, np.nan], size=int(rng.integers(1, 30)))
-        assert _median_is_zero(v) == bool(np.nanmedian(v) == 0) if (~np.isnan(v)).any() else not _median_is_zero(v)

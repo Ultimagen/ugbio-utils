@@ -1,6 +1,6 @@
 """
 Build a cohort of read counts for the cohort CNV caller (call_cohort_cnvs) from the per-base depth bedGraphs of its
-samples (replaces convert_bedGraph_to_Granges.R and create_reads_count_cohort_matrix.R).
+samples.
 
 build_cohort_counts: the genome (fasta index, --chromosomes) tiled with --window-length bins, then for every sample
 the mean of its bedGraph values over each bin (as bedtools map -c 4 -o mean prints it, bins without records: 0;
@@ -30,7 +30,31 @@ def build_cohort_counts(  # noqa: PLR0913
     chromosomes: list[str] | None = None,
     threads: int = 4,
 ) -> pd.DataFrame:
-    """Mean depth of every sample in every bin, written to output (parquet); returns the table (1-based start)."""
+    """
+    Mean depth of every sample in every bin, written to output as a cohort parquet.
+
+    Parameters
+    ----------
+    bedgraphs : list[str]
+        per-base depth bedGraph of every sample (.gz ok)
+    sample_names : list[str]
+        sample names, in the order of the bedGraphs
+    fasta_index : str
+        reference .fai (chromosome lengths)
+    output : str
+        output parquet
+    window_length : int
+        bin length
+    chromosomes : list[str] | None
+        chromosomes of the bins, in this order; None: all the chromosomes of the fasta index
+    threads : int
+        threads of the bedGraph parsing
+
+    Returns
+    -------
+    pd.DataFrame
+        the cohort (chrom, start 1-based, end, one column per sample)
+    """
     if len(bedgraphs) != len(sample_names):
         raise ValueError(f"{len(bedgraphs)} bedGraphs for {len(sample_names)} sample names")
     if len(set(sample_names)) != len(sample_names):

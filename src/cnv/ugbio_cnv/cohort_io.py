@@ -1,10 +1,10 @@
 """
-Reading and writing the files of the cohort CNV caller (the formats of the R cn.mops scripts it replaces).
+Reading and writing the files of the cohort CNV caller.
 
 - read_cohort_parquet / write_cohort_parquet: the cohort of read counts of the genome (bins x samples)
 - genome_bins: the bins of a cohort (the genome tiled with fixed-length windows)
-- write_cov_bed: a coverage BED as rtracklayer::export.bed writes it (chrom, start, end, name, score, strand)
-- write_cnvs_csv: the CNV calls in the layout of cn.mops cnvs() written by write.csv (the input of process_cnvs)
+- write_cov_bed: a coverage BED (chrom, start, end, name, score, strand)
+- write_cnvs_csv: the CNV calls as a CSV
 - bedgraph_bin_means: mean of the bedGraph values over each bin, as bedtools map -c 4 -o mean prints it
 """
 
@@ -19,7 +19,7 @@ import pyarrow.compute as pc
 import pyarrow.parquet as pq
 
 BIN_COLUMNS = ["chrom", "start", "end"]
-COHORT_COMPRESSION_LEVEL = 9  # zstd: smaller than the R RDS, reads in about a second
+COHORT_COMPRESSION_LEVEL = 9  # zstd
 CNVS_CSV_COLUMNS = ["seqnames", "start", "end", "width", "strand", "sampleName", "median", "mean", "CN"]
 
 
@@ -30,7 +30,7 @@ def read_cohort_parquet(path: str) -> pd.DataFrame:
     Returns
     -------
     pd.DataFrame
-        chrom, start (1-based, as the R GRanges had it), end, then one float64 column per sample, in file order
+        chrom, start (1-based), end, then one float64 column per sample, in file order
     """
     table = pq.read_table(path)
     names = table.column_names
@@ -72,7 +72,7 @@ def write_cohort_parquet(cohort: pd.DataFrame, path: str) -> None:
 def genome_bins(fasta_index: str, window_length: int, chromosomes: list[str] | None = None) -> pd.DataFrame:
     """
     The bins of a cohort: each chromosome tiled with window_length bins from its start, the last one cut at the
-    chromosome end (as cn.mops getReadCountsFromBAM makes them); chrom, start (1-based), end.
+    chromosome end; chrom, start (1-based), end.
     """
     fai = pd.read_csv(fasta_index, sep="\t", header=None, usecols=[0, 1], names=["chrom", "length"], dtype={0: str})
     if chromosomes is not None:
@@ -94,12 +94,6 @@ def sample_columns(df: pd.DataFrame) -> list[str]:
     return [c for c in df.columns if c not in BIN_COLUMNS]
 
 
-def _format_score(values: np.ndarray) -> list[str]:
-    """Numbers as R's as.character / format with 15 significant digits (rtracklayer and write.csv), NaN as NA."""
-    values = np.asarray(values, dtype=np.float64) + 0.0  # -0.0 -> 0
-    return ["NA" if np.isnan(v) else "%.15g" % v for v in values]  # noqa: UP031
-
-
 def bed_prefixes(bins: pd.DataFrame) -> list[str]:
     """The 'chrom, start (0-based), end, name' part of the coverage BED lines of the bins (shared by all the BEDs)."""
     chrom = bins["chrom"].to_numpy().astype(str).tolist()
@@ -110,11 +104,12 @@ def bed_prefixes(bins: pd.DataFrame) -> list[str]:
 
 def write_cov_bed(bins: pd.DataFrame, score: np.ndarray, path: str, prefixes: list[str] | None = None) -> None:
     """
-    Write a coverage BED as rtracklayer::export.bed of a GRanges with a score column (name and strand '.');
+    Write a coverage BED: chrom, start (0-based), end, name '.', score, strand '.'.
+
     prefixes: bed_prefixes(bins), when several BEDs of the same bins are written.
     """
     prefixes = bed_prefixes(bins) if prefixes is None else prefixes
-    score_s = _format_score(np.asarray(score, dtype=np.float64))
+    score_s = np.asarray(score, dtype=np.float64).tolist()
     if len(score_s) != len(prefixes):
         raise ValueError(f"{len(score_s)} values for {len(prefixes)} bins")
     with open(path, "w") as f:
@@ -122,7 +117,7 @@ def write_cov_bed(bins: pd.DataFrame, score: np.ndarray, path: str, prefixes: li
 
 
 def write_cnvs_csv(cnvs: pd.DataFrame, path: str) -> None:
-    """Write CNV calls (chrom, start, end, sampleName, median, mean, CN; 1-based start) as cnvs() by write.csv."""
+    """Write CNV calls (chrom, start, end, sampleName, median, mean, CN; 1-based start) as a CSV."""
     out = pd.DataFrame(
         {
             "seqnames": cnvs["chrom"].to_numpy(),
@@ -131,8 +126,8 @@ def write_cnvs_csv(cnvs: pd.DataFrame, path: str) -> None:
             "width": (cnvs["end"] - cnvs["start"] + 1).to_numpy(),
             "strand": "*",
             "sampleName": cnvs["sampleName"].to_numpy(),
-            "median": _format_score(cnvs["median"].to_numpy(dtype=np.float64)),
-            "mean": _format_score(cnvs["mean"].to_numpy(dtype=np.float64)),
+            "median": cnvs["median"].to_numpy(dtype=np.float64),
+            "mean": cnvs["mean"].to_numpy(dtype=np.float64),
             "CN": cnvs["CN"].to_numpy(),
         },
         columns=CNVS_CSV_COLUMNS,
