@@ -218,6 +218,22 @@ class TestIntervalCounters:
             assert count_str_loci_in_interval_list(regions, fa, min_unit=2, max_unit=6, min_copies=2) == 1
         assert list(_iter_intervals(str(messy))) == [("chr1", 1, 18)]
 
+    def test_region_format_rule_matches_featuremap(self, tiny_ref, tmp_path):
+        """BED vs interval_list is decided like featuremap's _load_count_regions (not by a .bed suffix only)."""
+        import gzip
+
+        _fa, il, n = tiny_ref
+        headerless_other = tmp_path / "r.regions"  # no @ header, not .interval_list -> BED (0-based)
+        headerless_other.write_text("chr1\t0\t18\n")
+        assert list(_iter_intervals(str(headerless_other))) == [("chr1", 1, 18)]
+        il_gz = tmp_path / "r.interval_list.gz"  # headerless but named interval_list -> 1-based closed
+        with gzip.open(il_gz, "wt") as fh:
+            fh.write("chr1\t1\t18\t+\ta\n")
+        assert list(_iter_intervals(str(il_gz))) == [("chr1", 1, 18)]
+        header_txt = tmp_path / "r.txt"  # @ header -> interval_list whatever the suffix
+        header_txt.write_text("@HD\tVN:1.0\nchr1\t1\t18\t+\ta\n")
+        assert _count_bases_in_interval_list(str(header_txt)) == n == _count_bases_in_interval_list(il)
+
     def test_sparse_class_falls_back(self):
         mqual, label = _synth(n=8000)
         # object dtype: a fixed-width "<U3" array (from "snv") would truncate "non_hmer_indel" to "non", so the

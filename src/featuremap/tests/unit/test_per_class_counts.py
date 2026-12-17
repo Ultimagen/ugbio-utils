@@ -113,3 +113,26 @@ def test_counts_regions_covering_everything_match_unrestricted(tmp_path):
     assert _write_per_class_counts([p], str(tmp_path / "c.json"), regions) == _write_per_class_counts(
         [p], str(tmp_path / "u.json")
     )
+
+
+def test_counts_regions_format_rule_matches_srsnv(tmp_path):
+    """Headerless file with a non-BED suffix is BED; headerless ``.interval_list.gz`` is interval_list.
+
+    Same rule as srsnv_training._iter_intervals (the opportunity denominators over the same regions).
+    """
+    import gzip
+
+    p = _located_part(tmp_path / "p.parquet")
+    other = tmp_path / "r.regions"
+    other.write_text("chr1\t99\t100\nchr1\t299\t301\n")  # BED: 1-based 100 and 300..301
+    bed = tmp_path / "r.bed"
+    bed.write_text(other.read_text())
+    assert _write_per_class_counts([p], str(tmp_path / "c3.json"), str(other)) == _write_per_class_counts(
+        [p], str(tmp_path / "c4.json"), str(bed)
+    )
+    il_gz = tmp_path / "r.interval_list.gz"
+    with gzip.open(il_gz, "wt") as fh:
+        fh.write("chr1\t100\t100\t+\ta\nchr1\t300\t301\t+\tb\n")  # headerless, 1-based closed
+    assert _write_per_class_counts([p], str(tmp_path / "c5.json"), str(il_gz)) == _write_per_class_counts(
+        [p], str(tmp_path / "c6.json"), str(bed)
+    )

@@ -1408,11 +1408,13 @@ def _stratified_downsample_by_variant_type(
 def _load_count_regions(path: str) -> dict[str, tuple[np.ndarray, np.ndarray]]:
     """Per-contig sorted, merged 1-based closed intervals ``(starts, ends)`` from a Picard interval_list or BED.
 
-    interval_list (``.interval_list`` or ``@``-header lines): 1-based closed ``contig start end ...``.
-    BED (optionally ``.gz``): 0-based half-open, converted to 1-based closed. Overlapping/adjacent intervals merge.
+    interval_list (name ends in ``.interval_list`` / ``.interval_list.gz``, or ``@``-header lines): 1-based closed
+    ``contig start end ...``. Anything else is BED (0-based half-open), converted to 1-based closed. Optional ``.gz``.
+    Overlapping/adjacent intervals merge. The same format rule and merge are used by the srsnv opportunity counters
+    (``srsnv_training._iter_intervals``), so numerators and denominators cover identical bases.
     """
     opener = gzip.open if str(path).endswith(".gz") else open
-    is_interval_list = str(path).endswith(".interval_list")
+    is_interval_list = str(path).endswith((".interval_list", ".interval_list.gz"))
     raw: dict[str, list[tuple[int, int]]] = {}
     with opener(path, "rt") as fh:
         for line in fh:

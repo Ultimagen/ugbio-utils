@@ -158,17 +158,32 @@ def _iter_intervals(path: str):
         yield chrom, cur_start, cur_end
 
 
-def _iter_raw_intervals(path: str):
-    """Yield ``(chrom, start, end)`` (1-based closed) for each interval line of an interval_list/.bed file.
+def _is_interval_list_file(path: str, opener) -> bool:
+    """True for a Picard interval_list: ``.interval_list[.gz]`` name or an ``@`` header (header precedes records)."""
+    if path.endswith((".interval_list", ".interval_list.gz")):
+        return True
+    with opener(path, mode="rt", encoding="utf-8") as fh:
+        for line in fh:
+            if line.startswith("@"):
+                return True
+            if line.strip() and not line.startswith(("#", "track", "browser")):
+                return False
+    return False
 
-    Accepts Picard ``.interval_list`` (1-based closed, header lines start with ``@``) and BED
-    (0-based half-open); BED is normalized to 1-based closed (start+1).
+
+def _iter_raw_intervals(path: str):
+    """Yield ``(chrom, start, end)`` (1-based closed) for each interval line of an interval_list or BED file.
+
+    Format rule (identical to ``featuremap_to_dataframe._load_count_regions``, which counts the FP numerators over
+    the same regions): Picard interval_list (1-based closed) when the name ends in ``.interval_list`` /
+    ``.interval_list.gz`` or the file has an ``@`` header line; otherwise BED (0-based half-open), normalized to
+    1-based closed (start+1). Optional ``.gz``.
     """
     if not os.path.exists(path):
         raise FileNotFoundError(f"File not found: {path}")
     number_of_fields = 3
-    is_bed = path.endswith((".bed", ".bed.gz"))
     opener = gzip.open if path.endswith(".gz") else open
+    is_bed = not _is_interval_list_file(path, opener)
     with opener(path, mode="rt", encoding="utf-8") as fh:
         for line in fh:
             if line.startswith(("@", "#", "track", "browser")) or not line.strip():
