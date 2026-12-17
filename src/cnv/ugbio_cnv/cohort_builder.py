@@ -1,19 +1,19 @@
 """
-Build a cohort of read counts for the cohort CNV caller (call_cohort_cnvs) from the per-base depth bedGraphs of its
-samples.
+Build the cohort for the cohort CNV caller (call_cohort_cnvs) from the per-base depth bedGraphs of its samples.
 
-build_cohort_counts: the genome (fasta index, --chromosomes) tiled with --window-length bins, then for every sample
-the mean of its bedGraph values over each bin (as bedtools map -c 4 -o mean prints it, bins without records: 0;
-depth-0 records skipped, so mosdepth's per-base output can be given),
-written as a cohort parquet (chrom, start 0-based, end, one column per sample).
+build_cohort_counts:
+1. tiles the chromosomes (--chromosomes, lengths from the fasta index) into --window-length bins (bedtools makewindows);
+2. per sample, averages its bedGraph depth over each bin (bedtools map -o mean; depth-0 records are skipped, so
+   mosdepth's per-base output can be given; a bin without records gets 0). The samples run in parallel;
+3. writes the cohort parquet: chrom, start (0-based), end, one column per sample.
 """
 
 import argparse
 import os
 import sys
 import time
+from concurrent.futures import ThreadPoolExecutor
 
-import numba
 import pandas as pd
 from ugbio_cnv.cohort_io import bedgraph_bin_means, genome_bins, write_cohort_parquet
 from ugbio_core.logger import logger
@@ -48,12 +48,12 @@ def build_cohort_counts(  # noqa: PLR0913
     chromosomes : list[str] | None
         chromosomes of the bins, in this order; None: all the chromosomes of the fasta index
     threads : int
-        threads of the bedGraph parsing
+        threads: about two per sample processed at a time
 
     Returns
     -------
     pd.DataFrame
-        the cohort (chrom, start 1-based, end, one column per sample)
+        the cohort: one column per sample, indexed by chrom, start (1-based), end
     """
     if len(bedgraphs) != len(sample_names):
         raise ValueError(f"{len(bedgraphs)} bedGraphs for {len(sample_names)} sample names")
@@ -61,11 +61,16 @@ def build_cohort_counts(  # noqa: PLR0913
         raise ValueError("duplicated sample names")
     t0 = time.time()
     bins = genome_bins(fasta_index, window_length, chromosomes)
-    columns = {}
-    for name, bedgraph in zip(sample_names, bedgraphs, strict=True):
-        columns[name] = bedgraph_bin_means(bedgraph, bins, threads)
+
+    def sample_means(name: str, bedgraph: str):
+        means = bedgraph_bin_means(bedgraph, bins, threads=1)
         logger.info(f"{name}: {bedgraph} ({time.time() - t0:.0f}s)")
-    cohort = pd.concat([bins, pd.DataFrame(columns)], axis=1)
+        return means
+
+    # one bedtools map pipe per sample (bgzip, grep and bedtools: about two cores)
+    with ThreadPoolExecutor(max(1, threads // 2)) as pool:
+        columns = dict(zip(sample_names, pool.map(sample_means, sample_names, bedgraphs), strict=True))
+    cohort = pd.DataFrame(columns, index=pd.MultiIndex.from_frame(bins))
     write_cohort_parquet(cohort, output)
     logger.info(f"{output}: {len(bins)} bins, {len(sample_names)} samples ({time.time() - t0:.0f}s)")
     return cohort
@@ -93,14 +98,15 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
     parser.add_argument(
         "--chromosomes", nargs="+", default=DEFAULT_CHROMOSOMES, help="Chromosomes of the bins, default chr1-22, X, Y"
     )
-    parser.add_argument("--threads", type=int, default=0, help="Threads (decompression, parsing), default all cores")
+    parser.add_argument(
+        "--threads", type=int, default=0, help="Threads (about two per sample processed at a time), default all cores"
+    )
     return parser.parse_args(argv)
 
 
 def run(argv: list[str]):
     a = parse_args(argv[1:])
     threads = a.threads if a.threads > 0 else (os.cpu_count() or 1)
-    numba.set_num_threads(min(threads, numba.config.NUMBA_NUM_THREADS))
     build_cohort_counts(
         a.bedgraphs or _read_list(a.bedgraphs_list),
         a.sample_names or _read_list(a.sample_names_list),

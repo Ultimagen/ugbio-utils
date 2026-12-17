@@ -18,7 +18,7 @@ from ugbio_cnv.cohort_cnv_model import (
     neg_log_t_sf,
     segment,
 )
-from ugbio_cnv.cohort_io import read_cohort_parquet, sample_columns
+from ugbio_cnv.cohort_io import bin_table, read_cohort_parquet
 
 RESOURCES = Path(__file__).parent.parent / "resources" / "cohort_cnv"
 
@@ -27,7 +27,11 @@ RESOURCES = Path(__file__).parent.parent / "resources" / "cohort_cnv"
 def norm():
     """Normalized cohort + TEST sample of the R path (normalize_reads_count.R output)."""
     table = pd.read_csv(RESOURCES / "expected_norm.csv.gz")
-    return table.rename(columns={"seqnames": "chrom"}).drop(columns=["width", "strand"])
+    return (
+        table.rename(columns={"seqnames": "chrom"})
+        .drop(columns=["width", "strand"])
+        .set_index(["chrom", "start", "end"])
+    )
 
 
 # R: cn.mops:::.cn.mopsC(x, minReadCount=5)$sini / $expectedCN, default and mod_cnv classes
@@ -109,8 +113,8 @@ def test_em_returns_requested_samples():
 @pytest.mark.parametrize("mode", ["mod", "nomod"])
 def test_sini_matches_r(norm, mode):
     p = CohortCnvParams.mod_cnv() if mode == "mod" else CohortCnvParams()
-    samples = sample_columns(norm)
-    sini, _ = em_bins(norm[samples].to_numpy(), p, [samples.index("TEST")])
+    samples = norm.columns.tolist()
+    sini, _ = em_bins(norm.to_numpy(), p, [samples.index("TEST")])
     expected = pd.read_csv(RESOURCES / f"expected_TEST.{mode}.sini.csv.gz")["sini"].to_numpy()
     np.testing.assert_allclose(sini[:, 0], expected, rtol=1e-9, atol=1e-12)
 
@@ -187,9 +191,9 @@ def test_integer_cn_moves_cn2_calls():
 def test_calls_match_r_cohort():
     """All samples of the R cn.mops test cohort (its cohort_reads_count.rds as parquet; cn.mops -minWidth 2, no mod)."""
     cohort = read_cohort_parquet(str(RESOURCES / "cnmops_r_cohort.parquet"))  # the R cn.mops test cohort
-    samples = sample_columns(cohort)
-    x = cohort[samples].to_numpy()
-    bins = cohort[["chrom", "start", "end"]]
+    samples = cohort.columns.tolist()
+    x = cohort.to_numpy()
+    bins = bin_table(cohort)
     p = CohortCnvParams(min_width=2)
     sini, _ = em_bins(x, p)
     rows = []

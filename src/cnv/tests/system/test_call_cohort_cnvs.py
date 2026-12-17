@@ -11,13 +11,13 @@ import pandas as pd
 import pysam
 import pytest
 from ugbio_cnv import cohort_builder, cohort_cnv_caller, process_cnvs
-from ugbio_cnv.cohort_io import read_cohort_parquet, write_cohort_parquet
+from ugbio_cnv.cohort_io import bin_table, read_cohort_parquet, write_cohort_parquet
 
 RESOURCES = Path(__file__).parent.parent / "resources" / "cohort_cnv"
 
 
-def run_call_cohort_cnvs(out_dir, *, mod: bool) -> None:
-    cohort_cnv_caller.run(
+def run_call_cohort_cnvs(out_dir, *, mod: bool) -> pd.DataFrame:
+    return cohort_cnv_caller.run(
         [
             "call_cohort_cnvs",
             "--bedgraph",
@@ -47,11 +47,16 @@ def recycled_bins() -> np.ndarray:
     """
     cohort = read_cohort_parquet(str(RESOURCES / "cohort.parquet"))
     sample = pd.read_csv(RESOURCES / "expected_sample.win.bedGraph", sep="\t", header=None)
-    x = np.column_stack([cohort.iloc[:, 3:].to_numpy(), sample[3].to_numpy()])
-    chrom = cohort["chrom"].to_numpy()
+    x = np.column_stack([cohort.to_numpy(), sample[3].to_numpy()])
+    chrom = bin_table(cohort)["chrom"].to_numpy()
     auto = ~np.isin(chrom, ["chrX", "chrY"])
     low = (x[auto] < 1).all(axis=1)
     return ~auto & low[np.arange(len(chrom)) % auto.sum()]
+
+
+def as_r_calls(calls: pd.DataFrame) -> pd.DataFrame:
+    """The calls with the columns of the R cn.mops calls CSVs (the goldens)."""
+    return calls.rename(columns={"chrom": "seqnames"}).assign(width=calls["end"] - calls["start"] + 1, strand="*")
 
 
 def autosomes(calls: pd.DataFrame) -> pd.DataFrame:
@@ -69,8 +74,7 @@ def assert_cov_bed_matches_r(ours: pd.DataFrame, expected: pd.DataFrame) -> None
 @pytest.mark.parametrize("mode", ["mod", "nomod"])
 def test_call_cohort_cnvs_matches_r(tmp_path, mode):
     prefix = str(tmp_path / "TEST")
-    run_call_cohort_cnvs(tmp_path, mod=mode == "mod")
-    ours = autosomes(pd.read_csv(f"{prefix}.cnvs.csv"))
+    ours = autosomes(as_r_calls(run_call_cohort_cnvs(tmp_path, mod=mode == "mod")))
     expected = autosomes(pd.read_csv(RESOURCES / f"expected_TEST.{mode}.cnvs.csv"))
     assert len(ours) > 5  # noqa: PLR2004
     cols = ["seqnames", "start", "end", "width", "strand", "sampleName", "CN"]
@@ -152,9 +156,10 @@ def build_merged_cohort(tmp_path) -> str:
     )
     built = read_cohort_parquet(sample)
     expected = read_bed(RESOURCES / "expected_sample.win.bedGraph")  # bedtools map + convert_bedGraph_to_Granges.R
-    assert built["chrom"].tolist() == expected[0].tolist()
-    assert (built["start"] - 1).tolist() == expected[1].tolist()
-    assert built["end"].tolist() == expected[2].tolist()
+    bins = bin_table(built)
+    assert bins["chrom"].tolist() == expected[0].tolist()
+    assert (bins["start"] - 1).tolist() == expected[1].tolist()
+    assert bins["end"].tolist() == expected[2].tolist()
     np.testing.assert_array_equal(built["TEST"], expected[3])
     cohort = read_cohort_parquet(str(RESOURCES / "cohort.parquet"))
     path = str(tmp_path / "merged.parquet")
@@ -168,7 +173,7 @@ def test_cohort_mode_matches_r(tmp_path, mode, width):
     """Cohort mode (no --bedgraph): the calls of every sample, as cn.mops on the merged cohort in R (-minWidth)."""
     cohort = build_merged_cohort(tmp_path)
     out = tmp_path / "out"
-    cohort_cnv_caller.run(
+    calls = cohort_cnv_caller.run(
         [
             "call_cohort_cnvs",
             "--cohort",
@@ -183,9 +188,7 @@ def test_cohort_mode_matches_r(tmp_path, mode, width):
         ]
     )
     expected = pd.read_csv(RESOURCES / f"expected_cohort.{mode}{'' if width == 2 else f'.w{width}'}.cnvs.csv")
-    names = [f"S{k:02d}" for k in range(20)] + ["TEST"]
-    per_sample = [pd.read_csv(out / f"{n}.cnvs.csv") for n in names]
-    ours = pd.concat([c for c in per_sample if len(c)], ignore_index=True)  # samples with no calls: empty CSVs
+    ours = as_r_calls(calls)
     key = ["sampleName", "seqnames", "start"]
     ours = autosomes(ours).sort_values(key, ignore_index=True)
     expected = autosomes(expected).sort_values(key, ignore_index=True)
@@ -223,6 +226,32 @@ def test_build_cohort_counts_checks_names(tmp_path):
         cohort_builder.build_cohort_counts([bg, bg], ["A", "A"], str(RESOURCES / "ref.fa.fai"), str(tmp_path / "c.pq"))
     with pytest.raises(ValueError, match="sample names"):
         cohort_builder.build_cohort_counts([bg], ["A", "B"], str(RESOURCES / "ref.fa.fai"), str(tmp_path / "c.pq"))
+
+
+def test_build_cohort_counts_list_files_two_samples(tmp_path):
+    """Two samples from list files, in parallel: each column is that sample's bin means, in the order of the lists."""
+    bg_a = str(RESOURCES / "sample.bedGraph.gz")
+    bg_b = tmp_path / "chr1_only.bedGraph"  # a different sample: the test sample's chr1 records only
+    records = pd.read_csv(bg_a, sep="\t", header=None)
+    records[records[0] == "chr1"].to_csv(bg_b, sep="\t", header=False, index=False)
+    (tmp_path / "bedgraphs.txt").write_text(f"{bg_b}\n{bg_a}\n\n")  # blank lines ignored
+    (tmp_path / "names.txt").write_text("B\nA\n")
+    fai = str(RESOURCES / "ref.fa.fai")
+    cohort_builder.run(
+        ["build_cohort_counts", "--bedgraphs-list", str(tmp_path / "bedgraphs.txt")]
+        + ["--sample-names-list", str(tmp_path / "names.txt"), "--fasta-index", fai, "--threads", "4"]
+        + ["--chromosomes", "chr1", "chr2", "chrX", "chrY", "--output", str(tmp_path / "cohort.parquet")]
+    )
+    cohort = read_cohort_parquet(str(tmp_path / "cohort.parquet"))
+    one = cohort_builder.build_cohort_counts(
+        [bg_a], ["A"], fai, str(tmp_path / "a.parquet"), chromosomes=["chr1", "chr2", "chrX", "chrY"]
+    )
+    assert cohort.columns.tolist() == ["B", "A"]
+    pd.testing.assert_series_equal(cohort["A"], one["A"])
+    on_chr1 = bin_table(cohort)["chrom"].eq("chr1").to_numpy()
+    np.testing.assert_array_equal(cohort["B"].to_numpy()[on_chr1], one["A"].to_numpy()[on_chr1])
+    assert (cohort["B"].to_numpy()[~on_chr1] == 0).all()
+    assert (cohort["A"].to_numpy()[~on_chr1] > 0).any()
 
 
 def test_call_cohort_cnvs_bedgraphs_summed(tmp_path):

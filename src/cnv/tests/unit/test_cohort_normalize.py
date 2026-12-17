@@ -9,8 +9,8 @@ from pathlib import Path
 import numpy as np
 import pandas as pd
 import pytest
-from ugbio_cnv.cohort_io import read_cohort_parquet, sample_columns
-from ugbio_cnv.cohort_normalize import estimate_chrx_ploidy, kde_mode, normalize_genomewide, rebin
+from ugbio_cnv.cohort_io import bin_table, read_cohort_parquet
+from ugbio_cnv.cohort_normalize import bw_nrd0, estimate_chrx_ploidy, kde_mode, normalize_genomewide, rebin
 
 RESOURCES = Path(__file__).parent.parent / "resources" / "cohort_cnv"
 
@@ -22,18 +22,32 @@ def test_kde_mode_matches_r():
     assert kde_mode(v, q) == pytest.approx(0.94298769903168356, rel=1e-14)
 
 
+@pytest.mark.parametrize(
+    "x, lo",
+    [
+        ([1.0, 1, 1, 1, 5], np.std([1.0, 1, 1, 1, 5], ddof=1)),  # IQR 0: the sd
+        ([2.0, 2, 2], 2.0),  # constant: |x[0]|
+        ([0.0, 0, 0], 1.0),  # all 0: 1
+    ],
+)
+def test_bw_nrd0_fallbacks(x, lo):
+    """As R bw.nrd0: a positive bandwidth also when the IQR or the sd is 0, so the KDE has a mode."""
+    assert bw_nrd0(np.array(x)) == pytest.approx(0.9 * lo * len(x) ** (-0.2), rel=1e-15)
+    assert np.isfinite(kde_mode(np.array(x), max(x) + 1))
+
+
 def test_normalize_matches_r():
     cohort = read_cohort_parquet(str(RESOURCES / "cohort.parquet"))
     sample = pd.read_csv(RESOURCES / "expected_sample.win.bedGraph", sep="\t", header=None)
-    x = np.column_stack([cohort[sample_columns(cohort)].to_numpy(), sample[3].to_numpy()])
+    x = np.column_stack([cohort.to_numpy(), sample[3].to_numpy()])
     ploidy = np.loadtxt(RESOURCES / "cohort_plus_sample.ploidy")
-    ours = normalize_genomewide(x, cohort["chrom"].to_numpy(), ploidy)
+    chrom = bin_table(cohort)["chrom"].to_numpy()
+    ours = normalize_genomewide(x, chrom, ploidy)
     expected = pd.read_csv(RESOURCES / "expected_norm.csv.gz")
-    expected = expected[[*sample_columns(cohort), "TEST"]].to_numpy()
+    expected = expected[[*cohort.columns, "TEST"]].to_numpy()
     # R applies the autosome index of the low-count bins (every sample < 1) to the whole genome, recycled: it also
     # zeroes the chrX / chrY bins at the same positions (e.g. chrY 200-229, as chr1 1200-1229); ours only zeroes the
     # autosome bins, and is the same as R everywhere else
-    chrom = cohort["chrom"].to_numpy()
     auto = ~np.isin(chrom, ["chrX", "chrY"])
     low = (x[auto] < 1).all(axis=1)
     recycled = ~auto & low[np.arange(len(chrom)) % auto.sum()]
@@ -58,8 +72,8 @@ def test_normalize_one_ploidy_is_no_sex_correction():
 
 def test_normalize_estimates_ploidy_without_ploidy_file():
     cohort = read_cohort_parquet(RESOURCES / "cohort.parquet")
-    x = cohort[sample_columns(cohort)].to_numpy()
-    chrom = cohort["chrom"].to_numpy()
+    x = cohort.to_numpy()
+    chrom = bin_table(cohort)["chrom"].to_numpy()
     ploidy = np.loadtxt(RESOURCES / "cohort_plus_sample.ploidy")[: x.shape[1]]  # the cohort samples, without TEST
     y = normalize_genomewide(x, chrom, None)
     np.testing.assert_array_equal(y, normalize_genomewide(x, chrom, ploidy))
@@ -80,10 +94,10 @@ def test_rebin():
             "end": [1000, 2000, 3000, 4000, 4500, 1000, 2000, 3000],
             "S1": [1.0, 2, 3, 4, 5, 6, 7, 8],
         }
-    )
+    ).set_index(["chrom", "start", "end"])
     assert rebin(cohort, 1000) is cohort
     out = rebin(cohort, 2000)
-    assert out.to_numpy().tolist() == [
+    assert out.reset_index().to_numpy().tolist() == [
         ["chr1", 1, 2000, 3.0],
         ["chr1", 2001, 4000, 7.0],
         ["chr1", 4001, 4500, 5.0],
@@ -92,3 +106,18 @@ def test_rebin():
     ]
     with pytest.raises(ValueError, match="multiple"):
         rebin(cohort, 1500)
+
+
+def test_normalize_input_errors():
+    chrom = np.array(["chr1"] * 200 + ["chrX"] * 20)
+    x = np.random.default_rng(1).poisson(30, (220, 3)).astype(float)
+    with pytest.raises(ValueError, match="NaN"):
+        normalize_genomewide(np.where(np.eye(220, 3) > 0, np.nan, x), chrom, None)
+    with pytest.raises(ValueError, match=r"samples without reads: \[1\]"):
+        normalize_genomewide(x * [1, 0, 1], chrom, None)
+    with pytest.raises(ValueError, match="at least two samples"):
+        normalize_genomewide(x[:, :1], chrom, None)
+    with pytest.raises(ValueError, match="integers"):
+        normalize_genomewide(x, chrom, np.array([1.5, 2, 2]))
+    with pytest.raises(ValueError, match="no sample with ploidy >= 2"):
+        normalize_genomewide(x, chrom, np.array([0, 1, 1]))

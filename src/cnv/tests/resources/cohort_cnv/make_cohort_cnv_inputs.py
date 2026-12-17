@@ -59,7 +59,9 @@ def main(out_dir: str) -> None:
     for k in range(N_COHORT):
         cohort[f"S{k:02d}"] = counts[:, k]
     cohort.to_csv(f"{out_dir}/cohort.csv.gz", index=False)  # the input of the R goldens
-    write_cohort_parquet(cohort.rename(columns={"seqnames": "chrom"}), f"{out_dir}/cohort.parquet")
+    write_cohort_parquet(
+        cohort.rename(columns={"seqnames": "chrom"}).set_index(["chrom", "start", "end"]), f"{out_dir}/cohort.parquet"
+    )
     with open(f"{out_dir}/cohort_plus_sample.ploidy", "w") as f:
         f.write("\n".join(str(p) for p in ploidy) + "\n")
     with open(f"{out_dir}/ref.fa.fai", "w") as f:

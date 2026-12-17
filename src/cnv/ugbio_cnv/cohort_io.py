@@ -2,25 +2,26 @@
 Reading and writing the files of the cohort CNV caller.
 
 - read_cohort_parquet / write_cohort_parquet: the cohort of read counts of the genome (bins x samples)
-- genome_bins: the bins of a cohort (the genome tiled with fixed-length windows)
-- write_cov_bed: a coverage BED (chrom, start, end, name, score, strand)
-- write_cnvs_csv: the CNV calls as a CSV
-- bedgraph_bin_means: mean of the bedGraph values over each bin, as bedtools map -c 4 -o mean prints it
+- bin_table: the bins of an existing cohort, as a table
+- genome_bins: tile the genome into fixed-length bins (for a new cohort)
+- bed_prefixes / write_cov_bed: a coverage BED (chrom, start, end, name, score, strand)
+- bedgraph_bin_means: mean of the bedGraph values over each bin (bedtools map -c 4 -o mean)
 """
 
+import io
+import os
+import shlex
 import shutil
 import subprocess
+import tempfile
 
-import numba
 import numpy as np
 import pandas as pd
-import pyarrow as pa
-import pyarrow.compute as pc
 import pyarrow.parquet as pq
 
+_C_LOCALE = {**os.environ, "LC_ALL": "C"}  # byte-wise grep: much faster than UTF-8
 BIN_COLUMNS = ["chrom", "start", "end"]
 COHORT_COMPRESSION_LEVEL = 9  # zstd
-CNVS_CSV_COLUMNS = ["seqnames", "start", "end", "width", "strand", "sampleName", "median", "mean", "CN"]
 
 
 def read_cohort_parquet(path: str) -> pd.DataFrame:
@@ -30,49 +31,54 @@ def read_cohort_parquet(path: str) -> pd.DataFrame:
     Returns
     -------
     pd.DataFrame
-        chrom, start (1-based), end, then one float64 column per sample, in file order
+        one float64 column per sample, in file order, indexed by the bins: chrom, start (1-based), end
     """
-    table = pq.read_table(path)
-    names = table.column_names
+    names = pq.read_schema(path).names
     if names[:3] != BIN_COLUMNS:
         raise ValueError(f"{path}: the first columns must be {BIN_COLUMNS}, got {names[:3]}")
     if len(set(names)) != len(names):
         raise ValueError(f"{path}: duplicated column names")
-    chrom = pc.dictionary_encode(table.column("chrom")).combine_chunks()
-    bins = pd.DataFrame(
-        {
-            "chrom": np.asarray(chrom.dictionary.to_pylist(), dtype=object)[chrom.indices.to_numpy()],
-            "start": table.column("start").to_numpy().astype(np.int64) + 1,
-            "end": table.column("end").to_numpy().astype(np.int64),
-        }
-    )
-    counts = np.empty((len(names) - 3, table.num_rows), dtype=np.float64)  # samples x bins: pandas' block layout
-    for j, name in enumerate(names[3:]):
-        counts[j] = table.column(name).cast(pa.float64()).to_numpy()
-    samples = pd.DataFrame(counts.T, columns=names[3:], copy=False)
-    return pd.concat([bins, samples], axis=1)
+    cohort = pd.read_parquet(path)
+    cohort["start"] += 1
+    return cohort.set_index(BIN_COLUMNS).astype(np.float64)
 
 
 def write_cohort_parquet(cohort: pd.DataFrame, path: str) -> None:
-    """Write a bins x samples table (1-based start, as read_cohort_parquet returns it) as a cohort parquet."""
-    samples = sample_columns(cohort)
-    if len(set(samples)) != len(samples):
+    """Write a cohort (one column per sample, indexed by chrom, start 1-based, end) as a cohort parquet."""
+    if list(cohort.index.names) != BIN_COLUMNS:
+        raise ValueError(f"the cohort must be indexed by {BIN_COLUMNS}, got {list(cohort.index.names)}")
+    if not cohort.columns.is_unique:
         raise ValueError("duplicated sample names")
-    table = pa.table(
-        {
-            "chrom": pa.array(cohort["chrom"].astype(str).to_numpy(), pa.string()),
-            "start": pa.array(cohort["start"].to_numpy(dtype=np.int64) - 1, pa.int64()),
-            "end": pa.array(cohort["end"].to_numpy(dtype=np.int64), pa.int64()),
-            **{c: pa.array(cohort[c].to_numpy(dtype=np.float64), pa.float64()) for c in samples},
-        }
-    )
-    pq.write_table(table, path, compression="zstd", compression_level=COHORT_COMPRESSION_LEVEL)
+    out = cohort.astype(np.float64).reset_index()
+    out["chrom"] = out["chrom"].astype(str)
+    out["start"] = out["start"].astype(np.int64) - 1
+    out["end"] = out["end"].astype(np.int64)
+    out.to_parquet(path, index=False, compression="zstd", compression_level=COHORT_COMPRESSION_LEVEL)
+
+
+def bin_table(cohort: pd.DataFrame) -> pd.DataFrame:
+    """The bins of an existing cohort (its index) as a table: chrom, start (1-based), end."""
+    return cohort.index.to_frame(index=False)
 
 
 def genome_bins(fasta_index: str, window_length: int, chromosomes: list[str] | None = None) -> pd.DataFrame:
     """
-    The bins of a cohort: each chromosome tiled with window_length bins from its start, the last one cut at the
-    chromosome end; chrom, start (1-based), end.
+    Tile the genome into bins for a new cohort (bedtools makewindows): each chromosome cut into window_length bins
+    from its start, the last one cut at the chromosome end.
+
+    Parameters
+    ----------
+    fasta_index : str
+        reference .fai (chromosome lengths)
+    window_length : int
+        bin length
+    chromosomes : list[str] | None
+        chromosomes of the bins, in this order; None: all the chromosomes of the fasta index, in its order
+
+    Returns
+    -------
+    pd.DataFrame
+        chrom, start (1-based), end
     """
     fai = pd.read_csv(fasta_index, sep="\t", header=None, usecols=[0, 1], names=["chrom", "length"], dtype={0: str})
     if chromosomes is not None:
@@ -80,18 +86,18 @@ def genome_bins(fasta_index: str, window_length: int, chromosomes: list[str] | N
         if missing:
             raise ValueError(f"{fasta_index}: no {missing}")
         fai = fai.set_index("chrom").loc[chromosomes].reset_index()
-    parts = []
-    for chrom, length in zip(fai["chrom"].tolist(), fai["length"].tolist(), strict=True):
-        start = np.arange(1, length + 1, window_length, dtype=np.int64)
-        parts.append(
-            pd.DataFrame({"chrom": chrom, "start": start, "end": np.minimum(start + window_length - 1, length)})
-        )
-    return pd.concat(parts, ignore_index=True)
-
-
-def sample_columns(df: pd.DataFrame) -> list[str]:
-    """The sample columns of a bins x samples table."""
-    return [c for c in df.columns if c not in BIN_COLUMNS]
+    with tempfile.NamedTemporaryFile("w", suffix=".genome") as genome:
+        fai.to_csv(genome, sep="\t", header=False, index=False)
+        genome.flush()
+        windows = subprocess.run(  # noqa: S603
+            [shutil.which("bedtools") or "bedtools", "makewindows", "-g", genome.name, "-w", str(window_length)],
+            capture_output=True,
+            text=True,
+            check=True,
+        ).stdout
+    bins = pd.read_csv(io.StringIO(windows), sep="\t", header=None, names=BIN_COLUMNS, dtype={0: str})
+    bins["start"] += 1
+    return bins
 
 
 def bed_prefixes(bins: pd.DataFrame) -> list[str]:
@@ -102,332 +108,51 @@ def bed_prefixes(bins: pd.DataFrame) -> list[str]:
     return [f"{c}\t{s}\t{e}\t.\t" for c, s, e in zip(chrom, start, end, strict=True)]
 
 
-def write_cov_bed(bins: pd.DataFrame, score: np.ndarray, path: str, prefixes: list[str] | None = None) -> None:
+def write_cov_bed(prefixes: list[str], score: np.ndarray, path: str) -> None:
     """
     Write a coverage BED: chrom, start (0-based), end, name '.', score, strand '.'.
 
-    prefixes: bed_prefixes(bins), when several BEDs of the same bins are written.
+    Parameters
+    ----------
+    prefixes : list[str]
+        bed_prefixes(bins): the bin part of the lines
+    score : np.ndarray
+        the value of every bin
+    path : str
+        output BED
     """
-    prefixes = bed_prefixes(bins) if prefixes is None else prefixes
-    score_s = np.asarray(score, dtype=np.float64).tolist()
-    if len(score_s) != len(prefixes):
-        raise ValueError(f"{len(score_s)} values for {len(prefixes)} bins")
+    values = np.asarray(score, dtype=np.float64).tolist()
+    if len(values) != len(prefixes):
+        raise ValueError(f"{len(values)} values for {len(prefixes)} bins")
     with open(path, "w") as f:
-        f.writelines(map(lambda pre, v: f"{pre}{v}\t.\n", prefixes, score_s))
-
-
-def write_cnvs_csv(cnvs: pd.DataFrame, path: str) -> None:
-    """Write CNV calls (chrom, start, end, sampleName, median, mean, CN; 1-based start) as a CSV."""
-    out = pd.DataFrame(
-        {
-            "seqnames": cnvs["chrom"].to_numpy(),
-            "start": cnvs["start"].to_numpy(),
-            "end": cnvs["end"].to_numpy(),
-            "width": (cnvs["end"] - cnvs["start"] + 1).to_numpy(),
-            "strand": "*",
-            "sampleName": cnvs["sampleName"].to_numpy(),
-            "median": cnvs["median"].to_numpy(dtype=np.float64),
-            "mean": cnvs["mean"].to_numpy(dtype=np.float64),
-            "CN": cnvs["CN"].to_numpy(),
-        },
-        columns=CNVS_CSV_COLUMNS,
-    )
-    out.to_csv(path, index=False)
+        f.writelines(f"{pre}{v}\t.\n" for pre, v in zip(prefixes, values, strict=True))
 
 
 # ------------------------------------------------------------------------------------------------ bedGraph to bins
 
-_CHUNK = 1 << 26  # bytes of the decompressed bedGraph parsed at a time
-_PARTS = 64  # pieces of a chunk parsed in parallel
-_ERR_UNSORTED = 1
-_ERR_FORMAT = 2
-_NL, _TAB, _CR, _HASH, _MINUS, _PLUS, _DOT, _ZERO, _NINE, _E, _UPPER_E = 10, 9, 13, 35, 45, 43, 46, 48, 57, 101, 69
 
-
-@numba.njit(cache=True, nogil=True)
-def _parse_float(buf, i, end):
-    """
-    The decimal number at buf[i:end] (sign, digits, fraction, exponent); returns the value, the index after it and
-    whether it is a number (a digit in the mantissa, and in the exponent if there is one).
-    """
-    neg = False
-    if i < end and (buf[i] == _MINUS or buf[i] == _PLUS):
-        neg = buf[i] == _MINUS
-        i += 1
-    v = 0.0
-    digits = i
-    while i < end and _ZERO <= buf[i] <= _NINE:
-        v = v * 10.0 + (buf[i] - _ZERO)
-        i += 1
-    ok = i > digits
-    if i < end and buf[i] == _DOT:
-        i += 1
-        scale = 1.0
-        frac = 0.0
-        digits = i
-        while i < end and _ZERO <= buf[i] <= _NINE:
-            frac = frac * 10.0 + (buf[i] - _ZERO)
-            scale *= 10.0
-            i += 1
-        ok = ok or i > digits
-        v += frac / scale
-    if i < end and (buf[i] == _E or buf[i] == _UPPER_E):
-        i += 1
-        eneg = False
-        if i < end and (buf[i] == _MINUS or buf[i] == _PLUS):
-            eneg = buf[i] == _MINUS
-            i += 1
-        e = 0
-        digits = i
-        while i < end and _ZERO <= buf[i] <= _NINE:
-            e = e * 10 + (buf[i] - _ZERO)
-            i += 1
-        ok = ok and i > digits
-        v = v * 10.0 ** (-e if eneg else e)
-    return (-v if neg else v), i, ok
-
-
-@numba.njit(cache=True, nogil=True)
-def _parse_int(buf, i, end):
-    v = 0
-    j = i
-    while j < end and _ZERO <= buf[j] <= _NINE:
-        v = v * 10 + (buf[j] - _ZERO)
-        j += 1
-    return v, j, j > i
-
-
-@numba.njit(cache=True, nogil=True)
-def _find_chrom(buf, s, e, names, name_off):
-    for c in range(name_off.shape[0] - 1):
-        a, b = name_off[c], name_off[c + 1]
-        if b - a == e - s:
-            same = True
-            for t in range(b - a):
-                if names[a + t] != buf[s + t]:
-                    same = False
-                    break
-            if same:
-                return c
-    return -1
-
-
-@numba.njit(cache=True, nogil=True)
-def _count_lines(buf, lo, hi):
-    n = 0
-    for i in range(lo, hi):
-        if buf[i] == _NL:
-            n += 1
-    return n
-
-
-@numba.njit(cache=True, nogil=True)
-def _parse_fields(buf, tab, hi):
-    """
-    start, end and depth after the chrom (buf[tab] is its tab), the index where parsing stopped and whether the fields
-    are valid: every field and its separator are checked, and parsing stays on the line (a missing field is not taken
-    from the next line).
-    """
-    end, v = 0, 0.0
-    start, j, ok = _parse_int(buf, tab + 1, hi)
-    ok = ok and j < hi and buf[j] == _TAB
-    if ok:
-        end, j, ok = _parse_int(buf, j + 1, hi)
-        ok = ok and j < hi and buf[j] == _TAB
-    if ok:
-        v, j, ok = _parse_float(buf, j + 1, hi)
-        ok = ok and (j == hi or buf[j] == _NL or buf[j] == _TAB or buf[j] == _CR)
-    return start, end, v, j, ok
-
-
-@numba.njit(cache=True, nogil=True)
-def _parse_part(buf, lo, hi, names, name_off, out_c, out_s, out_e, out_v, k):  # noqa: PLR0913
-    """Parse the complete lines of buf[lo:hi] into out_*[k:]; chrom -1: not in the bins, -2: comment / empty line."""
-    i = lo
-    prev_s, prev_e, prev_c = 0, 0, -1
-    while i < hi:
-        tab = i
-        while tab < hi and buf[tab] != _TAB and buf[tab] != _NL:
-            tab += 1
-        if tab == i or buf[i] == _HASH or buf[tab] == _NL:
-            out_c[k] = -2 if (tab == i or buf[i] == _HASH) else -3
-            while tab < hi and buf[tab] != _NL:
-                tab += 1
-            i = tab + 1
-            k += 1
-            continue
-        same = (tab - i) == (prev_e - prev_s) and prev_c != -4  # noqa: PLR2004
-        if same:
-            for t in range(tab - i):
-                if buf[prev_s + t] != buf[i + t]:
-                    same = False
-                    break
-        if not same:
-            prev_c = _find_chrom(buf, i, tab, names, name_off)
-            prev_s, prev_e = i, tab
-        start, end, v, j, ok = _parse_fields(buf, tab, hi)
-        out_c[k] = prev_c if ok else -3
-        out_s[k] = start
-        out_e[k] = end
-        out_v[k] = v
-        while j < hi and buf[j] != _NL:
-            j += 1
-        i = j + 1
-        k += 1
-
-
-@numba.njit(parallel=True, cache=True, nogil=True)
-def _parse_chunk(buf, n, names, name_off, parts):
-    """Parse buf[:n] (complete lines) in parallel; parts: the line-aligned piece boundaries."""
-    npart = parts.shape[0] - 1
-    lines = np.zeros(npart + 1, dtype=np.int64)
-    for t in numba.prange(npart):
-        lines[t + 1] = _count_lines(buf, parts[t], parts[t + 1])
-    for t in range(npart):
-        lines[t + 1] += lines[t]
-    m = lines[npart]
-    out_c = np.empty(m, dtype=np.int32)
-    out_s = np.empty(m, dtype=np.int64)
-    out_e = np.empty(m, dtype=np.int64)
-    out_v = np.empty(m, dtype=np.float64)
-    for t in numba.prange(npart):
-        _parse_part(buf, parts[t], parts[t + 1], names, name_off, out_c, out_s, out_e, out_v, lines[t])
-    return out_c, out_s, out_e, out_v
-
-
-@numba.njit(cache=True, nogil=True)
-def _accumulate(out_c, out_s, out_e, out_v, chrom_bins, bin_start, bin_end, sums, counts, state):  # noqa: PLR0913
-    """
-    Add the parsed lines with a value > 0, in file order, to the bins they overlap (as bedtools map, in the same
-    summation order).
-
-    state: [current chrom (-1: none), next bin of the chrom, previous start, error code]
-    """
-    for k in range(out_c.shape[0]):
-        c = out_c[k]
-        if c == -2:  # noqa: PLR2004
-            continue
-        if c == -3:  # noqa: PLR2004
-            state[3] = _ERR_FORMAT
-            return
-        if c != state[0]:
-            state[0] = c
-            state[1] = chrom_bins[c] if c >= 0 else 0
-            state[2] = -1
-        if c < 0 or out_v[k] <= 0:
-            continue
-        start = out_s[k]
-        if start < state[2]:
-            state[3] = _ERR_UNSORTED
-            return
-        state[2] = start
-        last = chrom_bins[c + 1]
-        p = state[1]
-        while p < last and bin_end[p] <= start:
-            p += 1
-        state[1] = p
-        end = out_e[k]
-        v = out_v[k]
-        q = p
-        while q < last and bin_start[q] < end:
-            sums[q] += v
-            counts[q] += 1
-            q += 1
-
-
-def _open_text(path: str, threads: int):
-    """The decompressed bytes of path: bgzip -dc (parallel) for .gz when bgzip is on the PATH, else gzip / plain."""
-    if path.endswith(".gz"):
-        bgzip = shutil.which("bgzip")
-        if bgzip:
-            proc = subprocess.Popen(  # noqa: S603
-                [bgzip, "-dc", "-@", str(max(threads, 1)), path], stdout=subprocess.PIPE, bufsize=0
-            )
-            return proc.stdout, proc
-        import gzip  # noqa: PLC0415
-
-        return gzip.open(path, "rb"), None
-    return open(path, "rb"), None  # noqa: SIM115
-
-
-def _read_full(stream, view) -> int:
-    """Fill view from stream (pipes return short reads); returns the bytes read (< len(view) only at the end)."""
-    got = 0
-    while got < len(view):
-        r = stream.readinto(view[got:])
-        if not r:
-            break
-        got += r
-    return got
-
-
-@numba.njit(cache=True, nogil=True)
-def _line_parts(buf, lo, hi, nparts):
-    """Boundaries of about nparts pieces of buf[lo:hi], each ending after a newline (buf[hi - 1] is one)."""
-    cuts = np.empty(nparts + 1, dtype=np.int64)
-    cuts[0] = lo
-    m = 1
-    for t in range(1, nparts):
-        pos = max(lo + (hi - lo) * t // nparts, cuts[m - 1])
-        while pos < hi and buf[pos] != _NL:
-            pos += 1
-        if pos + 1 >= hi:
-            break
-        if pos + 1 > cuts[m - 1]:
-            cuts[m] = pos + 1
-            m += 1
-    cuts[m] = hi
-    return cuts[: m + 1]
-
-
-@numba.njit(cache=True, nogil=True)
-def _last_line_end(buf, lo, hi):
-    """Index after the last newline of buf[lo:hi] (lo if none)."""
-    for i in range(hi - 1, lo - 1, -1):
-        if buf[i] == _NL:
-            return i + 1
-    return lo
-
-
-def _round_sig10(x: np.ndarray) -> np.ndarray:
-    """Values as bedtools prints them (ostream precision 10, i.e. %.10g) and reads back."""
-    return np.array([float(f"{v:.10g}") for v in x.tolist()], dtype=np.float64)
-
-
-def _bin_index(bins: pd.DataFrame):
-    """Bins grouped by chromosome (in order of first appearance), checked sorted and not overlapping."""
-    chrom = bins["chrom"].to_numpy().astype(str)
-    uniq = pd.unique(chrom)
-    order = np.argsort(pd.Categorical(chrom, categories=uniq).codes, kind="stable")
-    b_chrom = chrom[order]
-    bin_start = bins["start"].to_numpy(dtype=np.int64)[order] - 1
-    bin_end = bins["end"].to_numpy(dtype=np.int64)[order]
-    first = np.searchsorted(pd.Categorical(b_chrom, categories=uniq).codes, np.arange(len(uniq)))
-    chrom_bins = np.concatenate([first, [len(b_chrom)]]).astype(np.int64)
-    for c, lo, hi in zip(uniq, chrom_bins[:-1], chrom_bins[1:], strict=True):
-        if (np.diff(bin_start[lo:hi]) < 0).any() or (bin_start[lo + 1 : hi] < bin_end[lo : hi - 1]).any():
-            raise ValueError(f"bins of {c} are not sorted / overlap")
-    encoded = [str(c).encode() for c in uniq]
-    names = np.frombuffer(b"".join(encoded), dtype=np.uint8).copy() if encoded else np.zeros(0, np.uint8)
-    name_off = np.concatenate([[0], np.cumsum([len(e) for e in encoded])]).astype(np.int64)
-    return order, names, name_off, chrom_bins, bin_start, bin_end
+def _ere_escape(text: str) -> str:
+    """text as a literal in a grep -E pattern."""
+    return "".join(f"\\{c}" if c in ".[]()*+?{}|^$\\" else c for c in text)
 
 
 def bedgraph_bin_means(bedgraph: str, bins: pd.DataFrame, threads: int = 4) -> np.ndarray:
     """
     Mean of the bedGraph values of the records overlapping each bin, not length-weighted, 0 for bins without records:
-    the values of bedtools map -a bins -b bedgraph -c 4 -o mean (printed with 10 significant digits, '.' as 0).
-    The records with value <= 0 are skipped (awk '$4 > 0'): the bedGraphs of the sequencing data, which the cohorts
-    are built from, have no depth-0 records, and mosdepth's per-base output has them; both give the same means.
+    bedtools map -a bins -b bedgraph -c 4 -o mean, '.' as 0.
 
-    The bedGraph must be sorted by start within each chromosome; chromosomes not in the bins are skipped.
+    Only the records of the bins' chromosomes with a value other than 0 are used (grep, which is fast, so that the
+    pipe runs at the speed of bedtools map): the bedGraphs of the sequencing data, which the cohorts are built from,
+    have no depth-0 records, and mosdepth's per-base output has them; both give the same means. bedtools map does not
+    check the values: a non-numeric one makes its bin 0 (with a warning).
 
     Parameters
     ----------
     bedgraph : str
-        bedGraph (chrom, start, end, value; 0-based), plain or gzip / bgzip compressed
+        bedGraph (chrom, start, end, value; 0-based), plain or gzip / bgzip compressed; sorted by start within each
+        chromosome, with the chromosomes in the order of the bins
     bins : pd.DataFrame
-        chrom, start (1-based), end; sorted by start and not overlapping within each chromosome
+        chrom, start (1-based), end; the bins of each chromosome together, sorted by start, not overlapping
     threads : int
         decompression threads (bgzip -@)
 
@@ -436,55 +161,38 @@ def bedgraph_bin_means(bedgraph: str, bins: pd.DataFrame, threads: int = 4) -> n
     np.ndarray
         one mean per bin, in the order of bins
     """
-    from concurrent.futures import ThreadPoolExecutor  # noqa: PLC0415
-
-    order, names, name_off, chrom_bins, bin_start, bin_end = _bin_index(bins)
-    sums = np.zeros(len(order))
-    counts = np.zeros(len(order), dtype=np.int64)
-    state = np.array([-1, 0, -1, 0], dtype=np.int64)
-    reserve = _CHUNK  # room before each chunk for the incomplete last line of the previous one
-    bufs = [np.empty(reserve + _CHUNK + 1, dtype=np.uint8) for _ in range(2)]
-    stream, proc = _open_text(bedgraph, threads)
-
-    def fill(buf):
-        return _read_full(stream, memoryview(buf)[reserve : reserve + _CHUNK])
-
-    try:
-        with ThreadPoolExecutor(1) as pool:
-            cur = 0
-            got = fill(bufs[cur])
-            carry = np.zeros(0, dtype=np.uint8)
-            while True:
-                buf = bufs[cur]
-                eof = got < _CHUNK
-                nxt = None if eof else pool.submit(fill, bufs[1 - cur])  # read the next chunk while parsing
-                lo, hi = reserve - len(carry), reserve + got
-                buf[lo:reserve] = carry
-                if eof and hi > lo and buf[hi - 1] != _NL:
-                    buf[hi] = _NL
-                    hi += 1
-                end = hi if eof else _last_line_end(buf, lo, hi)
-                if end > lo:
-                    parts = _line_parts(buf, lo, end, _PARTS)
-                    out = _parse_chunk(buf, end, names, name_off, parts)
-                    _accumulate(*out, chrom_bins, bin_start, bin_end, sums, counts, state)
-                    if state[3]:
-                        problem = "is not sorted" if state[3] == _ERR_UNSORTED else "has a malformed line"
-                        raise ValueError(f"{bedgraph} {problem}")
-                carry = buf[end:hi].copy()
-                if len(carry) > reserve:
-                    raise ValueError(f"{bedgraph}: line longer than {reserve} bytes")
-                if eof:
-                    break
-                got = nxt.result()
-                cur = 1 - cur
-    finally:
-        stream.close()
-        if proc is not None and proc.wait() != 0 and proc.returncode != -13:  # noqa: PLR2004 - SIGPIPE on early close
-            raise RuntimeError(f"bgzip -dc {bedgraph} failed ({proc.returncode})")
-    means = np.zeros(len(order))
-    has = counts > 0
-    means[has] = _round_sig10(sums[has] / counts[has])
-    out_means = np.empty(len(order))
-    out_means[order] = means
-    return out_means
+    chrom = bins["chrom"].astype(str).to_numpy()
+    first = np.r_[True, chrom[1:] != chrom[:-1]]  # the first bin of every chromosome
+    chroms = chrom[first]
+    if len(set(chroms)) != len(chroms) or (np.diff(bins["start"].to_numpy())[~first[1:]] <= 0).any():
+        raise ValueError("the bins must be sorted: the bins of each chromosome together, by start")
+    with tempfile.TemporaryDirectory() as tmp:
+        genome, bed = os.path.join(tmp, "bins.genome"), os.path.join(tmp, "bins.bed")
+        bins.groupby("chrom", sort=False)["end"].max().to_csv(genome, sep="\t", header=False)
+        bins.assign(start=bins["start"] - 1)[BIN_COLUMNS].to_csv(bed, sep="\t", header=False, index=False)
+        threads = max(threads, 1)
+        read = f"bgzip -dc -@ {threads}" if bedgraph.endswith(".gz") else "cat"
+        chromosomes = "^(" + "|".join(_ere_escape(c) for c in chroms) + ")\t"  # the bins' chromosomes
+        depth_0 = "\t0(\\.0*)?$"
+        q = shlex.quote
+        pipe = (  # { grep ... || [ $? -eq 1 ]; }: grep exits 1 when it selects no line
+            f"set -o pipefail; {read} {q(bedgraph)}"
+            f" | {{ grep -E {q(chromosomes)} || [ $? -eq 1 ]; }}"
+            f" | {{ grep -v -E {q(depth_0)} || [ $? -eq 1 ]; }}"
+            f" | bedtools map -g {q(genome)} -a {q(bed)} -b stdin -c 4 -o mean"
+        )
+        mapped = subprocess.run(  # noqa: S603
+            ["bash", "-c", pipe],  # noqa: S607
+            capture_output=True,
+            text=True,
+            env=_C_LOCALE,
+            check=False,
+        )
+    if mapped.returncode:
+        raise ValueError(f"{bedgraph}: the bedtools map pipe failed: {mapped.stderr.strip()}")
+    values = [line.rsplit("\t", 1)[1] for line in mapped.stdout.splitlines()]
+    if not values and len(bins):
+        raise ValueError(f"{bedgraph}: no record with depth > 0 on the chromosomes of the bins ({', '.join(chroms)})")
+    if len(values) != len(bins):
+        raise ValueError(f"{bedgraph}: bedtools map gave {len(values)} values for {len(bins)} bins")
+    return np.array([0.0 if v == "." else float(v) for v in values])

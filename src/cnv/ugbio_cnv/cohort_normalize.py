@@ -1,28 +1,32 @@
 """
-Read-count normalization of the cohort CNV caller (the cn.mops method's normalization, as in the germline pipeline).
+Read-count normalization of the cohort CNV caller (the normalization of the cn.mops method).
 
-normalize_genomewide: every sample is scaled to the cohort's mean autosome coverage, with a Poisson correction (the
-mode of the variance-to-mean ratio of the autosome bins); then chrX and chrY of the samples with chrX ploidy != 2
-(males) are doubled. The ploidy is from the ploidy file, or estimated from the chrX coverage.
+The model compares the samples bin by bin, so they must be on the same scale. normalize_genomewide:
+1. Scales every sample so that its mean autosome coverage is the cohort's mean (a 40x and a 30x sample become alike).
+2. Divides all the samples by the same Poisson correction, so that a typical bin has variance = mean across the
+   samples, as the model assumes (the most common variance-to-mean ratio of the autosome bins).
+3. Doubles chrX and chrY of the samples with one chrX (males), so they compare with the females. The chrX ploidy is
+   from the ploidy file, or estimated from the chrX coverage.
 
-The autosome bins where every sample has < 1 read are set to 0 and left out of the size factors and of the Poisson
-correction. (The R cn.mops code applied that autosome index to the whole genome, which recycled it over
-chrX / chrY and also set to 0 the sex chromosome bins at the same positions, e.g. chrX:125-143 Mb, the position of the
-chr1 centromere; this module does not.)
+Some autosome bins have almost no reads in any sample (every sample < 1): centromeres, gaps in the reference. They
+are ignored when the scaling of the samples is computed, and set to 0. Only autosome bins are set to 0: the R cn.mops
+code also set to 0 the chrX / chrY bins at the same positions (e.g. chrX:125-143 Mb, where chr1's centromere is).
 
-rebin: consecutive bins summed into larger bins.
+rebin: makes larger bins (e.g. 2 kb from 1 kb) by summing the counts of consecutive bins.
 """
 
 import numpy as np
 import pandas as pd
-from ugbio_cnv.cohort_io import BIN_COLUMNS, sample_columns
+from ugbio_cnv.cohort_io import BIN_COLUMNS, bin_table
 from ugbio_core.logger import logger
 
 
 def bw_nrd0(x: np.ndarray) -> float:
     """Bandwidth of a Gaussian kernel density estimate by Silverman's rule of thumb (as R bw.nrd0)."""
     q75, q25 = np.quantile(x, [0.75, 0.25])
-    return 0.9 * min(np.std(x, ddof=1), (q75 - q25) / 1.34) * len(x) ** (-0.2)
+    sd = np.std(x, ddof=1)
+    lo = min(sd, (q75 - q25) / 1.34) or sd or abs(x[0]) or 1.0  # IQR 0: the sd; constant x: |x[0]|, then 1
+    return 0.9 * lo * len(x) ** (-0.2)
 
 
 def kde_mode(x: np.ndarray, upper: float) -> float:
@@ -57,8 +61,7 @@ def estimate_chrx_ploidy(y_chrx: np.ndarray) -> np.ndarray:
     two sides; the samples at or below it are 1, the others 2.
     """
     means = np.nanmean(y_chrx[y_chrx.sum(axis=1) > 0], axis=0)
-    cutoff = means.min() + 1
-    best = _variance_sum(means, cutoff)
+    cutoff, best = means.min() + 1, None
     for c in np.arange(means.min() + 1, means.max() - 1 + 1e-9, 1.0):
         v = _variance_sum(means, c)
         if v is not None and (best is None or v < best):
@@ -72,14 +75,14 @@ def _check_ploidy(ploidy: np.ndarray, nsamp: int) -> np.ndarray:
     """Check the ploidy values; all 2 when every sample has the same ploidy (nothing to correct)."""
     ploidy_f = np.asarray(ploidy, dtype=np.float64)
     if (ploidy_f != np.round(ploidy_f)).any():
-        raise ValueError("Ploidy values must be integers!")
+        raise ValueError(f"the ploidy values must be integers, got {ploidy_f.tolist()}")
     if len(ploidy_f) != nsamp:
         raise ValueError(f"{len(ploidy_f)} ploidy values for {nsamp} samples")
     ploidy_i = ploidy_f.astype(np.int64)
     if len(np.unique(ploidy_i)) == 1:
         ploidy_i = np.full(nsamp, 2)
     if not (ploidy_i >= 2).any():  # noqa: PLR2004
-        raise ValueError("At least two diploid samples must be contained in the data.")
+        raise ValueError("no sample with ploidy >= 2: the chrX normalization needs samples with two chrX")
     return ploidy_i
 
 
@@ -94,10 +97,7 @@ def _scale_to_autosomes(x: np.ndarray, auto: np.ndarray) -> np.ndarray:
         raise ValueError("fewer than 2 autosome bins with reads")
     size_factors = y_auto[~low].mean(axis=0)
     if (size_factors == 0).any():
-        raise ValueError(
-            "Some normalization factors are zero! Remove samples or chromosomes for which the average "
-            "read count is zero, e.g. chromosome Y."
-        )
+        raise ValueError(f"samples without autosome reads: {np.flatnonzero(size_factors == 0).tolist()} (columns)")
     correct = np.mean(size_factors) / size_factors
     correct = correct / _poisson_mode_correction(y_auto[~low] * correct)
     y = x * correct
@@ -131,11 +131,11 @@ def normalize_genomewide(
     x = np.asarray(x, dtype=np.float64)
     chrom = np.asarray(chrom).astype(str)
     nsamp = x.shape[1]
-    global_sf = x.sum(axis=0)
-    if np.isnan(global_sf).any():
-        raise ValueError("NAs in readcount matrix.")
-    if (global_sf == 0).any():
-        raise ValueError("Zero columns in readcount matrix.")
+    totals = x.sum(axis=0)
+    if np.isnan(totals).any():
+        raise ValueError("the read counts have NaN values")
+    if (totals == 0).any():
+        raise ValueError(f"samples without reads: {np.flatnonzero(totals == 0).tolist()} (columns)")
     if nsamp < 2:  # noqa: PLR2004
         raise ValueError("the cohort normalization needs at least two samples")
     auto = (chrom != chrx_name) & (chrom != chry_name)
@@ -155,14 +155,29 @@ def rebin(cohort: pd.DataFrame, window_length: int) -> pd.DataFrame:
     """
     Sum the counts of consecutive bins into bins of window_length (a multiple of the cohort's bin length, the
     largest bin width); the end of a new bin is the largest end of its bins.
+
+    Parameters
+    ----------
+    cohort : pd.DataFrame
+        one column per sample, indexed by chrom, start (1-based), end
+    window_length : int
+        the length of the new bins
+
+    Returns
+    -------
+    pd.DataFrame
+        the cohort on the new bins, indexed the same way; the cohort itself if window_length is its bin length
     """
-    width = int((cohort["end"] - cohort["start"] + 1).max())
+    bins = bin_table(cohort)
+    width = int((bins["end"] - bins["start"] + 1).max())
     if window_length == width:
         return cohort
     if window_length == 0 or window_length % width:
         raise ValueError(f"window length {window_length} is not a multiple of the cohort's bin length {width}")
-    samples = sample_columns(cohort)
-    new_start = (cohort["start"] - 1) // window_length * window_length + 1
-    grouped = cohort.assign(start=new_start).groupby(["chrom", "start"], sort=False)
-    out = grouped.agg({"end": "max", **{s: "sum" for s in samples}}).reset_index()
-    return out[BIN_COLUMNS + samples]
+    key = [bins["chrom"].to_numpy(), ((bins["start"] - 1) // window_length * window_length + 1).to_numpy()]
+    out = cohort.groupby(key, sort=False).sum()
+    end = bins["end"].groupby(key, sort=False).max()
+    out.index = pd.MultiIndex.from_arrays(
+        [out.index.get_level_values(0), out.index.get_level_values(1), end.to_numpy()], names=BIN_COLUMNS
+    )
+    return out

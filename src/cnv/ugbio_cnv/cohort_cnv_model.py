@@ -13,8 +13,8 @@ the Ultimagen fork of its Bioconductor package; the calls are the same as the pa
 - integer_copy_numbers: the copy-number class of each call, from the EM on every sample's mean count over the call.
 
 Two details of the package are kept so that the calls are the same: the first E-step uses the class means
-fold^2 * median (not fold * median), and the posterior returned is the one of the last E-step. The EM uses its own
-vectorizing exp (within 2 ulp of libm) and fused multiply-adds, so sINI differs from the package's by ~1e-9.
+fold^2 * median (not fold * median), and the posterior returned is the one of the last E-step. The EM uses fused
+multiply-adds, so sINI differs from the package's by ~1e-9.
 """
 
 import math
@@ -24,15 +24,14 @@ from dataclasses import dataclass
 import numba
 import numpy as np
 import pandas as pd
-from llvmlite import ir
-from numba.core import types
-from numba.extending import intrinsic
 from scipy import stats
 from scipy.ndimage import maximum_filter1d
 
 PRIOR_IMPACT = 1.0  # weight of the prior on the CN2 class in the EM
 EM_CYCLES = 20
 MIN_READ_COUNT = 5.0  # bins where no sample has more reads are not modeled (sINI 0, CN2)
+ALPHA_INIT_CN2 = 0.6  # starting weight of the CN2 class in the EM, before normalizing the weights to sum 1
+ALPHA_INIT_OTHER = 0.05  # starting weight of every other class
 CLASSES = ("CN0", "CN1", "CN2", "CN3", "CN4", "CN5", "CN6", "CN7", "CN8")
 FOLDS = (0.025, 0.5, 1, 1.5, 2, 2.5, 3, 3.5, 4)
 MOD_CLASSES = ("CN0", "CN1", "CN1.5", "CN2", "CN2.5", "CN3", "CN4", "CN5", "CN6", "CN7", "CN8")
@@ -88,53 +87,7 @@ class CohortCnvParams:
 # ------------------------------------------------------------------------------------------------ EM
 
 
-@intrinsic
-def _i64_as_f64(typingctx, v):  # noqa: ARG001
-    sig = types.float64(types.int64)
-
-    def codegen(context, builder, signature, args):  # noqa: ARG001
-        return builder.bitcast(args[0], ir.DoubleType())
-
-    return sig, codegen
-
-
-@intrinsic
-def _f64_as_i64(typingctx, v):  # noqa: ARG001
-    sig = types.int64(types.float64)
-
-    def codegen(context, builder, signature, args):  # noqa: ARG001
-        return builder.bitcast(args[0], ir.IntType(64))
-
-    return sig, codegen
-
-
-_LOG2E = 1.4426950408889634
-_LN2_HI = 6.93147180369123816490e-01
-_LN2_LO = 1.90821492927058770002e-10
-_ROUND = 6755399441055744.0  # 1.5 * 2^52: x + _ROUND - _ROUND rounds x to the nearest integer
 _FASTMATH = {"contract"}  # fused multiply-add only: no reassociation
-
-
-@numba.njit(inline="always", fastmath=_FASTMATH)
-def _exp(a):
-    """
-    exp(a) within 2 ulp, branch-free so that loops over it vectorize (libm exp does not).
-
-    a is clamped to [-700, 700]: the E-step floors every term at 1e-100, so terms below exp(-700) give the same result.
-    """
-    a = min(max(a, -700.0), 700.0)
-    t = a * _LOG2E + _ROUND
-    n = t - _ROUND
-    r = (a - n * _LN2_HI) - n * _LN2_LO
-    r2 = r * r
-    r4 = r2 * r2
-    r8 = r4 * r4
-    q0 = (1.0 + r) + r2 * (0.5 + r * (1.0 / 6.0))
-    q1 = (1.0 / 24.0 + r * (1.0 / 120.0)) + r2 * (1.0 / 720.0 + r * (1.0 / 5040.0))
-    q2 = (1.0 / 40320.0 + r * (1.0 / 362880.0)) + r2 * (1.0 / 3628800.0 + r * (1.0 / 39916800.0))
-    q3 = 1.0 / 479001600.0 + r * (1.0 / 6227020800.0)
-    p = (q0 + r4 * q1) + r8 * (q2 + r4 * q3)  # Taylor series to r^13 (Estrin's scheme), |r| <= ln2 / 2
-    return p * _i64_as_f64((_f64_as_i64(t) + 1023) << 52)  # the low bits of t are n: 2^n without float -> int
 
 
 @numba.njit(cache=True)
@@ -151,7 +104,7 @@ def _e_step(x, lg, alpha_est, lambda_est, post, col):
     """
     Posterior of the classes (rows) for every sample (columns), each term floored at 1e-100 before normalizing.
 
-    Loops over the samples innermost so they vectorize; col is scratch (one per sample).
+    col is scratch (one per sample).
     """
     n = alpha_est.shape[0]
     nsamp = x.shape[0]
@@ -162,7 +115,7 @@ def _e_step(x, lg, alpha_est, lambda_est, post, col):
         lam = lambda_est[i]
         alpha = alpha_est[i]
         for k in range(nsamp):
-            a = max(alpha * _exp((x[k] * log_lam) - lg[k] - lam), 1e-100)
+            a = max(alpha * math.exp((x[k] * log_lam) - lg[k] - lam), 1e-100)
             post[i, k] = a
             col[k] += a
     for k in range(nsamp):
@@ -268,8 +221,8 @@ def em_bins(
     """
     folds = np.asarray(params.folds, dtype=np.float64)
     n = len(folds)
-    alpha_init = np.full(n, 0.05)
-    alpha_init[params.idx_cn2] = 0.6
+    alpha_init = np.full(n, ALPHA_INIT_OTHER)
+    alpha_init[params.idx_cn2] = ALPHA_INIT_CN2
     alpha_init = alpha_init / alpha_init.sum()
     alpha_prior = np.zeros(n)
     alpha_prior[params.idx_cn2] = PRIOR_IMPACT
@@ -295,8 +248,7 @@ _SEG_CYBER_WEIGHT = 50.0  # weight of the chromosome's variance in the variance 
 _EPS1 = 1e-15
 
 
-@numba.njit(cache=True, nogil=True)
-def _segment_tests(x, eps, min_seg, max_int, cyber_weight):
+def _segment_tests(x: np.ndarray, eps: float, min_seg: int, max_int: int, cyber_weight: float):
     """
     Welch t tests between the two sides of every candidate breakpoint.
 
@@ -310,49 +262,30 @@ def _segment_tests(x, eps, min_seg, max_int, cyber_weight):
         the candidate positions, and the t statistic and degrees of freedom per candidate and j (NaN: the window does
         not fit)
     """
-    n = x.shape[0]
-    ps = np.empty(n)
-    pss = np.empty(n)
-    global_mean = 0.0
-    m2 = 0.0
-    for i in range(n):
-        diff = x[i] - global_mean
-        global_mean = global_mean + diff / (i + 1)
-        m2 = m2 + diff * (x[i] - global_mean)
-        if i == 0:
-            ps[0] = x[0]
-            pss[0] = x[0] * x[0]
-        else:
-            ps[i] = ps[i - 1] + x[i]
-            pss[i] = pss[i - 1] + x[i] * x[i]
-    global_var = m2 / (n - 1)
-    global_var = max(global_var, _EPS1)
-    cand = []
-    for i in range(n - 1):
-        if abs(x[i + 1] - x[i]) > eps and i > min_seg and i < n - min_seg - 1:
-            cand.append(i)
-    nj = max_int - min_seg + 1
-    tt = np.full((len(cand), nj), np.nan)
-    dof = np.full((len(cand), nj), np.nan)
-    for c in range(len(cand)):
-        i = cand[c]
-        j = min_seg
-        while j <= max_int and (i + j + 1) < n and (i - j - 1) >= 0:
-            nn = float(j) + cyber_weight - 1.0
-            mean_left = (ps[i] - ps[i - j - 1]) / (j + 1)
-            var_left = (pss[i] - pss[i - j - 1]) - (j + 1) * mean_left * mean_left
-            var_left = (var_left + cyber_weight * global_var) / nn
-            mean_right = (ps[i + j + 1] - ps[i]) / (j + 1)
-            var_right = (pss[i + j + 1] - pss[i]) - (j + 1) * mean_right * mean_right
-            var_right = (var_right + cyber_weight * global_var) / nn
-            tt[c, j - min_seg] = abs(mean_left - mean_right) / math.sqrt(
-                var_left / (nn + 1.0) + var_right / (nn + 1.0) + _EPS1
-            )
-            a = var_left / (nn + 1.0)
-            b = var_right / (nn + 1.0)
-            dof[c, j - min_seg] = (a + b) * (a + b) / ((a * a) / nn + (b * b) / nn)
-            j += 1
-    return np.array(cand, dtype=np.int64), tt, dof
+    n = len(x)
+    ps, pss = np.cumsum(x), np.cumsum(x * x)
+    global_var = max(float(np.var(x, ddof=1)), _EPS1)
+    jumps = np.flatnonzero(np.abs(np.diff(x)) > eps)
+    cand = jumps[(jumps > min_seg) & (jumps < n - min_seg - 1)]
+    widths = range(min_seg, max_int + 1)
+    tt = np.full((len(cand), len(widths)), np.nan)
+    dof = np.full_like(tt, np.nan)
+    for k, j in enumerate(widths):
+        fit = (cand + j + 1 < n) & (cand - j - 1 >= 0)
+        c = cand[fit]
+        nn = j + cyber_weight - 1.0
+
+        def side(lo, hi, j=j, nn=nn):  # mean and shrunk variance of x[lo + 1 .. hi], j + 1 values
+            mean = (ps[hi] - ps[lo]) / (j + 1)
+            var = (pss[hi] - pss[lo]) - (j + 1) * mean * mean
+            return mean, (var + cyber_weight * global_var) / nn
+
+        mean_left, var_left = side(c - j - 1, c)
+        mean_right, var_right = side(c, c + j + 1)
+        a, b = var_left / (nn + 1.0), var_right / (nn + 1.0)
+        tt[fit, k] = np.abs(mean_left - mean_right) / np.sqrt(a + b + _EPS1)
+        dof[fit, k] = (a + b) * (a + b) / ((a * a) / nn + (b * b) / nn)
+    return cand, tt, dof
 
 
 @numba.njit(cache=True, nogil=True)
@@ -405,7 +338,8 @@ def _breakpoint_statistic(x: np.ndarray, min_seg: int) -> np.ndarray:
     m = len(x)
     stat = np.zeros(m)
     eps = np.quantile(np.abs(np.diff(x)), 0.75)
-    cand, tt, dof = _segment_tests(x, eps, min_seg, max(_SEG_MAX_INT, min_seg + 5), _SEG_CYBER_WEIGHT)
+    max_int = max(_SEG_MAX_INT, min_seg + 5)
+    cand, tt, dof = _segment_tests(x, eps, min_seg, max_int, _SEG_CYBER_WEIGHT)
     if len(cand):
         p = np.full(tt.shape, np.nan)
         ok = ~np.isnan(tt)
@@ -584,7 +518,12 @@ def call_cnvs(bins: pd.DataFrame, sini: np.ndarray, params: CohortCnvParams, thr
     with ThreadPoolExecutor(max(1, threads)) as pool:  # numba / scipy release the GIL
         per_chrom = list(pool.map(lambda span: one(*span), spans))
     rows = [r for chrom_rows in per_chrom for r in chrom_rows]
-    return pd.DataFrame(rows, columns=["chrom", "start", "end", "bin_start", "bin_end", "median", "mean"])
+    cnvs = pd.DataFrame(rows, columns=["chrom", "start", "end", "bin_start", "bin_end", "median", "mean"])
+    # typed also without calls, so that the calls of several samples concatenate with these types
+    return cnvs.astype(
+        {"chrom": object, "start": np.int64, "end": np.int64, "bin_start": np.int64, "bin_end": np.int64}
+        | {"median": np.float64, "mean": np.float64}
+    )
 
 
 def integer_copy_numbers(cnvs: pd.DataFrame, x_norm: np.ndarray, sample_idx: int, params: CohortCnvParams) -> list[str]:

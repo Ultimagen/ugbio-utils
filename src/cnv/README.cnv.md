@@ -70,24 +70,24 @@ call_cohort_cnvs --cohort cohort.parquet --ploidy cohort.ploidy --out-dir out
 
 - `--cohort` - the cohort of read counts, a parquet made by `build_cohort_counts` (below)
 - `--bedgraph` - per-base depth of the reads with MAPQ >= 1 (mosdepth per-base; plain or bgzip), averaged
-  over each cohort bin as `bedtools map -o mean` does (the mean of the records overlapping the bin, not length-weighted;
-  the cohort holds the same values). The bins must have this definition: mosdepth `--by` means differ
+  over each cohort bin with `bedtools map -o mean` (the mean of the records overlapping the bin, not length-weighted;
+  the cohort holds the same values). Sorted, with the chromosomes in the order of the cohort. The bins must have this definition: mosdepth `--by` means differ
   Several bedGraphs of the sample (e.g. per lane): their bin means are summed
   Depth-0 records are skipped (`awk '$4 > 0'`): the bedGraphs of the sequencing data, which the cohorts are built
   from, have none, and mosdepth's `per-base.bed.gz` has them; both give the same means, so either can be given
 - `--ploidy` - chrX ploidy of the cohort samples and then of the sample (1 male, 2 female), one per line; without it
   the ploidy is estimated from the chrX coverage (as `normalize_reads_count.R` without `--ploidy`)
 - `--mod-cnv` / `--no-mod-cnv` - also call moderate CNVs (CN1.5 / CN2.5), default on; `--min-width` (bins, default 2)
-- `--threads` - decompression (`bgzip -@`), bedGraph parsing and the local modeling, default all cores
-- Outputs in `--out-dir`, for every called sample `S`: `S.cnvs.csv` (calls of the sample, as cn.mops `cnvs()`),
-  `S.cnvs.bed` (the `process_cnvs` input), `S.cov.bed` (normalized coverage), `S.raw.cov.bed` (coverage before
+- `--threads` - decompression (`bgzip -@`) and the local modeling, default all cores
+- Outputs in `--out-dir`, for every called sample `S`: `S.cnvs.bed` (the calls, the `process_cnvs` input), `S.cov.bed` (normalized coverage), `S.raw.cov.bed` (coverage before
   normalization); and `cohort.cov.bed` (mean normalized coverage). The BEDs are as rtracklayer `export.bed` writes
   them: the value is in column 5
 
 #### `build_cohort_counts`
-Builds a cohort for `call_cohort_cnvs` from the per-base depth of its samples (replaces
-`convert_bedGraph_to_Granges.R` and `create_reads_count_cohort_matrix.R`): the chromosomes of the fasta index tiled with
-`--window-length` bins (the last bin cut at the chromosome end), and the mean depth of every sample in every bin.
+Builds a cohort for `call_cohort_cnvs` from the per-base depth of its samples: the chromosomes of the fasta index tiled
+with `--window-length` bins (`bedtools makewindows`), and the mean depth of every sample in every bin (`bedtools map`,
+as for `call_cohort_cnvs --bedgraph`; about 15-20 minutes per 40x sample, the samples run in parallel, about two threads
+each).
 
 ```bash
 build_cohort_counts --bedgraphs A.per-base.bed.gz B.per-base.bed.gz --sample-names A B \
