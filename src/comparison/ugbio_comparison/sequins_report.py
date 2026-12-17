@@ -123,7 +123,7 @@ def build_report(args: argparse.Namespace) -> tuple[str, pd.DataFrame]:
         "<ul>" + "".join(f"<li>{html.escape(c)}</li>" for c in args.input_crams) + "</ul>",
         f"<p>Downsampled to {args.target_coverage}x</p>",
         "<h2>Detected spikes</h2>",
-        "<p>A sequins spike is detected when its depth at each truth-variant sites "
+        "<p>A sequins spike is detected when its depth at each truth-variant site "
         f"is above {args.min_site_depth}.</p>",
         f"<p>Detected: {html.escape(' '.join(names))}</p>" if names else "<p>No sequins spike was detected.</p>",
         _table(summary),
