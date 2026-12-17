@@ -27,7 +27,7 @@ def _in_regions(pos: int, end: int, regions: list[tuple[int, int]]) -> bool:
     """Check whether a record overlaps any of the given regions.
 
     For gVCF reference blocks ``end`` is INFO/END, so a block that starts outside a PAR but
-    extends into it counts as PAR and is left unchanged.
+    extends into it overlaps it.
 
     Parameters
     ----------
@@ -44,6 +44,80 @@ def _in_regions(pos: int, end: int, regions: list[tuple[int, int]]) -> bool:
         True if ``[pos, end]`` overlaps at least one region.
     """
     return any(s < end and pos <= e for s, e in regions)
+
+
+def _split_at_regions(pos: int, end: int, regions: list[tuple[int, int]]) -> list[tuple[int, int, bool]]:
+    """Split a record span at region boundaries.
+
+    Parameters
+    ----------
+    pos : int
+        1-based start.
+    end : int
+        1-based inclusive end.
+    regions : list[tuple[int, int]]
+        0-based half-open ``(start, end)`` intervals.
+
+    Returns
+    -------
+    list[tuple[int, int, bool]]
+        1-based inclusive ``(start, end, in_region)`` segments covering ``[pos, end]`` in order.
+    """
+    segments = []
+    current = pos
+    for start, stop in sorted(regions):
+        first, last = max(pos, start + 1), min(end, stop)
+        if first > last:
+            continue
+        if current < first:
+            segments.append((current, first - 1, False))
+        segments.append((first, last, True))
+        current = last + 1
+    if current <= end:
+        segments.append((current, end, False))
+    return segments
+
+
+def _split_block(
+    variant: pysam.VariantRecord, par_regions: list[tuple[int, int]], reference: pysam.FastaFile
+) -> list[pysam.VariantRecord]:
+    """Split a gVCF block at the PAR boundaries; pieces outside the PARs are converted to haploid.
+
+    Each new piece gets the reference base at its start as REF, so joint calling sees valid blocks.
+
+    Parameters
+    ----------
+    variant : pysam.VariantRecord
+        gVCF reference block (has INFO/END) that overlaps a PAR interval.
+    par_regions : list[tuple[int, int]]
+        0-based half-open PAR intervals on the block's contig.
+    reference : pysam.FastaFile
+        Reference genome of the gVCF.
+
+    Returns
+    -------
+    list[pysam.VariantRecord]
+        The pieces, in order.
+
+    Raises
+    ------
+    ValueError
+        If the reference base at the block start does not match its REF (wrong reference).
+    """
+    ref_base = reference.fetch(variant.chrom, variant.start, variant.start + 1).upper()
+    if ref_base != variant.ref.upper():
+        raise ValueError(
+            f"Reference base {ref_base!r} at {variant.chrom}:{variant.pos} does not match REF {variant.ref!r}"
+        )
+    pieces = []
+    for start, end, in_par in _split_at_regions(variant.pos, variant.stop, par_regions):
+        piece = variant.copy()
+        if start != variant.pos:
+            piece.ref = reference.fetch(variant.chrom, start - 1, start).upper()
+            piece.start = start - 1
+        piece.stop = end
+        pieces.append(piece if in_par else _convert_to_haploid(piece))
+    return pieces
 
 
 def _read_par_regions(par_regions: str) -> dict[str, list[tuple[int, int]]]:
@@ -80,9 +154,7 @@ def _haploid_pls(hom_pls: list[int]) -> list[int]:
     """Compute haploid PLs from the homozygous diploid PLs.
 
     The homozygous likelihoods are renormalized, phred-scaled (capped at 3000) and shifted so the
-    minimum is 0. Plain Python rather than numpy: arrays have 2-3 elements, so numpy call overhead
-    dominates. ``round()`` is round-half-to-even like ``np.rint``, so results match the numpy
-    implementation.
+    minimum is 0.
 
     Parameters
     ----------
@@ -178,8 +250,12 @@ def _ensure_tabix_index(input_vcf: str) -> None:
         VcfUtils().index_vcf(input_vcf)
 
 
-def _write_converted_contig(out, reader: pysam.VariantFile, contig: str, par_regions: list[tuple[int, int]]) -> None:
+def _write_converted_contig(
+    out, reader: pysam.VariantFile, contig: str, par_regions: list[tuple[int, int]], reference: pysam.FastaFile
+) -> None:
     """Write the records of a sex chromosome, converting those that do not overlap a PAR interval.
+
+    gVCF blocks that cross a PAR boundary are split there; other records overlapping a PAR are unchanged.
 
     Parameters
     ----------
@@ -191,12 +267,19 @@ def _write_converted_contig(out, reader: pysam.VariantFile, contig: str, par_reg
         Sex chromosome to process.
     par_regions : list[tuple[int, int]]
         0-based half-open PAR intervals on ``contig``; empty to convert the whole contig.
+    reference : pysam.FastaFile
+        Reference genome, for the REF base of split blocks.
     """
     if not par_regions:
         logger.warning(f"No PAR intervals for {contig} in the PAR BED: converting the whole contig to haploid")
     for variant in reader.fetch(contig):
-        in_par = _in_regions(variant.pos, variant.stop, par_regions)
-        out.write(str(variant if in_par else _convert_to_haploid(variant)).encode())
+        if not _in_regions(variant.pos, variant.stop, par_regions):
+            records = [_convert_to_haploid(variant)]
+        elif variant.rlen > len(variant.ref):  # gVCF block (INFO/END past REF); pysam hides END from info
+            records = _split_block(variant, par_regions, reference)
+        else:
+            records = [variant]
+        out.write("".join(map(str, records)).encode())
 
 
 def _copy_contigs(out, input_vcf: str, contigs: list[str], regions_bed: str) -> None:
@@ -222,7 +305,7 @@ def _copy_contigs(out, input_vcf: str, contigs: list[str], regions_bed: str) -> 
 
 
 def _convert_by_contig(
-    input_vcf: str, output_vcf: str, par_by_sex_chromosome: dict[str, list[tuple[int, int]]]
+    input_vcf: str, output_vcf: str, par_by_sex_chromosome: dict[str, list[tuple[int, int]]], reference: str
 ) -> None:
     """Convert the sex chromosomes and copy all other contigs into a bgzipped output VCF.
 
@@ -237,6 +320,8 @@ def _convert_by_contig(
         Path to the bgzipped output VCF.
     par_by_sex_chromosome : dict[str, list[tuple[int, int]]]
         Sex chromosome -> its 0-based half-open PAR intervals (empty list if none).
+    reference : str
+        Path to the reference FASTA (indexed).
 
     Raises
     ------
@@ -245,6 +330,7 @@ def _convert_by_contig(
     """
     with (
         pysam.VariantFile(input_vcf) as reader,
+        pysam.FastaFile(reference) as fasta,
         open(output_vcf, "wb") as out_fh,
         tempfile.TemporaryDirectory() as tmpdir,
     ):
@@ -258,7 +344,7 @@ def _convert_by_contig(
             for group_index, (sex_chromosome, group) in enumerate(runs):
                 if sex_chromosome:
                     for contig in group:
-                        _write_converted_contig(out, reader, contig, par_by_sex_chromosome[contig])
+                        _write_converted_contig(out, reader, contig, par_by_sex_chromosome[contig], fasta)
                 else:
                     _copy_contigs(out, input_vcf, list(group), os.path.join(tmpdir, f"copy_{group_index}.bed"))
         finally:
@@ -271,11 +357,13 @@ def convert_haploid_regions(
     input_vcf: str,
     output_vcf: str,
     par_regions: str,
+    reference: str,
     sex_chromosomes: list[str] | tuple[str, ...] = DEFAULT_SEX_CHROMOSOMES,
 ) -> None:
     """Convert genotypes on sex chromosomes outside the PAR regions to haploid.
 
-    Records (including gVCF blocks) overlapping a PAR interval are left unchanged. A sex chromosome
+    Records overlapping a PAR interval are left unchanged, except gVCF blocks that cross a PAR boundary:
+    they are split at the boundary and the pieces outside the PAR are converted. A sex chromosome
     with no BED intervals is converted in full. Only sex chromosomes are parsed; records on other
     contigs are copied as raw text with tabix, which is much faster for whole-genome (base-pair
     resolution) gVCFs.
@@ -290,6 +378,8 @@ def convert_haploid_regions(
     par_regions : str
         PAR regions BED (0-based, half-open; assembly-specific). Every BED contig must be one of
         ``sex_chromosomes``.
+    reference : str
+        Reference FASTA of the input (with .fai), for the REF base of split gVCF blocks.
     sex_chromosomes : list[str] | tuple[str, ...], optional
         Contigs to convert to haploid outside the PARs, by default ``DEFAULT_SEX_CHROMOSOMES``.
 
@@ -297,7 +387,7 @@ def convert_haploid_regions(
     ------
     ValueError
         If the PAR BED is empty or has contigs outside ``sex_chromosomes``, or the input is not a
-        single-sample bgzipped VCF.
+        single-sample bgzipped VCF, or a split block's REF does not match ``reference``.
     """
     regions_by_chrom = _read_par_regions(par_regions)
     unexpected_contigs = sorted(set(regions_by_chrom) - set(sex_chromosomes))
@@ -306,7 +396,7 @@ def convert_haploid_regions(
     par_by_sex_chromosome = {contig: regions_by_chrom.get(contig, []) for contig in sex_chromosomes}
 
     _ensure_tabix_index(input_vcf)
-    _convert_by_contig(input_vcf, output_vcf, par_by_sex_chromosome)
+    _convert_by_contig(input_vcf, output_vcf, par_by_sex_chromosome, reference)
 
 
 def main(argv: list[str] | None = None) -> None:
@@ -323,6 +413,7 @@ def main(argv: list[str] | None = None) -> None:
     parser.add_argument("--input_vcf", required=True)
     parser.add_argument("--output_vcf", required=True)
     parser.add_argument("--par_regions", required=True, help="PAR regions BED file (0-based, half-open)")
+    parser.add_argument("--reference", required=True, help="Reference FASTA (with .fai) of the input VCF")
     parser.add_argument(
         "--sex_chromosomes",
         nargs="+",
@@ -330,7 +421,9 @@ def main(argv: list[str] | None = None) -> None:
         help="Contigs to convert to haploid outside the PARs (default: %(default)s)",
     )
     args = parser.parse_args(argv)
-    convert_haploid_regions(args.input_vcf, args.output_vcf, args.par_regions, sex_chromosomes=args.sex_chromosomes)
+    convert_haploid_regions(
+        args.input_vcf, args.output_vcf, args.par_regions, args.reference, sex_chromosomes=args.sex_chromosomes
+    )
 
 
 if __name__ == "__main__":

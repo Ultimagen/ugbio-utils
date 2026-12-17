@@ -5,6 +5,7 @@ from ugbio_filtering.convert_haploid_regions import (
     _haploid_pls,
     _in_regions,
     _read_par_regions,
+    _split_at_regions,
     convert_haploid_regions,
 )
 
@@ -62,6 +63,18 @@ def _write_par_bed(tmp_path, intervals=_HG38_PAR):
     return str(par_bed)
 
 
+@pytest.fixture
+def reference(tmp_path):
+    """30 kb of 'A' per contig, with 'C' at 10001 and 'G' at 20001 (1-based) to check split-block REFs."""
+    seq = ["A"] * 30000
+    seq[10000], seq[20000] = "C", "G"
+    seq = "".join(seq)
+    fasta = tmp_path / "ref.fa"
+    fasta.write_text("".join(f">{chrom}\n{seq}\n" for chrom in ("chrX", "chrY", "chr1")))
+    pysam.faidx(str(fasta))
+    return str(fasta)
+
+
 class TestInRegions:
     def test_inside_par(self):
         assert _in_regions(50000, 50000, _CHRX_PAR) is True
@@ -87,6 +100,19 @@ class TestInRegions:
 
     def test_no_regions(self):
         assert _in_regions(1000000, 1000000, []) is False
+
+    @pytest.mark.parametrize(
+        ("pos", "end", "expected"),
+        [
+            (9500, 10500, [(9500, 10000, False), (10001, 10500, True)]),
+            (15000, 25000, [(15000, 20000, True), (20001, 25000, False)]),
+            (5000, 25000, [(5000, 10000, False), (10001, 20000, True), (20001, 25000, False)]),
+            (10001, 20000, [(10001, 20000, True)]),
+            (25000, 26000, [(25000, 26000, False)]),
+        ],
+    )
+    def test_split_at_regions(self, pos, end, expected):
+        assert _split_at_regions(pos, end, [(10000, 20000)]) == expected
 
     def test_read_par_regions(self, tmp_path):
         par_bed = tmp_path / "par.bed"
@@ -156,7 +182,7 @@ class TestConvertHaploidRegions:
         ("chrY", 3000000, (0, 0), [0, 30, 300], 3000100),
     )
 
-    def test_nonpar_converted_par_preserved(self, tmp_path):
+    def test_nonpar_converted_par_preserved(self, tmp_path, reference):
         records = [
             ("chr1", 1000000, (0, 1), [30, 0, 40]),
             ("chrX", 15000, (1, 1), [60, 30, 0]),
@@ -165,98 +191,125 @@ class TestConvertHaploidRegions:
         input_vcf = _write_vcf(tmp_path / "input.vcf.gz", records)
         output_vcf = tmp_path / "output.vcf.gz"
 
-        convert_haploid_regions(input_vcf, str(output_vcf), _write_par_bed(tmp_path))
+        convert_haploid_regions(input_vcf, str(output_vcf), _write_par_bed(tmp_path), reference)
 
         assert [len(r[5]) for r in _records(output_vcf)] == [3, 3, 2]
 
-    def test_gvcf_blocks_overlapping_par_preserved(self, tmp_path):
+    def test_gvcf_blocks_split_at_par_boundaries(self, tmp_path, reference):
         records = [
-            ("chrX", 5000, (0, 0), [0, 30, 300], 9000),  # ends before PAR1 -> converted
-            ("chrX", 9500, (0, 0), [0, 30, 300], 10500),  # starts before PAR1, ends inside -> preserved
-            ("chrX", 2781000, (0, 0), [0, 30, 300], 2782000),  # starts inside PAR1, ends after -> preserved
-            ("chrX", 2782000, (0, 0), [0, 30, 300], 2783000),  # after PAR1 -> converted
-            ("chrX", 155700000, (0, 0), [0, 30, 300], 155800000),  # runs into PAR2 -> preserved
+            ("chrX", 5000, (0, 0), [0, 30, 300], 9000),  # ends before the PAR -> converted
+            ("chrX", 9500, (0, 0), [0, 30, 300], 10500),  # runs into the PAR -> split
+            ("chrX", 15000, (0, 0), [0, 30, 300], 25000),  # runs out of the PAR -> split
+            ("chrY", 5000, (0, 0), [0, 30, 300], 25000),  # spans the PAR -> split in three
         ]
         input_vcf = _write_vcf(tmp_path / "input.vcf.gz", records)
+        par_bed = _write_par_bed(tmp_path, [("chrX", 10000, 20000), ("chrY", 10000, 20000)])
         output_vcf = tmp_path / "output.vcf.gz"
 
-        convert_haploid_regions(input_vcf, str(output_vcf), _write_par_bed(tmp_path))
+        convert_haploid_regions(input_vcf, str(output_vcf), par_bed, reference)
 
-        converted, preserved = ((0,), (0, 300)), ((0, 0), (0, 30, 300))
+        haploid, diploid = ((0,), (0, 300)), ((0, 0), (0, 30, 300))
         expected = [
-            (9000, *converted),
-            (10500, *preserved),
-            (2782000, *preserved),
-            (2783000, *converted),
-            (155800000, *preserved),
+            ("chrX", 5000, 9000, "A", *haploid),
+            ("chrX", 9500, 10000, "A", *haploid),
+            ("chrX", 10001, 10500, "C", *diploid),
+            ("chrX", 15000, 20000, "A", *diploid),
+            ("chrX", 20001, 25000, "G", *haploid),
+            ("chrY", 5000, 10000, "A", *haploid),
+            ("chrY", 10001, 20000, "C", *diploid),
+            ("chrY", 20001, 25000, "G", *haploid),
         ]
-        assert [(stop, gt, pl) for _, _, stop, gt, _, pl in _records(output_vcf)] == expected
+        with pysam.VariantFile(str(output_vcf)) as reader:
+            actual = [(r.chrom, r.pos, r.stop, r.ref, r.samples[0]["GT"], r.samples[0]["PL"]) for r in reader]
+        assert actual == expected
 
-    def test_other_contigs_copied_verbatim(self, tmp_path):
+    def test_non_block_record_overlapping_par_unchanged(self, tmp_path, reference):
+        vcf_path = tmp_path / "del.vcf"
+        vcf_path.write_text(str(_make_header()) + "chrX\t9999\t.\tAAC\tA\t0\t.\t.\tGT:GQ:PL\t1/1:30:60,30,0\n")
+        input_vcf = str(vcf_path) + ".gz"
+        pysam.tabix_compress(str(vcf_path), input_vcf)
+        pysam.tabix_index(input_vcf, preset="vcf")
+        output_vcf = tmp_path / "output.vcf.gz"
+
+        convert_haploid_regions(
+            input_vcf, str(output_vcf), _write_par_bed(tmp_path, [("chrX", 10000, 20000)]), reference
+        )
+
+        assert [(r[3], r[5]) for r in _records(output_vcf)] == [((1, 1), (60, 30, 0))]
+
+    def test_split_block_reference_mismatch_raises(self, tmp_path, reference):
+        # REF 'A' at 10001, where the reference has 'C'
+        input_vcf = _write_vcf(tmp_path / "input.vcf.gz", [("chrX", 10001, (0, 0), [0, 30, 300], 25000)])
+        par_bed = _write_par_bed(tmp_path, [("chrX", 10000, 20000)])
+
+        with pytest.raises(ValueError, match="does not match REF"):
+            convert_haploid_regions(input_vcf, str(tmp_path / "out.vcf.gz"), par_bed, reference)
+
+    def test_other_contigs_copied_verbatim(self, tmp_path, reference):
         input_vcf = _write_vcf(tmp_path / "input.vcf.gz", self._MIXED_RECORDS)
         output_vcf = str(tmp_path / "output.vcf.gz")
 
-        convert_haploid_regions(input_vcf, output_vcf, _write_par_bed(tmp_path))
+        convert_haploid_regions(input_vcf, output_vcf, _write_par_bed(tmp_path), reference)
 
         def body_lines(path):
             with pysam.BGZFile(path) as fh:
                 return [line for line in fh.read().decode().splitlines() if not line.startswith("#")]
 
         assert body_lines(output_vcf)[:2] == body_lines(input_vcf)[:2]  # chr1 copied as raw text
-        assert [r[3] for r in _records(output_vcf)] == [(0, 1), (0, 0), (0,), (0, 0), (1,), (0,)]
+        assert [r[3] for r in _records(output_vcf)] == [(0, 1), (0, 0), (0,), (0,), (0, 0), (1,), (0,)]
 
     @pytest.mark.parametrize("existing_index", [None, "csi"])
-    def test_missing_tbi_is_created_next_to_input(self, tmp_path, existing_index):
+    def test_missing_tbi_is_created_next_to_input(self, tmp_path, existing_index, reference):
         input_vcf = _write_vcf(tmp_path / "input.vcf.gz", self._MIXED_RECORDS)
         par_bed = _write_par_bed(tmp_path)
         expected = tmp_path / "expected.vcf.gz"
-        convert_haploid_regions(input_vcf, str(expected), par_bed)
+        convert_haploid_regions(input_vcf, str(expected), par_bed, reference)
 
         (tmp_path / "input.vcf.gz.tbi").unlink()
         if existing_index == "csi":
             pysam.tabix_index(input_vcf, preset="vcf", csi=True)
         output_vcf = tmp_path / "output.vcf.gz"
-        convert_haploid_regions(input_vcf, str(output_vcf), par_bed)
+        convert_haploid_regions(input_vcf, str(output_vcf), par_bed, reference)
 
         assert (tmp_path / "input.vcf.gz.tbi").exists()
         assert _records(output_vcf) == _records(expected)
 
-    def test_uncompressed_vcf_raises(self, tmp_path):
+    def test_uncompressed_vcf_raises(self, tmp_path, reference):
         plain_vcf = _write_vcf(tmp_path / "plain.vcf", self._MIXED_RECORDS)
 
         with pytest.raises(ValueError, match="Expected a bgzipped VCF"):
-            convert_haploid_regions(plain_vcf, str(tmp_path / "out.vcf.gz"), _write_par_bed(tmp_path))
+            convert_haploid_regions(plain_vcf, str(tmp_path / "out.vcf.gz"), _write_par_bed(tmp_path), reference)
 
-    def test_sex_chromosome_without_par_intervals_converted_in_full(self, tmp_path):
+    def test_sex_chromosome_without_par_intervals_converted_in_full(self, tmp_path, reference):
         records = [("chrX", 5000000, (1, 1), [60, 30, 0]), ("chrY", 15000, (1, 1), [60, 30, 0])]
         input_vcf = _write_vcf(tmp_path / "input.vcf.gz", records)
         # no chrY intervals: chrY 15000 is not PAR
         par_bed = _write_par_bed(tmp_path, [("chrX", 10000, 2781479)])
         output_vcf = tmp_path / "output.vcf.gz"
 
-        convert_haploid_regions(input_vcf, str(output_vcf), par_bed)
+        convert_haploid_regions(input_vcf, str(output_vcf), par_bed, reference)
 
         assert [(r[0], len(r[5])) for r in _records(output_vcf)] == [("chrX", 2), ("chrY", 2)]
 
-    def test_par_bed_contig_outside_sex_chromosomes_raises(self, tmp_path):
+    def test_par_bed_contig_outside_sex_chromosomes_raises(self, tmp_path, reference):
         input_vcf = _write_vcf(tmp_path / "input.vcf.gz", [("chr1", 1000000, (0, 1), [30, 0, 40])])
         par_bed = _write_par_bed(tmp_path, [("chrX", 10000, 2781479), ("chr1", 0, 100)])
 
         with pytest.raises(ValueError, match=r"PAR BED contigs \['chr1'\]"):
-            convert_haploid_regions(input_vcf, str(tmp_path / "out.vcf.gz"), par_bed)
+            convert_haploid_regions(input_vcf, str(tmp_path / "out.vcf.gz"), par_bed, reference)
 
-    def test_custom_sex_chromosomes(self, tmp_path):
+    def test_custom_sex_chromosomes(self, tmp_path, reference):
         records = [("chrX", 5000000, (1, 1), [60, 30, 0]), ("chr1", 1000000, (1, 1), [60, 30, 0])]
         input_vcf = _write_vcf(tmp_path / "input.vcf.gz", records)
         par_bed = _write_par_bed(tmp_path, [("chr1", 0, 100)])
         output_vcf = tmp_path / "output.vcf.gz"
 
-        convert_haploid_regions(input_vcf, str(output_vcf), par_bed, sex_chromosomes=["chr1"])
+        convert_haploid_regions(input_vcf, str(output_vcf), par_bed, reference, sex_chromosomes=["chr1"])
 
         assert [(r[0], len(r[5])) for r in _records(output_vcf)] == [("chrX", 3), ("chr1", 2)]
 
-    def test_multi_sample_raises(self, tmp_path):
+    def test_multi_sample_raises(self, tmp_path, reference):
         vcf_path = _write_vcf(tmp_path / "multi.vcf.gz", [], samples=("SAMPLE1", "SAMPLE2"))
 
         with pytest.raises(ValueError, match="Expected single-sample VCF"):
-            convert_haploid_regions(vcf_path, str(tmp_path / "out.vcf.gz"), _write_par_bed(tmp_path))
+            convert_haploid_regions(vcf_path, str(tmp_path / "out.vcf.gz"), _write_par_bed(tmp_path), reference)
