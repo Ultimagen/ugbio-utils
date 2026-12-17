@@ -1,3 +1,5 @@
+from collections import Counter, defaultdict
+
 from ugbio_consensus import duplex_metrics
 from ugbio_consensus.duplex_metrics import DUPLEX, SINGLE_STRAND, SINGLETON, classify_family
 
@@ -27,3 +29,19 @@ def test_merge_intervals_disjoint():
 
 def test_categories_order():
     assert duplex_metrics.CATEGORIES == (DUPLEX, SINGLE_STRAND, SINGLETON)
+
+
+def test_incremental_depth_sweep_matches_a_single_sweep():
+    segments = [(0, 10), (5, 20), (5, 8), (30, 40), (35, 50), (18, 60), (100, 110)]
+    once, chunked = defaultdict(int), defaultdict(int)
+    sweep = duplex_metrics._DepthSweep(once)
+    for s in segments:
+        sweep.add(*s)
+    sweep.advance()
+    sweep = duplex_metrics._DepthSweep(chunked)
+    for i, s in enumerate(segments):
+        sweep.add(*s)
+        # a boundary no later segment starts before
+        sweep.advance(min(seg[0] for seg in segments[i + 1 :]) if i + 1 < len(segments) else None)
+    per_base = Counter(Counter(b for s, e in segments for b in range(s, e)).values())
+    assert once == chunked == per_base

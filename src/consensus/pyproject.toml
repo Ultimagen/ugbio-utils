@@ -21,6 +21,7 @@ text = "Apache-2.0"
 [project.scripts]
 run_tests = "pytest:main"
 consensus_report = "ugbio_consensus.consensus_report:main"
+consensus_qc = "ugbio_consensus.consensus_qc:main"
 mark_duplicates_mi = "ugbio_consensus.mark_duplicates_mi:main"
 mark_duplex_consensus = "ugbio_consensus.mark_duplex_consensus:main"
 pair_consensus_reads = "ugbio_consensus.pair_consensus_reads:main"
