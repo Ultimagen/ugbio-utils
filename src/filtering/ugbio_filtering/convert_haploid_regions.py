@@ -14,9 +14,11 @@ import pysam
 from ugbio_core.logger import logger
 from ugbio_core.vcf_utils import VcfUtils
 
-# Floor for normalized probabilities before phred-scaling (avoids log10(0)); caps haploid PLs at 3000.
-_MIN_PROBABILITY = 1e-300
-_MAX_HAPLOID_PL = 3000
+# Same as eevee ug_postproc (MAX_CONFIDENCE in phred_utils.h): floor for normalized probabilities
+# before phred-scaling, which caps haploid PLs and GQ at 99.
+_MAX_CONFIDENCE = 1.0 - 1.25e-10
+_MIN_PROBABILITY = 1.0 - _MAX_CONFIDENCE
+_MAX_HAPLOID_PL = round(-10 * math.log10(_MIN_PROBABILITY))
 # Region end that covers any contig when copying whole contigs with tabix
 _MAX_CONTIG_LENGTH = 2**31 - 1
 # Contigs converted to haploid by default (hg38-style and b37-style names)
@@ -153,7 +155,7 @@ def _read_par_regions(par_regions: str) -> dict[str, list[tuple[int, int]]]:
 def _haploid_pls(hom_pls: list[int]) -> list[int]:
     """Compute haploid PLs from the homozygous diploid PLs.
 
-    The homozygous likelihoods are renormalized, phred-scaled (capped at 3000) and shifted so the
+    The homozygous likelihoods are renormalized, phred-scaled (capped at 99) and shifted so the
     minimum is 0.
 
     Parameters

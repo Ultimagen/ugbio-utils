@@ -155,7 +155,9 @@ class TestConvertToHaploid:
             call = _convert_to_haploid(next(reader)).samples[0]
         assert (call["GT"], call["PL"]) == ((0, 0), (0,))
 
-    @pytest.mark.parametrize(("pl_ref", "pl_alt"), [(0, 0), (0, 1), (0, 45), (45, 0), (12, 7), (0, 2999), (0, 5000)])
+    @pytest.mark.parametrize(
+        ("pl_ref", "pl_alt"), [(0, 0), (0, 1), (0, 45), (45, 0), (12, 7), (0, 98), (0, 99), (0, 100), (5000, 0)]
+    )
     def test_biallelic_fast_path_matches_general(self, tmp_path, pl_ref, pl_alt):
         _, gq, pls = self._convert(tmp_path, (0, 0), [pl_ref, 30, pl_alt])
         expected = _haploid_pls([pl_ref, pl_alt])
@@ -208,7 +210,7 @@ class TestConvertHaploidRegions:
 
         convert_haploid_regions(input_vcf, str(output_vcf), par_bed, reference)
 
-        haploid, diploid = ((0,), (0, 300)), ((0, 0), (0, 30, 300))
+        haploid, diploid = ((0,), (0, 99)), ((0, 0), (0, 30, 300))  # haploid PL capped at 99
         expected = [
             ("chrX", 5000, 9000, "A", *haploid),
             ("chrX", 9500, 10000, "A", *haploid),
