@@ -69,12 +69,12 @@ call_cohort_cnvs --cohort cohort.parquet --ploidy cohort.ploidy --out-dir out
 ```
 
 - `--cohort` - the cohort of read counts, a parquet made by `build_cohort_counts` (below)
-- `--bedgraph` - per-base depth of the reads with MAPQ >= 1 (mosdepth per-base; plain or bgzip), averaged
-  over each cohort bin with `bedtools map -o mean` (the mean of the records overlapping the bin, not length-weighted;
-  the cohort holds the same values). Sorted, with the chromosomes in the order of the cohort. The bins must have this definition: mosdepth `--by` means differ
-  Several bedGraphs of the sample (e.g. per lane): their bin means are summed
-  Depth-0 records are skipped (`awk '$4 > 0'`): the bedGraphs of the sequencing data, which the cohorts are built
-  from, have none, and mosdepth's `per-base.bed.gz` has them; both give the same means, so either can be given
+- `--bedgraph` - per-base depth of the reads with MAPQ >= 1 (mosdepth per-base output; plain or bgzip), sorted, with
+  the chromosomes in the order of the cohort. Each cohort bin gets the plain mean of the depths on the bedGraph lines
+  in the bin (`bedtools map -o mean`: every line counts once, whatever its length), the same values the cohort holds.
+  mosdepth's window output (`--by`) is a different number (the mean over the bin's bases), so it can't be used with
+  these cohorts. Lines with depth 0 are skipped, so mosdepth's per-base output, which has them, gives the same means
+  as the sequencing bedGraphs, which don't. Several bedGraphs of the sample (e.g. per lane): their bin means are summed
 - `--ploidy` - chrX ploidy of the cohort samples and then of the sample (1 male, 2 female), one per line; without it
   the ploidy is estimated from the chrX coverage (as `normalize_reads_count.R` without `--ploidy`)
 - `--mod-cnv` / `--no-mod-cnv` - also call moderate CNVs (CN1.5 / CN2.5), default on; `--min-width` (bins, default 2)
