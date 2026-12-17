@@ -1134,3 +1134,35 @@ def test_apply_multi_read_locus_filter_aneuploid_parametric(tf, coverage, n_per_
     assert (
         info["n_filtered_reads"] == reads_hot
     ), f"Expected {reads_hot} filtered reads, got {info['n_filtered_reads']} — {tag}"
+
+
+def test_write_filtered_signature_vcf_matches_alleles_and_uses_compressed_input(tmp_path):
+    """Records are matched on (chrom, pos, ref, alt), and a .vcf compressed by read_signature is still found."""
+    import pysam
+    from ugbio_mrd.mrd_utils import write_filtered_signature_vcf
+
+    vcf_lines = [
+        "##fileformat=VCFv4.2",
+        "##contig=<ID=chr1,length=1000>",
+        "#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO",
+        "chr1\t100\t.\tA\tC\t50\tPASS\t.",
+        "chr1\t100\t.\tA\tG\t200\tPASS\t.",
+        "chr1\t200\t.\tT\tC\t200\tPASS\t.",
+    ]
+    input_vcf = tmp_path / "sig.vcf"
+    input_vcf.write_text("\n".join(vcf_lines) + "\n")
+    # Mimic read_signature's _safe_tabix_index: compress to .vcf.gz and remove the original
+    pysam.tabix_index(str(input_vcf), preset="vcf", force=True)
+    assert not input_vcf.exists()
+
+    df_kept = pd.DataFrame(
+        {"chrom": ["chr1", "chr1"], "pos": [100, 200], "ref": ["A", "T"], "alt": ["G", "C"]}
+    ).set_index(["chrom", "pos"])
+    output_vcf = tmp_path / "final.vcf.gz"
+    n_written = write_filtered_signature_vcf(str(input_vcf), df_kept, str(output_vcf), filters_description="qual>100")
+
+    with pysam.VariantFile(str(output_vcf)) as vcf:
+        records = [(r.chrom, r.pos, r.ref, r.alts[0]) for r in vcf]
+    assert n_written == 2
+    assert records == [("chr1", 100, "A", "G"), ("chr1", 200, "T", "C")]
+    assert Path(f"{output_vcf}.tbi").exists()

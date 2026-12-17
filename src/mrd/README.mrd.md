@@ -71,6 +71,10 @@ $$p_i \times N < \text{thresh\_multi\_read\_pvalue} \quad \text{and} \quad k_i \
 
 The minimum-reads guard (`k ≥ 2`) prevents single-read loci from being removed; a single read is indistinguishable from background noise regardless of how small λ is.  Flagged loci are removed from **all reads of that signature type**.
 
+### Final Matched Signature VCF
+
+When a matched signature is given, `generate_report` writes `<basename>.matched_signature.final.vcf.gz` (+ `.tbi`): the input matched signature VCF restricted to the loci actually used for detection, i.e. after the `--signature-filter-query` (`norm_coverage`) filter and the noisy-loci and multi-read locus exclusions.  Its record count equals `signature_size` in `<basename>.detection_result.json`, and the applied filters are recorded in the `##ugbio_mrd_signature_filters` header line.  Note that `<basename>.signatures.parquet` holds all input signature loci, before these filters.
+
 ## QC Checks
 
 Up to six QC checks are displayed above the Assay Metrics in the report.  They do not force an Indeterminate call — they are informational flags.

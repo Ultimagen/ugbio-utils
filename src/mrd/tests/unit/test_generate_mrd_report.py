@@ -3,6 +3,7 @@ from pathlib import Path
 
 import numpy as np
 import pandas as pd
+import pysam
 import pytest
 import ugbio_mrd.generate_mrd_report as generate_mrd_report_module
 from ugbio_mrd.generate_mrd_report import (
@@ -334,6 +335,22 @@ def test_generate_mrd_report_with_multi_read_filter(output_path, resources_dir):
 
     qc_content = qc_html.read_text()
     assert "Multi-read" in qc_content or "multi-read" in qc_content.lower()
+
+    # The final matched signature VCF holds exactly the loci used for detection
+    final_vcf = Path(out_dir) / "multi_read_test.matched_signature.final.vcf.gz"
+    assert final_vcf.exists()
+    assert Path(f"{final_vcf}.tbi").exists()
+    detection_json = json.loads((Path(out_dir) / "multi_read_test.detection_result.json").read_text())
+    with pysam.VariantFile(str(final_vcf)) as vcf:
+        filters_meta = [r.value for r in vcf.header.records if r.key == "ugbio_mrd_signature_filters"]
+        n_final = sum(1 for _ in vcf)
+    with pysam.VariantFile(multi_read_inputs.matched_signature_vcf) as vcf:
+        n_input = sum(1 for _ in vcf)
+    assert n_final == detection_json["signature_size"]
+    assert 0 < n_final < n_input
+    assert len(filters_meta) == 1
+    assert "norm_coverage" in filters_meta[0]
+    assert "multi_read_locus" in filters_meta[0]
 
 
 def test_generate_mrd_report_multi_read_filter_skipped(output_path, mrd_report_inputs):
