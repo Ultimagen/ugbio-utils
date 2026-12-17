@@ -6,6 +6,7 @@ import numpy as np
 import pytest
 from ugbio_srsnv.srsnv_training import (
     _count_bases_in_interval_list,
+    _iter_intervals,
     count_homopolymer_runs_in_interval_list,
     count_str_loci_in_interval_list,
     homopolymer_run_length_histogram,
@@ -193,6 +194,29 @@ class TestIntervalCounters:
         fa, il, _n = tiny_ref
         # ACACAC = unit "AC" x3 -> 1 STR locus (>=2 copies)
         assert count_str_loci_in_interval_list(il, fa, min_unit=2, max_unit=6, min_copies=2) == 1
+
+    def test_overlapping_intervals_count_once(self, tiny_ref, tmp_path):
+        """Repeated, overlapping, adjacent-split and unsorted intervals count the disjoint union exactly once.
+
+        The FP numerators (featuremap_to_dataframe --per-class-counts-regions) merge regions, so the opportunity
+        denominators must too; otherwise a duplicated interval doubles them and halves the SNVQ prefactor.
+        """
+        fa, il, n = tiny_ref
+        messy = tmp_path / "messy.interval_list"
+        messy.write_text(
+            "@HD\tVN:1.0\n"
+            "chr1\t10\t18\t+\ta\n"  # unsorted
+            "chr1\t1\t18\t+\tdup\n"  # full duplicate of the reference interval
+            "chr1\t1\t6\t+\tb\n"  # overlaps
+            "chr1\t7\t9\t+\tc\n"  # adjacent to b
+        )
+        bed = tmp_path / "messy.bed"
+        bed.write_text("chr1\t0\t9\nchr1\t5\t18\nchr1\t0\t18\n")
+        for regions in (str(messy), str(bed)):
+            assert _count_bases_in_interval_list(regions) == n
+            assert homopolymer_run_length_histogram(regions, fa) == homopolymer_run_length_histogram(il, fa)
+            assert count_str_loci_in_interval_list(regions, fa, min_unit=2, max_unit=6, min_copies=2) == 1
+        assert list(_iter_intervals(str(messy))) == [("chr1", 1, 18)]
 
     def test_sparse_class_falls_back(self):
         mqual, label = _synth(n=8000)

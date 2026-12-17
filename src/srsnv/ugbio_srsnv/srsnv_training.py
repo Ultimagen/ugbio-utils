@@ -134,7 +134,32 @@ def _count_bases_in_interval_list(path: str) -> int:
 
 
 def _iter_intervals(path: str):
-    """Yield ``(chrom, start, end)`` (1-based closed) for each interval in an interval_list/.bed file.
+    """Yield the disjoint union of an interval_list/.bed file as ``(chrom, start, end)`` (1-based closed).
+
+    Overlapping and adjacent intervals are merged (per contig, sorted; contigs in first-appearance order), the
+    same normalization ``featuremap_to_dataframe --per-class-counts-regions`` applies to the FP numerators, so
+    a repeated or overlapping interval cannot inflate the opportunity denominators (bases, homopolymer runs,
+    STR loci) relative to the FP counts. For an already-disjoint, non-adjacent list this yields the input
+    intervals unchanged (sorted).
+    """
+    by_chrom: dict[str, list[tuple[int, int]]] = {}
+    for chrom, start, end in _iter_raw_intervals(path):
+        if end >= start:
+            by_chrom.setdefault(chrom, []).append((start, end))
+    for chrom, ivs in by_chrom.items():
+        ivs.sort()
+        cur_start, cur_end = ivs[0]
+        for start, end in ivs[1:]:
+            if start <= cur_end + 1:
+                cur_end = max(cur_end, end)
+            else:
+                yield chrom, cur_start, cur_end
+                cur_start, cur_end = start, end
+        yield chrom, cur_start, cur_end
+
+
+def _iter_raw_intervals(path: str):
+    """Yield ``(chrom, start, end)`` (1-based closed) for each interval line of an interval_list/.bed file.
 
     Accepts Picard ``.interval_list`` (1-based closed, header lines start with ``@``) and BED
     (0-based half-open); BED is normalized to 1-based closed (start+1).
