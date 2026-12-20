@@ -21,7 +21,7 @@ def run(tmp_path, genomes, medians, detected, h5s):
     argv = [
         "sequins_report", "--base-file-name", "sample1", "--output", str(tmp_path / "report.html"),
         "--input-crams", "s3://bucket/a.cram", "s3://bucket/b<x>.cram", "--target-coverage", "40",
-        "--min-median-depth", "5", "--genomes", *genomes, "--median-depths", *map(str, medians),
+        "--min-site-depth", "5", "--genomes", *genomes, "--median-depths", *map(str, medians),
         "--detected", *detected, "--concordance-h5s", *h5s, "--output-h5", str(tmp_path / "report.h5"),
     ]  # fmt: skip
     return (tmp_path / sequins_report.run(argv)).read_text()
@@ -92,6 +92,6 @@ def test_html_escaping(tmp_path):
 def test_mismatched_lengths_fail():
     with pytest.raises(SystemExit):
         sequins_report.parse_args(
-            ["--base-file-name", "x", "--min-median-depth", "5", "--input-crams", "a", "--target-coverage", "40",
+            ["--base-file-name", "x", "--min-site-depth", "5", "--input-crams", "a", "--target-coverage", "40",
              "--genomes", "a", "b", "--median-depths", "1", "--detected", "false"]
         )  # fmt: skip
