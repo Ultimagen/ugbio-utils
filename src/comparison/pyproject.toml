@@ -22,6 +22,7 @@ run_comparison_pipeline = "ugbio_comparison.run_comparison_pipeline:main"
 sv_comparison_pipeline = "ugbio_comparison.sv_comparison_pipeline:main"
 run_no_gt_report = "ugbio_comparison.run_no_gt_report:main"
 collect_sv_stats = "ugbio_comparison.sv_stats_collect:main"
+sequins_report = "ugbio_comparison.sequins_report:main"
 
 # The SigProfiler project (sigprofiler/) is separate, not part of this package
 [tool.setuptools.packages.find]
