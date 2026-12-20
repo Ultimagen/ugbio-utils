@@ -115,8 +115,6 @@ def test_normalize_input_errors():
         normalize_genomewide(np.where(np.eye(220, 3) > 0, np.nan, x), chrom, None)
     with pytest.raises(ValueError, match=r"samples without reads: \[1\]"):
         normalize_genomewide(x * [1, 0, 1], chrom, None)
-    with pytest.raises(ValueError, match="at least two samples"):
-        normalize_genomewide(x[:, :1], chrom, None)
     with pytest.raises(ValueError, match="integers"):
         normalize_genomewide(x, chrom, np.array([1.5, 2, 2]))
     with pytest.raises(ValueError, match="no sample with ploidy >= 2"):

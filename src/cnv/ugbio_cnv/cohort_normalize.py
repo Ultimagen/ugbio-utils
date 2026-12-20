@@ -136,8 +136,6 @@ def normalize_genomewide(
         raise ValueError("the read counts have NaN values")
     if (totals == 0).any():
         raise ValueError(f"samples without reads: {np.flatnonzero(totals == 0).tolist()} (columns)")
-    if nsamp < 2:  # noqa: PLR2004
-        raise ValueError("the cohort normalization needs at least two samples")
     auto = (chrom != chrx_name) & (chrom != chry_name)
     y = _scale_to_autosomes(x, auto)
     if (chrom == chrx_name).sum() <= 1:
