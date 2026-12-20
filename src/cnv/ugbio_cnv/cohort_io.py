@@ -8,18 +8,16 @@ Reading and writing the files of the cohort CNV caller.
 - bedgraph_bin_means: mean of the bedGraph values over each bin (bedtools map -c 4 -o mean)
 """
 
-import io
 import os
 import shlex
-import shutil
 import subprocess
 import tempfile
 
 import numpy as np
 import pandas as pd
 import pyarrow.parquet as pq
+from ugbio_core.exec_utils import print_and_execute
 
-_C_LOCALE = {**os.environ, "LC_ALL": "C"}  # byte-wise grep: much faster than UTF-8
 BIN_COLUMNS = ["chrom", "start", "end"]
 COHORT_COMPRESSION_LEVEL = 9  # zstd
 
@@ -86,16 +84,11 @@ def genome_bins(fasta_index: str, window_length: int, chromosomes: list[str] | N
         if missing:
             raise ValueError(f"{fasta_index}: no {missing}")
         fai = fai.set_index("chrom").loc[chromosomes].reset_index()
-    with tempfile.NamedTemporaryFile("w", suffix=".genome") as genome:
+    with tempfile.TemporaryDirectory() as tmp:
+        genome, windows = os.path.join(tmp, "genome.txt"), os.path.join(tmp, "windows.bed")
         fai.to_csv(genome, sep="\t", header=False, index=False)
-        genome.flush()
-        windows = subprocess.run(  # noqa: S603
-            [shutil.which("bedtools") or "bedtools", "makewindows", "-g", genome.name, "-w", str(window_length)],
-            capture_output=True,
-            text=True,
-            check=True,
-        ).stdout
-    bins = pd.read_csv(io.StringIO(windows), sep="\t", header=None, names=BIN_COLUMNS, dtype={0: str})
+        print_and_execute(f"bedtools makewindows -g {shlex.quote(genome)} -w {int(window_length)}", output_file=windows)
+        bins = pd.read_csv(windows, sep="\t", header=None, names=BIN_COLUMNS, dtype={0: str})
     bins["start"] += 1
     return bins
 
@@ -176,23 +169,31 @@ def bedgraph_bin_means(bedgraph: str, bins: pd.DataFrame, threads: int = 4) -> n
         depth_0 = "\t0(\\.0*)?$"
         q = shlex.quote
         pipe = (  # { grep ... || [ $? -eq 1 ]; }: grep exits 1 when it selects no line
-            f"set -o pipefail; {read} {q(bedgraph)}"
+            f"set -o pipefail; export LC_ALL=C; {read} {q(bedgraph)}"  # LC_ALL=C: byte-wise grep, much faster
             f" | {{ grep -E {q(chromosomes)} || [ $? -eq 1 ]; }}"
             f" | {{ grep -v -E {q(depth_0)} || [ $? -eq 1 ]; }}"
             f" | bedtools map -g {q(genome)} -a {q(bed)} -b stdin -c 4 -o mean"
         )
-        mapped = subprocess.run(  # noqa: S603
-            ["bash", "-c", pipe],  # noqa: S607
-            capture_output=True,
-            text=True,
-            env=_C_LOCALE,
-            check=False,
-        )
-    if mapped.returncode:
-        raise ValueError(f"{bedgraph}: the bedtools map pipe failed: {mapped.stderr.strip()}")
-    values = [line.rsplit("\t", 1)[1] for line in mapped.stdout.splitlines()]
-    if not values and len(bins):
-        raise ValueError(f"{bedgraph}: no record with depth > 0 on the chromosomes of the bins ({', '.join(chroms)})")
+        mapped = os.path.join(tmp, "mapped.bed")
+        try:
+            print_and_execute(f"bash -c {q(pipe)}", output_file=mapped)
+        except subprocess.CalledProcessError as e:
+            raise ValueError(f"{bedgraph}: the bedtools map pipe failed (exit {e.returncode})") from e
+        if not os.path.getsize(mapped):
+            if len(bins):
+                raise ValueError(
+                    f"{bedgraph}: no record with depth > 0 on the chromosomes of the bins ({', '.join(chroms)})"
+                )
+            return np.zeros(0)
+        values = pd.read_csv(
+            mapped,
+            sep="\t",
+            header=None,
+            usecols=[3],
+            na_values=".",
+            dtype={3: np.float64},
+            float_precision="round_trip",
+        )[3]
     if len(values) != len(bins):
         raise ValueError(f"{bedgraph}: bedtools map gave {len(values)} values for {len(bins)} bins")
-    return np.array([0.0 if v == "." else float(v) for v in values])
+    return values.fillna(0.0).to_numpy()
