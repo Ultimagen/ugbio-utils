@@ -131,12 +131,17 @@ def _ere_escape(text: str) -> str:
 
 def bedgraph_bin_means(bedgraph: str, bins: pd.DataFrame, threads: int = 4) -> np.ndarray:
     """
-    Mean of the bedGraph values of the records overlapping each bin, not length-weighted, 0 for bins without records:
-    bedtools map -a bins -b bedgraph -c 4 -o mean, '.' as 0.
+    Mean of the bedGraph values of the lines overlapping each bin, not length-weighted, 0 for bins without lines
+    (bedtools map -a bins -b bedgraph -c 4 -o mean).
 
-    Only the records of the bins' chromosomes with a value other than 0 are used (grep, which is fast, so that the
+    TODO(BIOIN-3440): a temporary patch. The current cohorts hold this per-line mean of per-base bedGraphs, so a
+    sample has to be binned the same way. Cohorts of mosdepth window means (mosdepth --by) would make this function
+    and the per-base coverage of the pipeline unnecessary, but on HG002 they lowered the DEL precision with the
+    current filtering model; they need a model retrained on them before they can replace the per-base cohorts.
+
+    Only the lines of the bins' chromosomes with a depth other than 0 are used (grep, which is fast, so that the
     pipe runs at the speed of bedtools map): the bedGraphs of the sequencing data, which the cohorts are built from,
-    have no depth-0 records, and mosdepth's per-base output has them; both give the same means. bedtools map does not
+    have no depth-0 lines, and mosdepth's per-base output has them; both give the same means. bedtools map does not
     check the values: a non-numeric one makes its bin 0 (with a warning).
 
     Parameters
