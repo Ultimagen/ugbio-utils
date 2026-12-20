@@ -238,8 +238,23 @@ def test_decode_tp_other_mq_char():
 
 TESTDATA_V3 = "/data/bioin3230/testdata_v3"
 REF_V3 = "/data/ref/Homo_sapiens_assembly38.fasta"
-_V3_VALID = ["old55", "binned_mq31", "unbinned_mq31", "mixed_rg", "binned_mq30", "binned_mq36", "edge", "real_5_6_chr20"]
-_V3_INVALID = ["invalid_tp_too_short", "invalid_tp_leftover", "invalid_tp_bad_char", "invalid_no_mq", "invalid_mq_integer"]
+_V3_VALID = [
+    "old55",
+    "binned_mq31",
+    "unbinned_mq31",
+    "mixed_rg",
+    "binned_mq30",
+    "binned_mq36",
+    "edge",
+    "real_5_6_chr20",
+]
+_V3_INVALID = [
+    "invalid_tp_too_short",
+    "invalid_tp_leftover",
+    "invalid_tp_bad_char",
+    "invalid_no_mq",
+    "invalid_mq_integer",
+]
 
 
 @pytest.mark.skipif(not os.path.exists(f"{TESTDATA_V3}/real_5_6_chr20.cram"), reason="testdata_v3 not available")
@@ -269,4 +284,5 @@ def test_decode_tp_testdata_v3_invalid_rejected(name):
 
 # Optional (network) integration: real 5.6 Sammer CRAM, header mq:@, compare tp_oracle.py on a region, e.g.
 # s3://ultimagen-pipelines-380827583499-us-east-1-runs-data/jenkins-uploads/3024603388003/integration-main.239/2194/
-#   3024603388003-20261214_1637/3024603388003-L13438-Z0145-CATGCTATAGCAATGAT/3024603388003-L13438-Z0145-CATGCTATAGCAATGAT.cram
+#   3024603388003-20261214_1637/3024603388003-L13438-Z0145-CATGCTATAGCAATGAT/
+#   3024603388003-L13438-Z0145-CATGCTATAGCAATGAT.cram

@@ -206,7 +206,8 @@ def decode_tp_tag(sam_record: pysam.AlignedSegment) -> np.ndarray:
 
     Supports the old format (tp:B:c, one value per base, no mq needed) and the sparse format
     (tp:Z). In the sparse format every base whose QUAL (phred) is below ``mq`` - a single
-    Phred+33 character declared on the @HD header line (``@HD ... mq:@`` is Q31, ``mq:?`` is Q30) - consumes the next tp character:
+    Phred+33 character declared on the @HD header line (``@HD ... mq:@`` is Q31, ``mq:?`` is Q30) -
+    consumes the next tp character:
     '+' -> +1, '-' -> -1, '0' (NaN) -> 0. Bases with QUAL >= mq are 0 and consume no character.
     An absent tp tag means all zeros (the @HD mq is still required).
 
@@ -235,7 +236,8 @@ def decode_tp_tag(sam_record: pysam.AlignedSegment) -> np.ndarray:
     below = np.asarray(quals, dtype=int) < mq if n else np.zeros(0, dtype=bool)
     if int(below.sum()) != len(tp):
         raise ValueError(
-            f"{sam_record.query_name}: tp length {len(tp)} != number of bases with QUAL < mq={mq_char} (Q{mq}) ({int(below.sum())})"
+            f"{sam_record.query_name}: tp length {len(tp)} != number of bases with "
+            f"QUAL < mq={mq_char} (Q{mq}) ({int(below.sum())})"
         )
     if len(tp):
         chars = np.frombuffer(tp.encode("ascii"), dtype=np.uint8)
