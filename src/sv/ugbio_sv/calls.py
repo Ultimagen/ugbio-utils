@@ -4,20 +4,15 @@ from __future__ import annotations
 
 import bisect
 import functools
-import re
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING
 
 import pysam
-from ugbio_sv.breakpoints import info
+from ugbio_sv.breakpoints import BND_ALT, info
 from ugbio_sv.geometry import BWD, FWD, Breakend, Breakpoint
 
 if TYPE_CHECKING:
     from ugbio_sv.evidence import Evidence
-
-_BND_RE = re.compile(
-    r"^(?P<pre>[^\[\]]*)(?P<b1>[\[\]])(?P<chrom>[^\[\]]+):(?P<pos>\d+)(?P<b2>[\[\]])(?P<post>[^\[\]]*)$"
-)
 
 
 @dataclass(eq=False)
@@ -50,6 +45,8 @@ class Call:
 
 
 def parse_breakend(record: pysam.VariantRecord, tid_of: dict[str, int]) -> Breakend | Breakpoint | None:
+    """The single breakend (``A.`` / ``.A``) or breakpoint (breakend notation) of a candidate record, with CIPOS /
+    CIRPOS as the intervals; None for other ALTs. Raises for a contig the reference lacks."""
     alt = record.alts[0] if record.alts else ""
     tid = tid_of.get(record.chrom)
     if tid is None:
@@ -61,7 +58,7 @@ def parse_breakend(record: pysam.VariantRecord, tid_of: dict[str, int]) -> Break
         return Breakend(tid, BWD, pos, start, end)
     if alt.endswith("."):
         return Breakend(tid, FWD, pos, start, end)
-    m = _BND_RE.match(alt)
+    m = BND_ALT.match(alt)
     if m is None:
         return None
     direction = FWD if m.group("pre") else BWD
@@ -90,6 +87,7 @@ class CallIndex:
             self._groups[key] = ([c.bs.start for c in lst], lst, width)
 
     def overlapping(self, bs: Breakend | Breakpoint):
+        """The calls that overlap ``bs`` (for a breakpoint, at both breakends)."""
         loc = bs.local
         group = self._groups.get((loc.tid, loc.direction))
         if group is None:
@@ -104,6 +102,7 @@ class CallIndex:
             i += 1
 
     def best_overlapping(self, bs: Breakend | Breakpoint) -> Call | None:
+        """The overlapping call with the highest ``allocation_key``; None when no call overlaps."""
         best = None
         best_key = None
         for c in self.overlapping(bs):

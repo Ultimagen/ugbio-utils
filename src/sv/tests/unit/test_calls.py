@@ -1,7 +1,11 @@
-"""Candidate calls: the overlap index used for evidence allocation, and breakend ALT parsing."""
+"""Candidate calls: the overlap index used for evidence allocation, breakend ALT parsing and input errors."""
 
+import tempfile
+
+import pysam
 import pytest
-from ugbio_sv.calls import _BND_RE, Call, CallIndex
+from ugbio_sv.breakpoints import BND_ALT, breakpoint_ranges
+from ugbio_sv.calls import Call, CallIndex, parse_breakend
 from ugbio_sv.geometry import BWD, FWD, Breakend, Breakpoint
 
 
@@ -28,6 +32,38 @@ def test_breakpoint_evidence_goes_to_the_highest_scoring_overlapping_call():
     ],
 )
 def test_breakend_alt_with_colons_in_contig_name(alt, chrom, pos):
-    m = _BND_RE.match(alt)
+    m = BND_ALT.match(alt)
     assert m is not None
     assert (m.group("chrom"), int(m.group("pos"))) == (chrom, pos)
+
+
+def _records(*lines: str) -> list[pysam.VariantRecord]:
+    header = [
+        "##fileformat=VCFv4.2",
+        "##contig=<ID=chr1,length=10000>",
+        "##contig=<ID=chr2,length=10000>",
+        '##INFO=<ID=MATEID,Number=.,Type=String,Description="x">',
+        "#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO",
+    ]
+    with tempfile.NamedTemporaryFile("w", suffix=".vcf") as handle:
+        handle.write("\n".join([*header, *("\t".join(line.split()) for line in lines)]) + "\n")
+        handle.flush()
+        with pysam.VariantFile(handle.name) as vcf:
+            return list(vcf)
+
+
+@pytest.mark.parametrize(
+    ("lines", "error"),
+    [
+        (["chr2 100 a A A[chr1:200[ 50 . MATEID=b"], "a: contig 'chr2' of the candidate VCF is not in the reference"),
+        (["chr1 100 a A A[chr2:200[ 50 . MATEID=b"], "a: contig 'chr2' of the candidate VCF is not in the reference"),
+        (["chr1 100 a A A. 50 . .", "chr1 300 a A A. 50 . ."], "breakpoint_ranges needs unique record IDs"),
+    ],
+)
+def test_input_errors(lines, error):
+    """Contigs the reference lacks (the call's or the ALT partner's) and duplicate record IDs are rejected."""
+    records = _records(*lines)
+    with pytest.raises(ValueError, match=error):
+        for rec in records:
+            parse_breakend(rec, {"chr1": 0})
+        breakpoint_ranges(records, unpartnered=True)

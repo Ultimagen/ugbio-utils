@@ -1,9 +1,7 @@
-"""Breakpoint ranges of a GRIDSS VCF, as StructuralVariantAnnotation 1.28 ``breakpointRanges`` builds them.
+"""Breakends of a VCF as ranges (for sv_link and sv_convert), their simple event types, and the VCF writer.
 
-Only the record forms sv_annotate, sv_link and GRIPSS write are supported: breakpoints in breakend notation
-(``A[chr1:100[``, paired through MATEID) and single breakends (``A.`` / ``.A``). Other structural records
-(symbolic alleles, simple indels) raise, so a silent difference from R is not possible. Also the VCF writer of
-sv_link and sv_convert.
+Supported records: breakpoints in breakend notation (``A[chr1:100[``, paired through MATEID) and single breakends
+(``A.`` / ``.A``). Other structural records (symbolic alleles, simple indels) raise.
 """
 
 from __future__ import annotations
@@ -13,7 +11,11 @@ from dataclasses import dataclass
 
 import pysam
 
-_BND = re.compile(r"(.*)(\[|])(.*)(\[|])(.*)")
+# breakend ALT: bases, bracket, partner contig:position, bracket, bases. The partner contig may contain ':'
+# (HLA-DRB1*10:01:01): the last ':' before the position ends it.
+BND_ALT = re.compile(
+    r"^(?P<pre>[^\[\]]*)(?P<b1>[\[\]])(?P<chrom>[^\[\]]+):(?P<pos>\d+)(?P<b2>[\[\]])(?P<post>[^\[\]]*)$"
+)
 
 
 @dataclass
@@ -52,7 +54,7 @@ def alt(rec: pysam.VariantRecord) -> str:
 
 def is_structural(rec: pysam.VariantRecord) -> bool:
     a = alt(rec)
-    if a in (".", "<NON_REF>"):  # R reads ALT "." as NA
+    if a in (".", "<NON_REF>"):  # no alternative allele: not an SV
         return False
     return len(rec.ref) != len(a) or any(c in a for c in "<[].")
 
@@ -91,10 +93,13 @@ def breakpoint_ranges(records: list[pysam.VariantRecord], *, unpartnered: bool =
         if bracket == unpartnered:
             continue
         if bracket:
-            pre, post = _BND.match(a).group(1, 5)
+            m = BND_ALT.match(a)
+            if m is None:
+                raise NotImplementedError(f"{rec.id}: cannot parse ALT {a}")
+            pre, post = m.group("pre", "post")
             strand = "-" if pre == "" else "+"
             partner = info_first(rec, "MATEID")
-            ins_seq = pre[1:] + post[:-1]  # R takes the REF length as elementNROWS of a character vector, which is 1
+            ins_seq = pre[1:] + post[:-1]  # the bases between the REF base and the bracket
         else:
             strand = "-" if a.startswith(".") else "+"
             partner = None
@@ -111,9 +116,7 @@ def breakpoint_ranges(records: list[pysam.VariantRecord], *, unpartnered: bool =
         out = [b for b in out if b.partner is not None and b.partner in present]
         by_name = {b.name: b for b in out}
         for b in out:
-            mate = by_name.get(b.partner)
-            if mate is None:
-                raise ValueError(f"{b.name}: partner {b.partner} lost its own partner")
+            mate = by_name[b.partner]
             if b.chrom != mate.chrom:
                 sv_len = None
             else:
@@ -124,10 +127,7 @@ def breakpoint_ranges(records: list[pysam.VariantRecord], *, unpartnered: bool =
                     sv_len = -sv_len
                 sv_len += b.ins_len
             b.sv_len = sv_len
-        out = [b for b in out if by_name[b.partner].partner == b.name]
-        names_left = {b.name for b in out}
-        if any(b.partner not in names_left for b in out):
-            raise ValueError("Sanity check failure: unpaired breakends")
+        out = [b for b in out if by_name[b.partner].partner == b.name]  # MATEIDs that point to each other
     return out
 
 
@@ -138,7 +138,9 @@ def simple_event_length(b: BreakendRange, p: BreakendRange | None) -> int | None
 
 
 def simple_event_type(bes: list[BreakendRange], insertion_length_threshold: float = 0.5) -> list[str]:
-    """StructuralVariantAnnotation ``simpleEventType`` (uses the confidence interval starts)."""
+    """SV type of each breakend from its partner: BND (no partner), CTX (other contig), INV (same strand), INS
+    (inserted bases >= ``insertion_length_threshold`` x event length), else DEL or DUP. Uses the confidence interval
+    starts."""
     by_name = {b.name: b for b in bes}
     result = []
     for b in bes:
@@ -162,27 +164,15 @@ def write_vcf(
     path: str,
     header: pysam.VariantHeader,
     records: list[pysam.VariantRecord],
-    widths: dict[int, int] | None = None,
-    filters: dict[str, str] | None = None,
 ) -> str:
-    """Write ``records`` sorted as R ``writeVcf(index=TRUE)`` sorts them: by contig (header order), start, end, stable.
-
-    The end is ``start + width - 1``; the width is the REF length, or ``widths[id(record)]`` (sv_convert: R sorts on
-    the input ranges). ``filters``: FILTER text by record ID, written as is (sv_link: R writes ``imprecise;PASS`` and
-    repeated filters, which a pysam record cannot hold). A ``path`` ending in ``.gz`` is bgzip-compressed and gets a
-    ``.tbi`` index."""
-    widths, filters = widths or {}, filters or {}
-    records = sorted(records, key=lambda r: (r.rid, r.pos, r.pos + widths.get(id(r), len(r.ref)) - 1))
+    """Write ``records`` sorted by contig (header order) and position; records at the same position keep their
+    order. A ``path`` ending in ``.gz`` is bgzip-compressed and gets a ``.tbi`` index."""
+    records = sorted(records, key=lambda r: (r.rid, r.pos))
     compressed = path.endswith(".gz")
     with pysam.BGZFile(path, "wb") if compressed else open(path, "wb") as out:
         out.write(str(header).encode())
         for rec in records:
-            line = str(rec)
-            if rec.id in filters:
-                cols = line.split("\t", 7)
-                cols[6] = filters[rec.id]
-                line = "\t".join(cols)
-            out.write(line.encode())
+            out.write(str(rec).encode())
     if compressed:
         pysam.tabix_index(path, preset="vcf", force=True)
     return path

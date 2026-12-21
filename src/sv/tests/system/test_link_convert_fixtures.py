@@ -1,18 +1,17 @@
-"""sv_link and sv_convert write the records and values link_breakpoints.R and convert_vcf_format.R write.
-
-Both outputs are read with pysam and compared by value. R also writes an empty ``LOCAL_LINKED_BY=`` /
-``REMOTE_LINKED_BY=`` (sv_link leaves them out) and an INS END equal to POS (pysam leaves it out).
+"""sv_link and sv_convert on small fixtures of real calls.
 
 Fixture (``resources/sv_link_fixture``, built by ``make_fixture.py`` there): 841 sv_annotate records of the HG002 SE
 sample around linked calls of every type (asm, bebeins, bpbeins, dsb, eqv) on chr21, chrX and chrY, moved onto mini
-contigs (``fixture_ref.fa``). ``r_linked.vcf.gz`` is ``link_breakpoints.R --min_qual 300`` on it and
-``r_converted.vcf.gz`` is ``convert_vcf_format.R`` on ``r_linked.vcf.gz``; ``r_linked_default.vcf.gz`` is
-``link_breakpoints.R`` with its default min_qual (350).
+contigs (``fixture_ref.fa``). ``expected_linked.vcf.gz`` is ``sv_link --min_qual 300`` on it and
+``expected_linked_default.vcf.gz`` is ``sv_link`` with the default min_qual (350).
 
-GRIPSS fixture (``resources/sv_convert_gripss_fixture``, built by ``make_fixture.py`` there): the 156 records of a
-chr9 tumor/normal GRIPSS VCF on mini contigs; ``r_converted.vcf.gz`` is ``convert_vcf_format.R`` on it.
+sv_convert is compared with GRIDSS convert_vcf_format.R (gridss image: R 4.5, VariantAnnotation 1.58,
+StructuralVariantAnnotation 1.28): ``r_converted.vcf.gz`` is the R script on ``r_linked.vcf.gz`` (the output of
+link_breakpoints.R on the fixture). GRIPSS fixture (``resources/sv_convert_gripss_fixture``): the 156 records of a
+chr9 tumor/normal GRIPSS VCF on mini contigs; ``r_converted.vcf.gz`` is convert_vcf_format.R on it.
 
-All goldens are from the gridss image (R 4.5, VariantAnnotation 1.58, StructuralVariantAnnotation 1.28).
+Both outputs are read with pysam and compared by value. R also writes an empty ``LOCAL_LINKED_BY=`` /
+``REMOTE_LINKED_BY=`` and an INS END equal to POS (pysam leaves both out).
 """
 
 import re
@@ -63,47 +62,34 @@ def reference(tmp_path):
     return _indexed(RES / "fixture_ref.fa", tmp_path)
 
 
-def _fix_joined_alt(record: tuple) -> tuple:
-    """R golden -> sv_link output: the joined ALT of two linked single breakends names the contig (fixed R quirk:
-    R writes chr23 for chrX and chrY)."""
-    chrom, alt = record[0], record[4][0]
-    if "NNNNNNNNNN" not in alt:
-        return record
-    alt = re.sub(r"([\[\]])chr\d+:", lambda m: f"{m.group(1)}{chrom}:", alt)
-    return (*record[:4], (alt,), *record[5:])
-
-
 @pytest.mark.parametrize(
     ("min_qual", "golden", "n_pass"),
-    [(["--min_qual", "300"], "r_linked.vcf.gz", 236), ([], "r_linked_default.vcf.gz", 204)],
+    [(["--min_qual", "300"], "expected_linked.vcf.gz", 236), ([], "expected_linked_default.vcf.gz", 204)],
 )
-def test_sv_link_matches_r(tmp_path, reference, min_qual, golden, n_pass):
+def test_sv_link_fixture(tmp_path, reference, min_qual, golden, n_pass):
     out = tmp_path / "linked.vcf.gz"
     link.main(
         ["--input", str(RES / "fixture.ann.vcf.gz"), "--fulloutput", str(out), "--ref", str(reference), *min_qual]
     )
     header, records = _read(out)
-    r_header, r_records = _read(RES / golden)
-    assert len(records) == len(r_records) == 841
-    assert sum(r[6] == ["PASS"] for r in r_records) == n_pass
-    assert records == [_fix_joined_alt(r) for r in r_records]
-    assert sum(r != _fix_joined_alt(r) for r in r_records) > 0
-    assert header == r_header
+    expected_header, expected = _read(RES / golden)
+    assert len(records) == len(expected) == 841
+    assert sum(r[6] == ["PASS"] for r in records) == n_pass
+    assert records == expected
+    assert header == expected_header
     assert Path(f"{out}.tbi").exists()
 
 
-def test_sv_link_fixture_covers_link_types_and_quirks():
-    """Guards the fixture (not the code): the R golden has every link type and the joined-ALT quirk."""
-    _, r_records = _read(RES / "r_linked.vcf.gz")
+def test_sv_link_fixture_covers_link_types():
+    """Guards the fixture (not the code): it has every link type and joined single breakends on every contig."""
+    _, records = _read(RES / "expected_linked.vcf.gz")
     kinds = set()
-    for record in r_records:
+    for record in records:
         for lb in record[8].get("LOCAL_LINKED_BY", ()):
             kinds.add("asm" if "/" in lb else re.sub(r"\d+$", "", lb))
     assert kinds == {"asm", "bebeins", "bpbeins", "dsb", "eqv"}
-    # joined single breakends; R writes chrX and chrY as "chr23" (fixed in sv_link, see _fix_joined_alt)
-    joined = [r for r in r_records if "NNNNNNNNNN" in r[4][0]]
+    joined = [r for r in records if "NNNNNNNNNN" in r[4][0]]
     assert {r[0] for r in joined} == {"chr21", "chrX", "chrY"}
-    assert all("chr23:" in r[4][0] for r in joined if r[0] in ("chrX", "chrY"))
 
 
 def test_sv_convert_matches_r(tmp_path, reference):

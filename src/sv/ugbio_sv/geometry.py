@@ -98,6 +98,7 @@ class Breakend:
         return self
 
     def overlaps(self, other: Breakend | Breakpoint) -> bool:
+        """Whether the two intervals overlap on the same contig and direction (for a breakpoint, its local breakend)."""
         other = other.local
         return (
             self.tid == other.tid
@@ -107,6 +108,8 @@ class Breakend:
         )
 
     def expand(self, by: int) -> Breakend:
+        """The interval widened by ``by`` bases on each side (narrowed when ``by`` is negative, at most down to its
+        centre); the nominal position stays inside it."""
         start = self.start - by
         end = self.end + by
         if start > end:  # a negative ``by`` shrank the interval past its centre
@@ -114,6 +117,8 @@ class Breakend:
         return Breakend(self.tid, self.direction, min(max(self.nominal, start), end), start, end)
 
     def adjust_position(self, into_anchor: int, away_from_anchor: int, *, adjust_nominal: bool) -> Breakend:
+        """The interval widened by ``into_anchor`` bases into the anchor side and ``away_from_anchor`` bases away from
+        it (homology); with ``adjust_nominal`` the nominal position moves by half the difference."""
         if into_anchor == 0 and away_from_anchor == 0:
             return self
         shift = _div_toward_zero(-into_anchor + away_from_anchor, 2)
@@ -130,6 +135,7 @@ class Breakend:
         return Breakend(self.tid, self.direction, self.nominal + offset, self.start + offset, self.end + offset)
 
     def clipped(self, contig_length: int) -> Breakend:
+        """The interval clipped to 1..``contig_length``; the nominal position stays inside it."""
         if self.start >= 1 and self.end <= contig_length:
             return self
         start = min(max(self.start, 1), contig_length)
@@ -218,6 +224,8 @@ class Breakpoint:
         return high.nominal - low.nominal + len(untemplated) + adjustment
 
     def min_size(self) -> int:
+        """The smallest distance between the two breakend intervals (0 when they overlap on the same contig and
+        direction); sets the allocation margin of small events."""
         a, b = self.local, self.remote
         size = min(abs(a.start - b.end), abs(b.start - a.end))
         if a.tid == b.tid and a.direction == b.direction and a.start <= b.end and b.start <= a.end:
@@ -234,6 +242,8 @@ class Breakpoint:
         return bwd.start - fwd.end - 1 <= 0 <= bwd.end - fwd.start - 1
 
     def centre_aligned(self) -> Breakpoint:
+        """The breakpoint with both nominal positions at the centre of their intervals. For same-direction breakpoints
+        (inversions) the two sides round in opposite directions, so they stay mirror images."""
         a, b = self.local, self.remote
         local_floor, local_ceil = (a.start + a.end) // 2, -((-(a.start + a.end)) // 2)
         remote_floor, remote_ceil = (b.start + b.end) // 2, -((-(b.start + b.end)) // 2)
@@ -259,10 +269,3 @@ class Breakpoint:
 def _div_toward_zero(a: int, b: int) -> int:
     q = abs(a) // abs(b)
     return q if (a >= 0) == (b > 0) else -q
-
-
-_COMPLEMENT = str.maketrans("ACGTNacgtn", "TGCANtgcan")
-
-
-def reverse_complement(seq: str) -> str:
-    return seq.translate(_COMPLEMENT)[::-1]

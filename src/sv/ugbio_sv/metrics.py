@@ -18,8 +18,7 @@ from ugbio_sv.geometry import end_clip, start_clip
 
 HQ_MAPQ = 20  # Picard AlignmentSummaryMetricsCollector MAPPING_QUALITY_THRESHOLD
 CHIMERA_MAX_INSERT = 100000  # Picard ChimeraUtil.DEFAULT_INSERT_SIZE_LIMIT
-# GRIDSS READ_PAIR_CONCORDANT_PERCENT default is the Java float 0.995f
-CONCORDANT_PERCENT = float(np.float32(0.995))
+CONCORDANT_PERCENT = 0.995  # pairs inside the central 99.5% of insert sizes are concordant
 
 
 @dataclass
@@ -43,13 +42,13 @@ class LibraryMetrics:
         return self.chimeras / self.chimeras_denominator if self.chimeras_denominator else 0.0
 
     def add_read(self, read: pysam.AlignedSegment) -> None:
-        """Accumulate one record with the semantics of the GRIDSS / Picard metric collectors."""
+        """Accumulate one record (duplicates are skipped, also for PCT_CHIMERAS)."""
+        if read.is_duplicate:
+            return
         primary = not (read.is_secondary or read.is_supplementary)
         unmapped = read.is_unmapped
         if primary and not read.is_qcfail and not unmapped:
             self._add_alignment_summary(read)
-        if read.is_duplicate:
-            return
         length = read.query_length or 0
         if not unmapped and (cigar := read.cigartuples):
             length = max(length, read.reference_end - read.reference_start + start_clip(cigar) + end_clip(cigar))
@@ -63,7 +62,8 @@ class LibraryMetrics:
             self.insert_sizes[size] = self.insert_sizes.get(size, 0) + 1
 
     def _add_alignment_summary(self, read: pysam.AlignedSegment) -> None:
-        """CollectAlignmentSummaryMetrics, for a mapped primary PF record."""
+        """Chimeric read counts (as Picard CollectAlignmentSummaryMetrics PCT_CHIMERAS), for a mapped primary PF
+        non-duplicate record."""
         if read.is_paired and not read.mate_is_unmapped:
             mate_mq = read.get_tag("MQ") if read.has_tag("MQ") else None
             if mate_mq is None or (mate_mq >= HQ_MAPQ and read.mapping_quality >= HQ_MAPQ):

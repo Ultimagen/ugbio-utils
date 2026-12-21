@@ -51,3 +51,15 @@ def test_insert_size_histogram_uses_second_of_pair_fr():
     m.add_read(r2)
     assert m.insert_sizes == {300: 1}
     assert m.read_pairs == 1
+
+
+def test_duplicates_are_not_counted_in_pct_chimeras():
+    header = pysam.AlignmentHeader.from_dict({"SQ": [{"SN": "chr1", "LN": 10_000}]})
+    m = LibraryMetrics()
+    chimeric = _segment(header)
+    chimeric.set_tag("SA", "chr1,5000,+,100M,60,0;")
+    duplicate = _segment(header, flag=1024)
+    duplicate.set_tag("SA", "chr1,5000,+,100M,60,0;")
+    for read in (chimeric, _segment(header), duplicate):
+        m.add_read(read)
+    assert (m.chimeras, m.chimeras_denominator) == (1, 2)

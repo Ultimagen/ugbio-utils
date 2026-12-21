@@ -1,4 +1,4 @@
-"""Convert a linked (germline) or GRIPSS (somatic) GRIDSS VCF to simple SV types (port of convert_vcf_format.R).
+"""Convert a linked (germline, sv_link) or GRIPSS (somatic) VCF from breakend notation to simple SV types.
 
 - SVTYPE is the StructuralVariantAnnotation simple event type (DEL, INS, DUP, INV, CTX), with END and SVLEN.
 - Events shorter than 30 bp are removed; of the two breakends of a DEL/INS/DUP only the left one is kept.
@@ -8,9 +8,7 @@
   were joined by the linker with ``NNNNNNNNNN``.
 - GT is set from AF (< 0.1: 0/0, < 0.8: 0/1, else 1/1). Single breakends are removed.
 
-The output has the records and values the R script writes, so downstream steps see no difference, with one fix:
-the partner location is removed from an INS ALT on any contig (R removes it only on chr1-22, chrX and chrY and
-leaves it on chrM, alt and HLA contigs).
+Replaces GRIDSS convert_vcf_format.R. The partner location is removed from an INS ALT on every contig.
 """
 
 from __future__ import annotations
@@ -28,7 +26,7 @@ logger = logging.getLogger("sv_convert")
 MIN_EVENT_SIZE = 30
 MAX_SHORT_DEL = 329
 INS_JOIN = "NNNNNNNNNN"
-# R quirk fixed: R matches only (chr)[0-9XY]+ contigs, so an INS on chrM or an alt/HLA contig kept its partner location
+# the partner location in a breakend ALT (removed from INS ALTs)
 _BRACKET_LOCATION = re.compile(r"\[[^\[\]]+:[0-9]+\[|\][^\[\]]+:[0-9]+\]")
 NEW_INFO = (
     ("END", "1", "Integer", "End position of the variant described in this record"),  # rec.stop in pysam
@@ -54,7 +52,7 @@ def _select_left_breakends(records: list[pysam.VariantRecord], svtype: list[str 
     keep += equal[0::2]
     drop += equal[1::2]
     for i in keep:
-        records[i].info.pop("MATEID")  # set to NA in R: not written
+        records[i].info.pop("MATEID")  # the kept breakend is a simple SV now
     return set(drop)
 
 
@@ -109,7 +107,7 @@ def convert(records: list[pysam.VariantRecord], reference: pysam.FastaFile) -> l
             t, svlen[i], end[i] = "BND", None, None
         elif t == "DEL" and abs(svlen[i]) <= MAX_SHORT_DEL:
             length = abs(svlen[i])
-            seq = reference.fetch(rec.chrom, rec.pos - 1, rec.pos - 1 + length).upper()  # Biostrings DNAString
+            seq = reference.fetch(rec.chrom, rec.pos - 1, rec.pos - 1 + length).upper()
             rec.alleles = (seq, rec.ref)
             end[i] = rec.pos + len(seq)
         elif t == "DEL":
@@ -131,22 +129,22 @@ def convert(records: list[pysam.VariantRecord], reference: pysam.FastaFile) -> l
         if end[i] is not None:
             rec.stop = end[i]
         for key, value in (("SVLEN", svlen[i]), ("LEFT_SVINSSEQ", left), ("RIGHT_SVINSSEQ", right)):
-            if value is not None:  # NA values are not written
+            if value is not None:  # values that do not apply are not written
                 rec.info[key] = value
         out.append(rec)
     return out
 
 
 def run(args: argparse.Namespace) -> str:
+    """Convert ``--input_vcf`` and write ``--output_vcf``; returns its path."""
     with pysam.VariantFile(args.input_vcf) as vcf:
         header, records = vcf.header, list(vcf)
     for key, number, typ, description in NEW_INFO:
         if key not in header.info:
             header.info.add(key, number, typ, description)
     reference = pysam.FastaFile(args.reference)
-    widths = {id(r): len(r.ref) for r in records}  # R sorts on the input ranges, not on the converted REF
     out = convert(records, reference)
-    path = write_vcf(args.output_vcf, header, out, widths=widths)
+    path = write_vcf(args.output_vcf, header, out)
     logger.info("%d of %d records written to %s", len(out), len(records), path)
     return path
 

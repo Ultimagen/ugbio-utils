@@ -72,6 +72,7 @@ def collect_regions(path: str, reference: str | None, regions: list[Region]) -> 
 
 
 def collect(args: argparse.Namespace, chunk_size: int = CHUNK_SIZE) -> LibraryMetrics:
+    """The metrics of ``args.input``, collected in ``args.processes`` processes over chunks of ``chunk_size`` bases."""
     with pysam.AlignmentFile(args.input, reference_filename=args.reference) as bam:
         references, lengths = bam.references, bam.lengths
     tasks = plan_tasks(references, lengths, args.processes, chunk_size)

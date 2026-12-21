@@ -1,4 +1,4 @@
-"""Unit tests of the R behaviour sv_link / sv_convert reproduce. Expected values were checked in R (gridss image)."""
+"""Unit tests of sv_link / sv_convert steps on small hand-made records."""
 
 import tempfile
 
@@ -43,8 +43,8 @@ def _be(name, start, end, strand="+", chrom="chr1"):
     return BreakendRange(name, 0, chrom, start, start, end, strand, None, "", 0, None)
 
 
-def test_find_overlaps_hit_order_is_nclist_order():
-    """R: for one query, hits come by subject start, then end descending (not by subject index)."""
+def test_find_overlaps_hits_by_query_then_subject():
+    """Hits of breakends within maxgap, on the same strand unless ignore_strand, sorted by subject index."""
     gr = [
         _be("a", 100, 101, "-"),
         _be("b", 105, 108, "-"),
@@ -54,10 +54,10 @@ def test_find_overlaps_hit_order_is_nclist_order():
         _be("f", 104, 130, "+"),
     ]
     hits = link.find_overlaps(gr, gr, 5, ignore_strand=False)
-    assert [s for q, s in hits if q == 0] == [0, 2, 3, 1]
+    assert [s for q, s in hits if q == 0] == [0, 1, 2, 3]
     assert [s for q, s in hits if q == 5] == [5]
     hits = link.find_overlaps(gr, gr, 5, ignore_strand=True)
-    assert [s for q, s in hits if q == 0] == [0, 5, 2, 3, 1]
+    assert [s for q, s in hits if q == 0] == [0, 1, 2, 3, 5]
 
 
 def test_find_overlaps_maxgap():
@@ -66,25 +66,8 @@ def test_find_overlaps_maxgap():
     assert link.find_overlaps([a], [b], 4, ignore_strand=True) == []
 
 
-@pytest.mark.parametrize(
-    ("x", "expected"),
-    [
-        (0.009375, 0.00938),
-        (3 / 320, 0.00938),
-        (0.123455, 0.12345),
-        (0.5, 0.5),
-        (0.0, 0.0),
-        (-0.009375, -0.00938),
-        (2 / 3, 0.66667),
-    ],
-)
-def test_r_round(x, expected):
-    """R >= 4.0 round(x, 5); Python round(0.009375, 5) gives 0.00937."""
-    assert link.r_round(x, 5) == expected
-
-
 def test_joined_single_breakends_name_the_contig():
-    """Fixed R quirk: R writes chr23 for chrX, chrY and chrM in the joined ALT; the contig name is written."""
+    """Two linked single breakends become one breakpoint; the joined ALT names the partner contig."""
     header, recs = _vcf(*(f"chrX {p} {i} A A. 500 PASS SVTYPE=BND" for p, i in ((1000, "a"), (1040, "b"))))
     link.Linker(header, recs, None)._join_linked_breakends(recs, {"a": "bebeins1", "b": "bebeins1"})
     assert [r.alts[0] for r in recs] == ["A.NNNNNNNNNNA.[chrX:1040[", "]chrX:1000]A.NNNNNNNNNNA."]
@@ -96,8 +79,8 @@ def test_edit_distance_and_cigar_width():
     assert link.edit_distance("ACGT", "AGT") == 1
     assert link.edit_distance("ACGT", "TGCA") == 4
     assert link.edit_distance("", "ACG") == 3
-    assert link.cigar_reference_width("5S10M2D3I4M1X") == 17
-    assert link.reverse_complement("ACGTN") == "NACGT"
+    assert link.support_cigar_width("5S10M2D3I4M1X") == 17
+    assert link.support_cigar_width("20M1X3N1X") == 22
 
 
 def test_top1_keeps_ties_and_order():
@@ -106,7 +89,7 @@ def test_top1_keeps_ties_and_order():
 
 
 def test_align_single_breakend_shifts_cipos_not_pos():
-    """R quirk: a single breakend gets CIPOS/IHOMPOS shifted but keeps POS; with no CIPOS, IHOMPOS is dropped."""
+    """A single breakend gets CIPOS/IHOMPOS shifted but keeps POS; with no CIPOS, IHOMPOS is dropped."""
     header, (shifted, no_ci) = _vcf(
         "chr1 1000 s1 A A. 100 PASS CIPOS=-2,4;IHOMPOS=-2,4;SVTYPE=BND",
         "chr1 2000 s2 A A. 100 PASS IHOMPOS=-1,1;SVTYPE=BND",
@@ -162,9 +145,9 @@ def test_convert_left_breakend_selection_alternates_on_equal_positions():
     assert [("MATEID" in r.info) for r in recs] == [False, True, False, True, False]
 
 
-def test_assembly_self_link_quirk_drops_breakpoint_to_single_breakend_links():
-    """R quirk (exclude_self_links): a shared assembly between a breakpoint and a single breakend is removed;
-    one between two breakpoints is kept. Not seen in SE/PE WGS; logic as in libgridss.R."""
+def test_assembly_links_join_breakpoints_not_single_breakends():
+    """A shared assembly links two breakpoints, but not a breakpoint and a single breakend (that link is
+    dropped as a self link)."""
     header, recs = _vcf(
         "chr1 1000 ao A A[chr1:2000[ 500 PASS MATEID=ah;BEID=X1,X2;BEIDL=1,2;AS=1;RAS=0;CAS=0",
         "chr1 2000 ah A ]chr1:1000]A 500 PASS MATEID=ao;AS=1;RAS=0;CAS=0",
@@ -176,11 +159,8 @@ def test_assembly_self_link_quirk_drops_breakpoint_to_single_breakend_links():
     assert [(r.source, r.linked_by) for r in rows] == [("ao", "X2/2"), ("bo", "X2/2")]
 
 
-def test_sum_qual_index_quirk():
-    """R quirk: QUAL of a linked insertion is read at its index among the sum_qual != 0 rows, but from all rows.
-
-    In sv_link the bebeins rows (sum_qual != 0) come first, so the indices agree; here a sum_qual = 0 row comes first.
-    """
+def test_linked_insertion_takes_its_own_summed_qual():
+    """Each side of a linked insertion gets the summed QUAL of its own insertion, also after a row without one."""
     header, recs = _vcf(*(f"chr1 {p} {i} A A. 100 PASS ." for p, i in ((100, "x"), (200, "a"), (300, "b"))))
     linker = link.Linker(header, recs, None, 300)
     events = [
@@ -188,19 +168,32 @@ def test_sum_qual_index_quirk():
         (link.LinkRow("a", "bebeins1"), 700.0),
         (link.LinkRow("b", "bebeins1"), 700.0),
     ]
-    linker._insertion_qual_and_filters(recs, events)
-    assert [r.qual for r in recs] == [100, 0, 700]
+    linker._insertion_qual_and_filters(events)
+    assert [r.qual for r in recs] == [100, 700, 700]
+
+
+@pytest.mark.parametrize(
+    ("side_filters", "expected"),
+    [((["imprecise"], []), []), ((["imprecise"], ["qual"]), ["imprecise", "qual"]), ((["af"], ["af"]), ["af"])],
+)
+def test_linked_insertion_passes_when_either_side_passes(side_filters, expected):
+    """A linked insertion passes when either side passes; otherwise both sides get the union of their filters."""
+    header, recs = _vcf("chr1 200 a A A. 100 PASS .", "chr1 300 b A A. 100 PASS .")
+    linker = link.Linker(header, recs, None, 300)
+    linker.filters = {"a": side_filters[0], "b": side_filters[1]}
+    linker._insertion_qual_and_filters([(link.LinkRow("a", "bebeins1"), 200.0), (link.LinkRow("b", "bebeins1"), 200.0)])
+    assert linker.filters == {"a": expected, "b": expected}
 
 
 def test_single_breakends_linked_across_chromosomes_are_joined():
-    """R stops here (stopifnot on the contig numbers); the port joins them with the contig names."""
+    """Single breakends linked across chromosomes are joined, with the contig names in the ALT."""
     header, recs = _vcf("chr1 1000 a A A. 500 PASS SVTYPE=BND", "chr2 2000 b A A. 500 PASS SVTYPE=BND")
     link.Linker(header, recs, None)._join_linked_breakends(recs, {"a": "bebeins1", "b": "bebeins1"})
     assert [r.alts[0] for r in recs] == ["A.NNNNNNNNNNA.[chr2:2000[", "]chr1:1000]A.NNNNNNNNNNA."]
 
 
 def test_align_breakpoint_with_colon_in_partner_contig():
-    """HLA contig names contain ':' (R gives NA there); the partner position is the digits after the last ':'."""
+    """HLA contig names contain ':'; the partner position is the digits after the last ':'."""
     header, (o, h) = _vcf(
         "chr1 1000 bo A A[HLA-DRB1*16:02:01:5000[ 100 PASS CIPOS=0,4;MATEID=bh;SVTYPE=BND",
         "HLA-DRB1*16:02:01 5000 bh A ]chr1:1000]A 100 PASS CIPOS=0,4;MATEID=bo;SVTYPE=BND",

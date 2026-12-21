@@ -28,13 +28,16 @@ DOWNSTREAM_INFO = set(
 DOWNSTREAM_FORMAT = set("GT AF QUAL BQ BAQ VF BVF REF REFPAIR ASSR ASRP BASSR BASRP".split())
 
 
-def _write_reference(path, length, del_starts):
+def _write_reference(path, length, del_starts, homology=0):
+    """Random sequence. The junctions of each deletion share exactly ``homology`` bases: the first deleted bases
+    equal the bases after the deletion (0: no microhomology, so the breakpoint positions are exact)."""
     rng = random.Random(1)
     seq = [rng.choice("ACGT") for _ in range(length)]
-    # no microhomology at the junctions, so the breakpoint positions are exact
     for start in del_starts:
         end = start + DEL_END - DEL_START
-        for keep, deleted in ((start - 1, end), (end + 1, start)):
+        for i in range(homology):
+            seq[start - 1 + i] = seq[end + i]
+        for keep, deleted in ((start - 1, end), (end + 1 + homology, start + homology)):
             if seq[keep - 1] == seq[deleted - 1]:
                 seq[deleted - 1] = {"A": "C", "C": "G", "G": "T", "T": "A"}[seq[deleted - 1]]
     seq = "".join(seq)
@@ -127,10 +130,11 @@ def _event_reads(header, seq, k, start, end, *, paired, extra_split):
     return reads
 
 
-def _assembly(header, seq, k, start, end, *, n_support=None, one_sided=False, two_samples=False):
-    """The contig of event ``k``: a deletion alignment (both breakends), or with ``one_sided`` only the primary of a
-    split alignment (the low breakend). It lists the first ``n_support`` split and deletion reads, all in sample 0,
-    or with ``two_samples`` the split reads in sample 0 and the deletion reads in sample 1."""
+def _assembly(header, seq, k, start, end, *, n_support=None, one_sided=False, soft_clip=False, two_samples=False):
+    """The contig of event ``k``: a deletion alignment (both breakends), with ``one_sided`` only the primary of a
+    split alignment (the low breakend), or with ``soft_clip`` the low side aligned and the rest soft clipped (no
+    SA: a single breakend). It lists the first ``n_support`` split and deletion reads, all in sample 0, or with
+    ``two_samples`` the split reads in sample 0 and the deletion reads in sample 1."""
     contig = _ref(seq, start - 200, start - 1) + _ref(seq, end + 1, end + 200)
     names = [f"split{k}_{i}" for i in range(N_SPLIT)] + [f"indel{k}_{i}" for i in range(N_INDEL)]
     names = names[:n_support]
@@ -147,9 +151,9 @@ def _assembly(header, seq, k, start, end, *, n_support=None, one_sided=False, tw
         ("ec", categories),
         ("et", [0] * len(names)),
     ]
-    if one_sided:
-        sa = ("SA", f"chr1,{end + 1},+,200S200M,60,0;")
-        return _record(header, f"asm{k}", 0, start - 200, "200M200S", contig, [*support, sa])
+    if one_sided or soft_clip:
+        sa = [] if soft_clip else [("SA", f"chr1,{end + 1},+,200S200M,60,0;")]
+        return _record(header, f"asm{k}", 0, start - 200, "200M200S", contig, [*support, *sa])
     return _record(header, f"asm{k}", 0, start - 200, "200M200D200M", contig, support)
 
 
@@ -160,14 +164,17 @@ with pysam.VariantFile(
     FIELD_DEFINITIONS = "".join(str(r) for r in _f.header.records if r.type in ("INFO", "FORMAT", "FILTER"))
 
 
-def make_synthetic(tmp_path, *, n_events=1, paired=False, extra_split=0, samples=("sample",), **assembly):
+def make_synthetic(  # noqa: PLR0913
+    tmp_path, *, n_events=1, paired=False, extra_split=0, samples=("sample",), homology=0, **assembly
+):
     """Deletions at DEL_START + k * EVENT_SPACING; returns the input paths. ``samples``: the candidate VCF columns;
-    ``assembly``: see ``_assembly``."""
+    ``homology``: see ``_write_reference``; ``assembly``: see ``_assembly``. With ``soft_clip`` the candidate VCF has
+    one single breakend per event (``ev{k}b`` at the low junction) instead of the breakpoint."""
     tmp_path.mkdir(parents=True, exist_ok=True)
     del_starts = [DEL_START + k * EVENT_SPACING for k in range(n_events)]
     length = del_starts[-1] + 3000
     fa = tmp_path / "ref.fa"
-    seq = _write_reference(fa, length, del_starts)
+    seq = _write_reference(fa, length, del_starts, homology)
     header = pysam.AlignmentHeader.from_dict(
         {"HD": {"SO": "coordinate"}, "SQ": [{"SN": "chr1", "LN": length}], "RG": [{"ID": "rg", "SM": "sample"}]}
     )
@@ -179,6 +186,9 @@ def make_synthetic(tmp_path, *, n_events=1, paired=False, extra_split=0, samples
         contigs.append(_assembly(header, seq, k, start, end, **assembly))
         lo, hi = start - 1, end + 1
         ref_lo, ref_hi = _ref(seq, lo, lo), _ref(seq, hi, hi)
+        if assembly.get("soft_clip"):
+            lines.append(f"chr1\t{lo}\tev{k}b\t{ref_lo}\t{ref_lo}.\t500\t.\tSVTYPE=BND{gt}\n")
+            continue
         lines.append(
             f"chr1\t{lo}\tev{k}o\t{ref_lo}\t{ref_lo}[chr1:{hi}[\t500\t.\tEVENT=ev{k};MATEID=ev{k}h;SVTYPE=BND{gt}\n"
         )
@@ -414,3 +424,59 @@ def test_tumor_and_normal_get_their_own_columns(tmp_path):
         # the call QUAL is shared in proportion to the rematched read scores of each sample
         assert t["QUAL"] == pytest.approx(r.qual * N_SPLIT / (N_SPLIT + N_INDEL), abs=0.01)
         assert n["QUAL"] == pytest.approx(r.qual * N_INDEL / (N_SPLIT + N_INDEL), abs=0.01)
+
+
+def test_microhomology_sets_homseq_cipos_and_ihompos(tmp_path):
+    """The two junctions share 4 bases, so the break can be anywhere in them: both breakends move to the centre of
+    the homology, with CIPOS/CIRPOS over it, HOMSEQ/HOMLEN and IHOMPOS (here equal to the exact homology)."""
+    homology = 4
+    s = make_synthetic(tmp_path, homology=homology)
+    with pysam.FastaFile(str(s["fa"])) as fa:
+        shared = fa.fetch("chr1", DEL_START - 1, DEL_START - 1 + homology)
+        assert shared == fa.fetch("chr1", DEL_END, DEL_END + homology)
+    records = _annotate(s)
+    lo, hi = records["ev0o"], records["ev0h"]
+    assert (lo.pos, hi.pos) == (DEL_START - 1 + homology // 2, DEL_END + 1 + homology // 2)
+    for r in (lo, hi):
+        assert r.info["HOMSEQ"] == (shared,) and r.info["HOMLEN"] == (homology,)
+        assert r.info["CIPOS"] == r.info["CIRPOS"] == (-homology // 2, homology // 2)
+        assert r.info["IHOMPOS"] == (-homology // 2, homology // 2)
+        assert "IMPRECISE" not in r.info
+        assert r.info["VF"] == N_SPLIT + N_INDEL and list(r.filter.keys()) == ["PASS"]
+
+
+def test_soft_clipped_contig_supports_a_single_breakend(tmp_path):
+    """A contig aligned up to the deletion and soft clipped after it (no SA) supports the single breakend at the low
+    junction: breakend fields (BASSR/BVF/BQ/BAQ), the clipped bases in ALT, and 0 in the breakpoint fields."""
+    s = make_synthetic(tmp_path, soft_clip=True)
+    with pysam.FastaFile(str(s["fa"])) as fa:
+        anchor, clipped = fa.fetch("chr1", DEL_START - 2, DEL_START - 1), fa.fetch("chr1", DEL_END, DEL_END + 200)
+    records = _annotate(s)
+    assert set(records) == {"ev0b"}
+    r = records["ev0b"]
+    n_support, ref = N_SPLIT + N_INDEL, N_REF + N_INDEL
+    assert r.pos == DEL_START - 1 and r.alts == (f"{anchor}{clipped}.",)
+    assert r.info["BASSR"] == r.samples[0]["BASSR"] == n_support
+    assert r.info["BVF"] == r.samples[0]["BVF"] == n_support
+    assert r.qual == r.samples[0]["BQ"] == r.samples[0]["BAQ"] == pytest.approx(n_support * MAPQ)
+    assert r.info["ASSR"] == r.info["VF"] == r.samples[0]["QUAL"] == 0
+    assert (r.info["AS"], r.info["RAS"], r.info["CAS"]) == (0, 0, 0)
+    assert r.info["REF"] == ref
+    assert r.samples[0]["AF"][0] == pytest.approx(n_support / (n_support + ref), abs=1e-3)
+    assert list(r.filter.keys()) == ["PASS"]
+
+
+def test_blacklist_drops_the_evidence_it_overlaps(tmp_path):
+    """A BED over the high junction drops the contig's evidence (both IC sides touch it); a BED elsewhere changes
+    nothing."""
+    s = make_synthetic(tmp_path)
+    base = _annotate(s)
+    far, junction = tmp_path / "far.bed", tmp_path / "junction.bed"
+    far.write_text(f"chr1\t{DEL_END + 1000}\t{DEL_END + 1100}\n")
+    junction.write_text(f"chr1\t{DEL_END}\t{DEL_END + 1}\n")  # 0-based: the base after the deletion
+    assert {rid: str(r) for rid, r in _annotate(s, "--blacklist", str(far)).items()} == {
+        rid: str(r) for rid, r in base.items()
+    }
+    for r in _annotate(s, "--blacklist", str(junction)).values():
+        assert r.qual == 0 and r.info["VF"] == r.info["ASSR"] == 0 and "IMPRECISE" in r.info
+        assert list(r.filter.keys()) == ["INSUFFICIENT_SUPPORT", "SINGLE_SUPPORT", "LOW_QUAL"]

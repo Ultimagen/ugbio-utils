@@ -36,6 +36,7 @@ from multiprocessing import get_context
 import numpy as np
 import parasail
 import pysam
+from Bio.Seq import reverse_complement
 from ugbio_sv.breakpoints import info_first
 from ugbio_sv.calls import Call, CallIndex, parse_breakend
 from ugbio_sv.evidence import Config, Evidence, EvidenceFactory, ReferenceCache
@@ -49,7 +50,6 @@ from ugbio_sv.geometry import (
     parse_cigar,
     read_length_with_hard_clips,
     ref_length,
-    reverse_complement,
     start_clip,
 )
 from ugbio_sv.metrics import LibraryMetrics
@@ -79,6 +79,7 @@ class IntervalSet:
 
     @staticmethod
     def from_bed(path: str, tid_of: dict[str, int]) -> IntervalSet:
+        """The regions of a BED file (0-based half-open, converted to 1-based closed) on contigs of the reference."""
         raw: dict[int, list[tuple[int, int]]] = defaultdict(list)
         with open(path) as fh:
             for line in fh:
@@ -225,15 +226,19 @@ class SampleCoverage:
         self._concordance = concordance
         self._pad = concordance.max_concordant_fragment_size if concordance is not None else 0
         self._bam: pysam.AlignmentFile | None = None
-        # per window: (tid, start, end, read starts, read ends, pair starts, pair ends)
-        self.coverage: list[tuple[int, int, int, np.ndarray, np.ndarray, np.ndarray, np.ndarray]] = []
+        # per contig: the window starts and the windows (tid, start, end, read starts, read ends, pair starts,
+        # pair ends), in start order; the windows of an IntervalSet do not overlap
+        self._windows: dict[int, tuple[list[int], list[tuple]]] = {}
+        self._extra: list[tuple] = []  # windows read later for spans outside the call windows
         with pysam.AlignmentFile(path, reference_filename=reference) as bam:
             check_contig_order(path, bam.references, names)
             for tid, intervals in windows.items():
-                for start, end in intervals:
-                    self.coverage.append(self._window(bam, tid, start, end, start - 1))
+                ws = [self._window(bam, tid, start, end, start - 1) for start, end in intervals]
+                self._windows[tid] = ([w[1] for w in ws], ws)
 
     def _window(self, bam: pysam.AlignmentFile, tid: int, first: int, last: int, fetch_start: int) -> tuple:
+        """The coverage of one window ``first``..``last``: sorted starts and ends of the mapped, non-duplicate reads
+        from ``fetch_start``, and of the gaps between the mates of the concordant pairs."""
         rstarts, rends, pstarts, pends = [], [], [], []
         for read in bam.fetch(self._names[tid], fetch_start, last):
             if read.is_unmapped or (self._filter_duplicates and read.is_duplicate):
@@ -258,15 +263,20 @@ class SampleCoverage:
 
         return (tid, first, last, arr(rstarts), arr(rends), arr(pstarts), arr(pends))
 
-    def _find_window(self, tid: int, first: int, last: int):
-        for w in self.coverage:
+    def _find_window(self, tid: int, first: int, last: int) -> tuple:
+        """The window that contains positions ``first``..``last``; read from the file if there is none."""
+        starts, ws = self._windows.get(tid, ([], []))
+        i = bisect.bisect_right(starts, first) - 1
+        if i >= 0 and last <= ws[i][2]:
+            return ws[i]
+        for w in self._extra:
             if w[0] == tid and w[1] <= first and last <= w[2]:
                 return w
         if self._bam is None:  # a span outside the windows (e.g. a call whose CI grew after the position update)
             self._bam = pysam.AlignmentFile(self._path, reference_filename=self._reference)
         # pairs spanning the window start up to a fragment before it
         w = self._window(self._bam, tid, first, last, max(0, first - 1 - self._pad))
-        self.coverage.append(w)
+        self._extra.append(w)
         return w
 
     def ref_counts(self, tid: int, positions: range) -> tuple[int, int]:
@@ -289,6 +299,7 @@ class SampleCoverage:
 
 
 def call_windows(calls: list[Call], pad: int) -> IntervalSet:
+    """The regions ``pad`` bases around the local breakend of each call, merged."""
     raw: dict[int, list[tuple[int, int]]] = defaultdict(list)
     for c in calls:
         loc = c.bs.local
@@ -334,6 +345,9 @@ def _java_string_hash(s: str) -> int:
 
 
 def allocate_to_high_breakend(ev: Evidence) -> bool:
+    """For evidence that overlaps both breakends of a call: whether it goes to the high breakend. The choice is random
+    but repeatable (the parity of the read name hash, as GRIDSS), flipped for supplementary alignments and for the high
+    side of an indel, so the two pieces of one contig go to different sides."""
     flip = ev.supplementary
     if ev.kind == "IC":
         flip ^= ev.indel_is_high
@@ -617,6 +631,8 @@ class CallBuilder:
 
 # ---------------------------------------------------------------------------------------------- post annotation
 def annotate_reference_coverage(ann: Annotation, scans: list[SampleCoverage]) -> None:
+    """REF / REFPAIR per sample and in total: the minimum, over the positions of the break interval, of the reads that
+    span the break and of the concordant pairs whose mates are on both sides of it."""
     loc = ann.bs.local
     offset = 0 if loc.direction == FWD else -1
     positions = range(loc.start + offset, loc.end + 1 + offset)
@@ -632,6 +648,8 @@ def annotate_reference_coverage(ann: Annotation, scans: list[SampleCoverage]) ->
 
 
 def _anchor_sequence(ref: ReferenceCache, be: Breakend, length: int) -> str:
+    """``length`` reference bases on the anchor side of a breakend, read away from the break (reverse complemented for
+    BWD); N where the interval is outside the contig."""
     if be.direction == FWD:
         a_end = be.start
         a_start = a_end - length + 1
@@ -654,6 +672,9 @@ def _sw_matrix():
 
 
 def inexact_homology(ref: ReferenceCache, bp: Breakpoint, inserted: str, config: Config) -> tuple[int, int]:
+    """(local, remote) inexact homology lengths: how far the breakend sequence (local anchor + inserted bases + remote
+    anchor) also aligns, with Smith-Waterman, to the reference past the break on each side. At most
+    ``max_breakend_homology_length`` bases and the event size."""
     bp = bp.nominal_position()
     if bp.local.direction == BWD:
         inserted = reverse_complement(inserted)
@@ -693,6 +714,8 @@ def _sw_overhang(query: str, target: str, tail: int) -> int:
 
 
 def annotate_allele_fraction(ann: Annotation, rp_exclusion_threshold: int | None) -> None:
+    """AF per sample: variant fragments / (variant fragments + REF + REFPAIR), without REFPAIR for breakpoints smaller
+    than ``rp_exclusion_threshold``."""
     bp = isinstance(ann.bs, Breakpoint)
     size = ann.bs.event_size() if bp and rp_exclusion_threshold is not None else None
     ignore_rp = size is not None and size < rp_exclusion_threshold
@@ -728,6 +751,8 @@ HEADER_FIELDS = {
 
 
 def build_header(template: pysam.VariantHeader) -> pysam.VariantHeader:
+    """The output header: the contigs and the INFO/FORMAT/FILTER definitions of HEADER_FIELDS from the candidate VCF,
+    and its samples. Raises when the candidate VCF lacks a definition."""
     fields = {(kind, key) for kind, keys in HEADER_FIELDS.items() for key in keys.split()}
     header = pysam.VariantHeader()
     for rec in template.records:
@@ -745,6 +770,8 @@ def build_header(template: pysam.VariantHeader) -> pysam.VariantHeader:
 def write_record(  # noqa: C901, PLR0912
     out: pysam.VariantFile, names: list[str], ref: ReferenceCache, ann: Annotation
 ) -> None:
+    """Write an annotated call: the breakend ALT from its (updated) position and inserted bases, the INFO and FORMAT
+    values (floats rounded) and the filters."""
     call = ann.call
     bs = ann.bs
     loc = bs.local
@@ -794,6 +821,7 @@ def write_record(  # noqa: C901, PLR0912
 
 # ---------------------------------------------------------------------------------------------- main
 def run(args: argparse.Namespace) -> None:  # noqa: PLR0915
+    """Annotate the candidate VCF (``args.chunk``: only the calls that chunk owns) and write ``args.output_vcf``."""
     fasta = pysam.FastaFile(args.reference)
     ref = ReferenceCache(fasta)
     names = list(fasta.references)
@@ -959,6 +987,8 @@ def run_parallel(args: argparse.Namespace) -> None:
 
 
 def _merge_chunks(outputs: list[str], output_vcf: str, tid_of: dict[str, int], order: dict[str, int]) -> None:
+    """Merge the chunk VCFs into ``output_vcf`` (bgzip when it ends with .gz), sorted by contig, position and input
+    order."""
     header: list[str] = []
     body: list[tuple[tuple[int, int, int], str]] = []
     for i, path in enumerate(outputs):  # chunk outputs are plain text

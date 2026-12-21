@@ -25,8 +25,8 @@ stronger side's.
 |---|---|
 | `sv_annotate` | Annotate candidate calls with assembly support, reference coverage, homology, allele fraction and GRIDSS filters |
 | `sv_collect_metrics` | Collect the library metrics `sv_annotate` needs (insert size, read length) and the chimeric read rate of the QC gate, as JSON |
-| `sv_link` | Link breakends into events and apply the final germline filters (Python port of GRIDSS `link_breakpoints.R`) |
-| `sv_convert` | Convert a linked (germline) or GRIPSS (somatic) VCF to DEL/INS/DUP/BND records (Python port of `convert_vcf_format.R`) |
+| `sv_link` | Link breakends into events and apply the final germline filters (replaces GRIDSS `link_breakpoints.R`) |
+| `sv_convert` | Convert a linked (germline) or GRIPSS (somatic) VCF to DEL/INS/DUP/BND records (replaces GRIDSS `convert_vcf_format.R`) |
 
 ## Installation
 
@@ -34,8 +34,8 @@ stronger side's.
 pip install ugbio-sv
 ```
 
-The SV pipeline runs it from the gridss docker image, which installs this package (Python 3.10 or later; it needs only
-pysam, numpy and parasail).
+The SV pipeline runs it from the `ugbio_sv` docker image (Python 3.10 or later; it needs pysam, numpy, parasail and
+biopython).
 
 ## Usage
 
@@ -74,12 +74,13 @@ linked (germline) or GRIPSS (somatic) VCF. Their arguments have the names of the
 (`link_breakpoints.R`, `convert_vcf_format.R`). An output name ending in `.vcf.gz` is written bgzip-compressed with
 a `.tbi` index; any other name is written as a plain VCF.
 
-On references whose contigs are named `chr...`, their output has the records and values of the R output, apart from
-two R bugs that are fixed (marked in the code) and the FILTER definitions `link_breakpoints.R` declares but never
-writes on the germline path, which `sv_link` leaves out. The VCFs are written with pysam, so some text differs from
-the R output: empty `LOCAL_LINKED_BY` / `REMOTE_LINKED_BY` are left out, an INS END equal to POS is not written,
-floats have 6 significant digits, and the input header lines are kept. The FILTER column is written as R writes
-it (including `imprecise;PASS` on linked insertions).
+Compared with the R scripts, `sv_link` writes each FILTER once and never next to PASS (a linked insertion that R
+writes as `imprecise;PASS`, one side passing, is PASS), gives each linked insertion the summed QUAL of its own two
+sides, names the contig in the joined ALT of two linked single breakends on chrX/chrY, can number the equivalent
+links (`eqv<n>`) in another order and declares only the FILTERs it writes; `sv_convert` writes the same records and
+values. The VCFs are written with
+pysam: empty `LOCAL_LINKED_BY` / `REMOTE_LINKED_BY` are left out, an INS END equal to POS is not written, floats have
+6 significant digits, and the input header lines are kept.
 
 They need no R or Bioconductor and run in seconds to a few minutes on a WGS sample.
 

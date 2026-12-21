@@ -7,12 +7,15 @@ them onto mini contigs made of the window sequences separated by N spacers.
 Header lines that record the producing commands (``##bcftools_*``, with run paths and sample ids) are dropped; the
 output is bgzipped as ``fixture.ann.vcf.gz``.
 
-The R goldens were written in the gridss image (``/opt/gridss``), then bgzipped::
+The sv_link goldens (the .tbi indexes are not kept)::
+
+    sv_link --input fixture.ann.vcf.gz --fulloutput expected_linked.vcf.gz --ref fixture_ref.fa --min_qual 300
+    sv_link --input fixture.ann.vcf.gz --fulloutput expected_linked_default.vcf.gz --ref fixture_ref.fa
+
+The R goldens of sv_convert were written in the gridss image (``/opt/gridss``), then bgzipped::
 
     Rscript /opt/gridss/link_breakpoints.R --input fixture.ann.vcf.gz --fulloutput r_linked.vcf \
         --ref fixture_ref.fa --min_qual 300 --scriptdir /opt/gridss/
-    Rscript /opt/gridss/link_breakpoints.R --input fixture.ann.vcf.gz --fulloutput r_linked_default.vcf \
-        --ref fixture_ref.fa --scriptdir /opt/gridss/
     Rscript /opt/gridss/convert_vcf_format.R --input_vcf r_linked.vcf.bgz --output_vcf r_converted.vcf \
         --reference fixture_ref.fa
 

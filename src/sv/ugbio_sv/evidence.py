@@ -18,6 +18,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 
 import pysam
+from Bio.Seq import complement
 from ugbio_sv.geometry import (
     BWD,
     FWD,
@@ -35,7 +36,6 @@ from ugbio_sv.geometry import (
 
 SUPPORT_READ = 0
 SUPPORT_READ_PAIR = 1
-_COMPLEMENT = {"A": "T", "C": "G", "G": "C", "T": "A"}
 MAX_CACHED_REFERENCE_BLOCKS = 4096
 SA_MAPQ_FIELD = 4  # index of the MAPQ field in an SA tag entry (rname,pos,strand,CIGAR,mapQ,NM)
 MIN_INDEL_CIGAR_OPERATIONS = 3  # an indel needs an aligned operation on each side
@@ -63,6 +63,8 @@ class Config:
         return min(self.soft_clip_min_length, self.min_size)
 
     def margin_for(self, bs: Breakend | Breakpoint) -> int:
+        """Bases by which evidence is widened before it is matched to calls: ``breakend_margin``, or for a breakpoint on
+        one contig smaller than twice the margin, half its size (so its two sides stay apart)."""
         if isinstance(bs, Breakpoint) and bs.local.tid == bs.remote.tid:
             min_size = bs.min_size()
             if min_size < self.breakend_margin * 2:
@@ -105,6 +107,8 @@ class ReferenceCache:
         return seq[start - 1 - offset : end - offset]
 
     def _block(self, tid: int, block: int) -> str:
+        """The sequence (upper case) of one block of BLOCK bases, read from the FASTA on first use; the cache is emptied
+        when it holds more than MAX_CACHED_REFERENCE_BLOCKS blocks."""
         key = (tid, block)
         seq = self._blocks.get(key)
         if seq is None:
@@ -146,6 +150,8 @@ class ChimericAlignment:
 
 
 def parse_sa(sa: str, tid_of: dict[str, int]) -> list[ChimericAlignment]:
+    """The alignments of an SA tag (rname,pos,strand,CIGAR,mapQ,NM;...) on contigs of the reference; MAPQ is 255 when
+    the tag has none."""
     out = []
     for entry in sa.split(";"):
         if not entry:
@@ -174,6 +180,7 @@ class AssemblySupport:
 
     @staticmethod
     def from_record(record: pysam.AlignedSegment) -> AssemblySupport:
+        """The read support of a contig from its tags (empty lists when the contig has no ``ec`` tag)."""
         direction = record.get_tag("ad") if record.has_tag("ad") else None
         sb = float(record.get_tag("sb")) if record.has_tag("sb") else 0.0
         if not record.has_tag("ec"):
@@ -201,6 +208,7 @@ class AssemblySupport:
         return sum(self.qual[i] for i in self._selected(offset, overlap))
 
     def min_qual_position(self, lo: int, hi: int) -> int:
+        """The contig offset in ``lo``..``hi`` with the lowest supporting read quality (the first one on ties)."""
         best_pos, best = lo, self.qual_at(lo)
         for pos in range(lo + 1, hi + 1):
             q = self.qual_at(pos)
@@ -224,6 +232,7 @@ class AssemblySupport:
         return rp, rpq, sc, scq
 
     def qual_by_category(self, offset: int, overlap: int, n_categories: int) -> list[float]:
+        """The quality of the reads supporting contig offset ``offset``, per sample (category)."""
         out = [0.0] * n_categories
         for i in self._selected(offset, overlap):
             if self.category[i] < n_categories:
@@ -265,6 +274,8 @@ class Evidence:
         return isinstance(self.bs, Breakpoint)
 
     def homology_sequence(self) -> str:
+        """The homology bases around the break: the part of the interval on the anchor side of the nominal position
+        comes from the anchor, the rest from the breakend sequence ('' when they are too short)."""
         loc = self.bs.local
         homlen = loc.end - loc.start
         local_len = (loc.nominal - loc.start) if loc.direction == FWD else (loc.end - loc.nominal)
@@ -310,6 +321,8 @@ class EvidenceFactory:
 
     # ------------------------------------------------------------------ record level
     def accept_record(self, record: pysam.AlignedSegment) -> bool:
+        """Whether to read evidence from a record: an assembly contig alignment (``aa:i:1``), mapped, not secondary,
+        with MAPQ >= ``min_mapq`` (for a supplementary, its primary too)."""
         if record.is_unmapped or record.is_secondary or record.cigartuples is None:
             return False
         if record.mapping_quality < self.config.min_mapq:
@@ -369,6 +382,11 @@ class EvidenceFactory:
         remote_ca: ChimericAlignment | None = None,
         side: str = "",
     ) -> Evidence | None:
+        """One piece of evidence from contig offsets: the bases anchoring the break (``local_start:local_end``), the
+        bases not aligned at the break (``unmapped_start:unmapped_end``: inserted or clipped) and the bases aligned on
+        the other side (``remote_start:remote_end``, none by default). When the local and remote bases overlap, the
+        unmapped range is trimmed. None for impossible offsets. A precise breakpoint without inserted bases is widened
+        over its exact homology; the location is clipped to the contigs."""
         if remote_start is None:
             remote_start = remote_end = unmapped_end if local_start < unmapped_start else unmapped_start
         if local_start <= remote_end - 1 and remote_start <= local_end - 1:
@@ -425,6 +443,8 @@ class EvidenceFactory:
         return ev
 
     def _contig_offset(self, ev: Evidence, ctx: ReadContext, loc: Breakend, nominal_offset: int) -> int:
+        """The contig offset at which the read support of the evidence is counted: the offset with the lowest support
+        quality in the break interval (with the inserted bases), on the contig's forward strand."""
         start = nominal_offset + loc.start - loc.nominal
         end = nominal_offset + loc.end - loc.nominal
         if isinstance(ev.bs, Breakpoint) and ev.untemplated:
@@ -440,6 +460,8 @@ class EvidenceFactory:
         return ev.assembly.min_qual_position(start, end)
 
     def _with_exact_homology(self, bp: Breakpoint, anchor: str, breakend_seq: str) -> Breakpoint:
+        """Widen a precise breakpoint over the reference bases that match on both sides of the break (exact
+        microhomology), without moving its nominal position or going past the contig ends."""
         ref = self.ref
         a, b = bp.local, bp.remote
         if a.direction == FWD:
@@ -468,13 +490,14 @@ class EvidenceFactory:
         return bp.adjust_position(local_matching_remote, remote_matching_local, adjust_nominal=False)
 
     def _homology_length(self, tid: int, ref_pos: int, ref_step: int, seq: str, seq_pos: int, seq_step: int) -> int:
-        complement = ref_step != seq_step
+        """How many bases of ``seq`` from ``seq_pos`` (step ``seq_step``) match the reference from ``ref_pos`` (step
+        ``ref_step``); the complement is compared when the steps differ. N never matches."""
+        if ref_step != seq_step:  # the sequence runs against the reference: compare its complement
+            seq = complement(seq)
         contig_len = self.ref.length(tid)
         n = 0
         while 0 <= seq_pos < len(seq) and 1 <= ref_pos <= contig_len:
             base = seq[seq_pos]
-            if complement:
-                base = _COMPLEMENT.get(base, "N")
             if base != "N" and base == self.ref.base(tid, ref_pos):
                 ref_pos += ref_step
                 seq_pos += seq_step
@@ -484,6 +507,8 @@ class EvidenceFactory:
         return n
 
     def _split_reads(self, ctx: ReadContext, sa: list[ChimericAlignment]) -> list[Evidence]:
+        """Split read evidence: a breakpoint to the alignment of the contig just before this one, and one to the
+        alignment just after it (by their first aligned contig offset)."""
         if not sa:
             return []
         chim = ChimericAlignment(ctx.tid, ctx.pos, ctx.negative, ctx.cigar, ctx.record.mapping_quality)
@@ -556,6 +581,7 @@ class EvidenceFactory:
         return out
 
     def _soft_clip(self, ctx: ReadContext, direction: str) -> Evidence | None:
+        """Single breakend evidence at the soft clipped end of the alignment: its start for BWD, its end for FWD."""
         rl = ctx.read_len
         start, end = start_clip(ctx.cigar), end_clip(ctx.cigar)
         if direction == BWD:
@@ -564,6 +590,8 @@ class EvidenceFactory:
         return self._make("SC", ctx, loc, start, rl - end, rl - end, rl)
 
     def _indels(self, ctx: ReadContext) -> list[Evidence]:
+        """Indel evidence: for each run of I/D/N operations of at least ``min_indel_size`` bases between aligned
+        operations, one breakpoint evidence per side."""
         cigar = ctx.cigar
         if len(cigar) < MIN_INDEL_CIGAR_OPERATIONS:
             return []
@@ -584,6 +612,7 @@ class EvidenceFactory:
         return out
 
     def _indel_pair(self, ctx: ReadContext, cigar, i: int, j: int) -> list[Evidence]:
+        """The two evidences (left and right side) of the indel made of CIGAR operations ``i``..``j - 1``."""
         pre, indel, post = cigar[:i], cigar[i:j], cigar[j:]
         pre_read, indel_read, post_read = read_length(pre), read_length(indel), read_length(post)
         record = ctx.record
@@ -633,6 +662,8 @@ class EvidenceFactory:
 
     # ------------------------------------------------------------------ filters & scoring
     def _filtered(self, e: Evidence) -> bool:
+        """Whether evidence is dropped: it touches a blacklisted region, it is a split alignment that the reference
+        explains (see ``_is_reference_split``), or it is a soft clip shorter than ``soft_clip_min_length``."""
         bs = e.bs
         if self.blacklist.overlaps(bs.local.tid, bs.local.start - 1, bs.local.end + 1):
             return True
@@ -645,6 +676,8 @@ class EvidenceFactory:
         return e.kind == "SC" and len(e.breakend_seq) < self.config.soft_clip_min_length
 
     def _is_reference_split(self, e: Evidence) -> bool:
+        """A split alignment without inserted bases whose homology is at least as long as the local or the remote
+        aligned part: the contig matches the reference across the break."""
         if e.untemplated:
             return False
         loc = e.bs.local
@@ -677,6 +710,8 @@ def assembly_quality(rp: int, rpq: float, sc: int, scq: float, local_mapq: int, 
 
 
 def _with_overlap(bs: Breakend, overlap: int) -> Breakend:
+    """Widen a breakend by ``overlap`` bases into its anchor: when two alignments of a contig both cover some bases, the
+    break can be anywhere in them."""
     if overlap <= 0:
         return bs
     return Breakend(
