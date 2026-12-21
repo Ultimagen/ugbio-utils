@@ -102,6 +102,16 @@ def test_bedgraph_bin_means_unsorted(tmp_path, fai, text):
         bedgraph_bin_means(path, BINS, fai)
 
 
+@pytest.mark.parametrize("compress", ["plain", "bgzip"])
+def test_bedgraph_bin_means_stops_after_the_last_bin(tmp_path, fai, compress):
+    """Many lines after the last bin's chromosome (chr3): bedtools stops reading early, which is not an error."""
+    if compress == "bgzip" and not shutil.which("bgzip"):
+        pytest.skip("no bgzip")
+    tail = "".join(f"chr3\t{i}\t{i + 1}\t1\n" for i in range(100)) * 3000  # ~5 MB, more than a pipe buffer
+    path = write_bedgraph(tmp_path / "s.bedGraph", BEDGRAPH + "\n" + tail, compress=compress)
+    np.testing.assert_array_equal(bedgraph_bin_means(path, BINS, fai), EXPECTED)
+
+
 def test_bedgraph_bin_means_malformed_line(tmp_path, fai):
     """A record bedtools cannot read is an error."""
     bad = write_bedgraph(tmp_path / "b.bedGraph", "chr1\tx\t600\t1\nchr1\t20\t30\t4\n", compress="plain")

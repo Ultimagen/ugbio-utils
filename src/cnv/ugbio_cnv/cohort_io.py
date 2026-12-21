@@ -178,9 +178,12 @@ def bedgraph_bin_means(bedgraph: str, bins: pd.DataFrame, fasta_index: str, thre
         read = f"bgzip -dc -@ {threads}" if bedgraph.endswith(".gz") else "cat"
         depth_0 = "\t0(\\.0*)?$"
         q = shlex.quote
-        pipe = (  # { grep ... || [ $? -eq 1 ]; }: grep exits 1 when it selects no line
-            f"set -o pipefail; export LC_ALL=C; {read} {q(bedgraph)}"  # LC_ALL=C: byte-wise grep, much faster
-            f" | {{ grep -v -E {q(depth_0)} || [ $? -eq 1 ]; }}"
+        # bedtools map stops reading once it is past the last bin (e.g. at chrM and the alt contigs after chrY), so
+        # bgzip and grep can be killed by SIGPIPE (exit 141): not an error, bedtools' own exit code tells; grep also
+        # exits 1 when it selects no line
+        pipe = (
+            f"set -o pipefail; export LC_ALL=C; {{ {read} {q(bedgraph)}; s=$?; [ $s -eq 0 ] || [ $s -eq 141 ]; }}"
+            f" | {{ grep -v -E {q(depth_0)}; s=$?; [ $s -le 1 ] || [ $s -eq 141 ]; }}"  # LC_ALL=C: byte-wise grep
             f" | bedtools map -g {q(fasta_index)} -a {q(bed)} -b stdin -c 4 -o mean"
         )
         mapped = os.path.join(tmp, "mapped.bed")
