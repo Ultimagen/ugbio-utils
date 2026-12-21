@@ -70,8 +70,17 @@ def test_tr_annotation_correct_on_all_chromosomes_with_lexical_bed(tmp_path, que
     ann = _read_annotation(gz_tsv)
     assert sorted(ann["chrom"].to_list()) == sorted(CHROMS), "every chromosome must be annotated"
     # Query at POS 5000 (0-based 4999), repeat ends at 4900 -> upstream distance, never "not found" (-1)
-    assert (ann["tr_distance"] != -1).all(), ann
+    assert (ann["tr_start"] != -1).all(), ann
     assert ann["tr_distance"].n_unique() == 1, "identical layout per chromosome -> identical distance"
+
+
+def test_tr_annotation_accepts_gzipped_bed(tmp_path, query_vcf, genome_fai, lexical_tr_bed):
+    gz_bed = tmp_path / "tr.lexical.bed.gz"
+    pysam.tabix_compress(str(lexical_tr_bed), str(gz_bed), force=True)  # BGZF
+    gz_tsv, _ = _create_tr_annotation_file(query_vcf, gz_bed, genome_fai, tmp_path)
+    ann = _read_annotation(gz_tsv)
+    assert sorted(ann["chrom"].to_list()) == sorted(CHROMS)
+    assert (ann["tr_start"] != -1).all(), ann
 
 
 def test_unsorted_bed_is_detected_by_old_command(tmp_path, query_vcf, genome_fai, lexical_tr_bed):
@@ -99,8 +108,7 @@ def test_check_tr_annotation_rejects_missing_loci(tmp_path, query_vcf):
         _check_tr_annotation(gz_tsv, query_vcf)
 
 
-def test_check_tr_annotation_rejects_not_found_chromosome(tmp_path):
-    n = 1200
+def _many_loci_vcf(tmp_path: Path, n: int) -> Path:
     vcf = tmp_path / "many.vcf"
     lines = [
         "##fileformat=VCFv4.2",
@@ -111,8 +119,24 @@ def test_check_tr_annotation_rejects_not_found_chromosome(tmp_path):
     vcf.write_text("\n".join(lines) + "\n")
     gz = tmp_path / "many.vcf.gz"
     pysam.tabix_compress(str(vcf), str(gz), force=True)
+    return gz
+
+
+def test_check_tr_annotation_rejects_not_found_chromosome(tmp_path):
+    n = 1200
+    gz = _many_loci_vcf(tmp_path, n)
     gz_tsv = tmp_path / "notfound.tsv.gz"
     with gzip.open(gz_tsv, "wt") as f:
         f.writelines(f"chr2\t{1000 + i}\t-1\t-1\t.\t-1\t-1\t-1\n" for i in range(n))
     with pytest.raises(RuntimeError, match="no repeat"):
         _check_tr_annotation(gz_tsv, gz)
+
+
+def test_check_tr_annotation_accepts_adjacent_upstream_repeats(tmp_path):
+    """TR_DISTANCE == -1 is also a real repeat ending right before the locus; only TR_START == -1 means no hit."""
+    n = 1200
+    gz = _many_loci_vcf(tmp_path, n)
+    gz_tsv = tmp_path / "adjacent.tsv.gz"
+    with gzip.open(gz_tsv, "wt") as f:
+        f.writelines(f"chr2\t{1000 + i}\t{980 + i}\t{998 + i}\t(CT)n\t18\t2\t-1\n" for i in range(n))
+    _check_tr_annotation(gz_tsv, gz)

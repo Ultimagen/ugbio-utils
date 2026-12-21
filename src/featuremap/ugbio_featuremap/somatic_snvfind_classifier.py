@@ -129,7 +129,7 @@ def filter_and_annotate_tr(
     return output_vcf
 
 
-# Maximal fraction of records on a chromosome with no tandem repeat found (TR_DISTANCE == -1) before
+# Maximal fraction of records on a chromosome with no tandem repeat found (TR_START == -1) before
 # the TR annotation is considered broken. With a correctly ordered TR BED this is ~0.1-0.2% on hg38.
 MAX_TR_NOT_FOUND_FRACTION = 0.05
 MIN_RECORDS_FOR_TR_CHECK = 1000
@@ -142,9 +142,11 @@ def _sort_bed_by_genome_index(bed: Path, genome_index_file: Path, out_bed: Path)
     (chr1, chr10, ..., chr2, ...) silently yields no hits on the "out of order" chromosomes and aborts
     later on (BIOIN-3433).
     """
+    # gzip -cdf decompresses gzip/BGZF input and passes plain text through unchanged
     cmd = (
+        f"gzip -cdf {bed} | "
         f"awk 'BEGIN{{FS=OFS=\"\\t\"}} NR==FNR {{o[$1]=NR; next}} ($1 in o) {{print o[$1], $0}}' "
-        f"{genome_index_file} {bed} | sort -k1,1n -k3,3n -k4,4n | cut -f2-"
+        f"{genome_index_file} - | sort -k1,1n -k3,3n -k4,4n | cut -f2-"
     )
     print_and_execute(cmd, output_file=str(out_bed), log_level=logging.DEBUG, pipefail=True)
     return out_bed
@@ -163,19 +165,21 @@ def _check_tr_annotation(gz_tsv: Path, input_vcf: Path) -> None:
     if n_query_loci == 0:
         return
     try:
-        tr = pl.read_csv(gz_tsv, separator="\t", has_header=False, columns=[0, 1, 7], infer_schema_length=0).select(
+        # columns: chrom, pos, TR_START, ... ; bedtools reports a missing hit as TR_START == -1
+        # (TR_DISTANCE == -1 is also a valid distance to a repeat ending right before the locus)
+        tr = pl.read_csv(gz_tsv, separator="\t", has_header=False, columns=[0, 1, 2], infer_schema_length=0).select(
             pl.col("column_1").alias("chrom"),
             pl.col("column_2").alias("pos"),
-            pl.col("column_8").cast(pl.Int64).alias("distance"),
+            pl.col("column_3").cast(pl.Int64).alias("tr_start"),
         )
     except pl.exceptions.NoDataError:
-        tr = pl.DataFrame(schema={"chrom": pl.Utf8, "pos": pl.Utf8, "distance": pl.Int64})
+        tr = pl.DataFrame(schema={"chrom": pl.Utf8, "pos": pl.Utf8, "tr_start": pl.Int64})
     n_annotated = tr.select(pl.struct("chrom", "pos").n_unique()).item() if len(tr) else 0
     if n_annotated < n_query_loci:
         raise RuntimeError(
             f"Tandem repeat annotation incomplete: {n_annotated} of {n_query_loci} loci annotated ({gz_tsv})"
         )
-    per_chrom = tr.group_by("chrom").agg(n=pl.len(), not_found=(pl.col("distance") == -1).mean())
+    per_chrom = tr.group_by("chrom").agg(n=pl.len(), not_found=(pl.col("tr_start") == -1).mean())
     bad = per_chrom.filter(
         (pl.col("n") >= MIN_RECORDS_FOR_TR_CHECK) & (pl.col("not_found") > MAX_TR_NOT_FOUND_FRACTION)
     )
