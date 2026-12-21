@@ -142,8 +142,8 @@ Prepares training data for the depth CNV caller's filter (`--vcf_type cnv`): lab
 truth (e.g. HG002) and writes train / test HDF5 files, split by chromosome.
 
 ```bash
-# labels the calls >= 500 bp in the benchmark BED with truvari: matched 1, unmatched 0. Duplications are matched again
-# without the overlap check and with size within 10x (tandem repeat expansions, written in the truth as insertions)
+# labels the calls >= 500 bp in the benchmark BED with truvari: matched 1, unmatched 0. No overlap check, size within 10x
+# (tandem repeat expansions are written in the truth as insertions somewhere in the repeat)
 training_prep_cnv_pipeline \
   --call_vcf HG002.depth_cnv.vcf.gz \
   --truth_vcf GRCh38_HG2-T2TQ100-V1.1_stvar.ge500.vcf.gz \

@@ -193,8 +193,8 @@ def write_insertions(path, insertions):
 
 
 def test_duplication_matches_a_longer_insertion_in_the_repeat(tmp_path):
-    """A repeat expansion written as an insertion 2.5x the call in the middle of it: the default truvari run misses it
-    (size within 2x, overlap), the duplication run matches it. An insertion 12x the call and no insertion: 0."""
+    """A repeat expansion written as an insertion 2.5x the call in the middle of it matches (no overlap check, size
+    within 10x). An insertion 12x the call and no insertion: 0."""
     calls = write_dups(str(tmp_path / "dups.vcf.gz"), [(200_000, 1000), (400_000, 1000), (600_000, 1000)])
     truth = write_insertions(str(tmp_path / "ins.vcf.gz"), [(200_500, 2500), (400_500, 12_000)])
     bed = tmp_path / "benchmark.bed"
@@ -214,11 +214,11 @@ def test_insertion_outside_the_benchmark_regions_does_not_match(tmp_path):
         assert dict(zip(train["id"], train["label"], strict=True)) == {"D0": label}
 
 
-def test_deletions_keep_the_default_match(tmp_path):
-    """A 1 kb deletion call on a 3 kb truth deletion: size within 10x, but deletions are not matched again: 0."""
-    calls = write_vcf(str(tmp_path / "calls.vcf.gz"), [("chr1", 200_000, 201_000, {})])
-    truth = write_vcf(str(tmp_path / "truth.vcf.gz"), [("chr1", 200_000, 203_000, {})])
+def test_deletion_matches_a_truth_deletion_within_10x(tmp_path):
+    """1 kb deletion calls on a 3 kb truth deletion (within 10x): 1; on a 12 kb one: 0."""
+    calls = write_vcf(str(tmp_path / "calls.vcf.gz"), [("chr1", 200_000, 201_000, {}), ("chr1", 400_000, 401_000, {})])
+    truth = write_vcf(str(tmp_path / "truth.vcf.gz"), [("chr1", 200_000, 203_000, {}), ("chr1", 400_000, 412_000, {})])
     bed = tmp_path / "benchmark.bed"
     bed.write_text("chr1\t0\t5000000\n")
     train, _ = tp.training_prep_cnv(calls, truth, str(bed), ["chr1"], str(tmp_path / "dels"))
-    assert list(train["label"]) == [0]
+    assert list(train.sort_values("pos")["label"]) == [1, 0]

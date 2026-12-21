@@ -18,12 +18,9 @@
 Prepare training data for the depth CNV filtering model.
 
 Every call of at least min_len inside the benchmark BED is labelled with truvari bench against the truth: matched -> 1,
-unmatched -> 0 (pctovl 0.5, pctsize 0.5, pctseq 0, duplications matched to insertions).
-
-Tandem repeat expansions: the truth writes one as an insertion somewhere in the repeat, often longer than the call
-(which spans the expanded stretch), so truvari misses it. Duplications are therefore matched again in a second truvari
-run without the overlap check and with size within 10x (pctovl 0, pctsize 0.1); a duplication matched in either run
-is 1.
+unmatched -> 0 (pctseq 0, duplications matched to insertions). There is no overlap check (pctovl 0): a call matches a
+truth event of its type near it (truvari refdist, 500 bp) of size within 10x (pctsize 0.1). This matches tandem repeat
+expansions, which the truth writes as an insertion somewhere in the repeat, often longer than the call.
 
 Writes <prefix>.train.h5 and <prefix>.test.h5, split by chromosome, with the INFO columns the filter reads and "label".
 Samples with known events (e.g. cell lines) are prepared the same way from their pieces (split_cnv_into_pieces writes
@@ -50,16 +47,14 @@ from ugbio_core.vcfbed import vcftools
 from ugbio_filtering import transformers
 from ugbio_filtering.tprep_constants import VcfType
 
-# a call matches a truth event of its type with 50% reciprocal overlap and size within 2x
+# a call matches a truth event of its type near it (truvari refdist, 500 bp) of 0.1x - 10x its size
 TRUVARI_OPTIONS = {
     "pctseq": 0.0,
     "maxsize": -1,
-    "pctovl": 0.5,
-    "pctsize": 0.5,
+    "pctovl": 0.0,  # tandem repeat expansions: the truth insertion is anywhere in the repeat
+    "pctsize": 0.1,
     "dup_to_ins": True,  # T2T-Q100 writes duplications as insertions
 }
-# duplications: a truth insertion near the call (truvari refdist, 500 bp) of 0.1x - 10x its size
-DUP_TRUVARI_OPTIONS = {**TRUVARI_OPTIONS, "pctovl": 0.0, "pctsize": 0.1}
 KEY_COLUMNS = ["chrom", "pos", "id"]  # calls may share a start (e.g. two pair DUP candidates); IDs are unique
 
 
@@ -73,23 +68,10 @@ def read_calls(call_vcf: str) -> pd.DataFrame:
     return calls
 
 
-def truvari_labels(calls_vcf: str, truth_vcf: str, benchmark_bed: str, outdir: str, options: dict) -> pd.DataFrame:
-    """chrom, pos, id, svtype and label (1 matched, 0 unmatched) of the calls truvari bench scores with options."""
-    SVComparison().run_truvari(
-        calls_vcf, truth_vcf, outdir, bed=benchmark_bed, ignore_filter=True, ignore_type=False, **options
-    )
-    rows = []
-    for name, label in (("tp-comp.vcf.gz", 1), ("fp.vcf.gz", 0)):
-        with pysam.VariantFile(os.path.join(outdir, name)) as vcf:
-            rows += [(r.chrom, r.pos, r.id, r.info.get("SVTYPE"), label) for r in vcf]
-    labels = pd.DataFrame(rows, columns=[*KEY_COLUMNS, "svtype", "label"])
-    return labels.drop_duplicates(KEY_COLUMNS).reset_index(drop=True)
-
-
 def label_calls(call_vcf: str, truth_vcf: str, benchmark_bed: str, workdir: str, min_len: int = 500) -> pd.DataFrame:
     """
     Label every call of at least min_len inside the benchmark BED against the truth with truvari bench
-    (TRUVARI_OPTIONS); a duplication is also 1 when it matches with DUP_TRUVARI_OPTIONS.
+    (TRUVARI_OPTIONS).
 
     Parameters
     ----------
@@ -114,18 +96,15 @@ def label_calls(call_vcf: str, truth_vcf: str, benchmark_bed: str, workdir: str,
     vcf_utils = VcfUtils()
     vcf_utils.view_vcf(call_vcf, selected, extra_args=f"-i 'abs(INFO/SVLEN)>={min_len}'")
     vcf_utils.remove_filter_annotations(selected, allpass)
-    labels = truvari_labels(allpass, truth_vcf, benchmark_bed, os.path.join(workdir, "truvari"), TRUVARI_OPTIONS)
-    is_dup = labels["svtype"] == "DUP"
-    if is_dup.any():
-        dup_run = truvari_labels(
-            allpass, truth_vcf, benchmark_bed, os.path.join(workdir, "truvari_dup"), DUP_TRUVARI_OPTIONS
-        )
-        matched = dup_run.loc[(dup_run["svtype"] == "DUP") & (dup_run["label"] == 1), KEY_COLUMNS]
-        keys = pd.Series(list(zip(labels["chrom"], labels["pos"], labels["id"], strict=True)))
-        flip = is_dup & (labels["label"] == 0) & keys.isin(set(matched.itertuples(index=False, name=None)))
-        labels.loc[flip, "label"] = 1
-        logger.info(f"duplications matched without the overlap check: {int(flip.sum())} more of {int(is_dup.sum())}")
-    return labels[[*KEY_COLUMNS, "label"]]
+    outdir = os.path.join(workdir, "truvari")
+    SVComparison().run_truvari(
+        allpass, truth_vcf, outdir, bed=benchmark_bed, ignore_filter=True, ignore_type=False, **TRUVARI_OPTIONS
+    )
+    rows = []
+    for name, label in (("tp-comp.vcf.gz", 1), ("fp.vcf.gz", 0)):
+        with pysam.VariantFile(os.path.join(outdir, name)) as vcf:
+            rows += [(r.chrom, r.pos, r.id, label) for r in vcf]
+    return pd.DataFrame(rows, columns=[*KEY_COLUMNS, "label"]).drop_duplicates(KEY_COLUMNS)
 
 
 def training_prep_cnv(
