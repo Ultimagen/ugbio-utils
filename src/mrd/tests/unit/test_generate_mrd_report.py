@@ -568,3 +568,23 @@ def test_read_funnel_excludes_control_only_loci(_funnel_frames_control_only_locu
     # 2 matched reads at matched loci; the read at control-only locus 900 is excluded.
     assert counts["Reads matching signature (contain variant)"] == 2
     assert counts["Read filters"] == 2
+
+
+def test_write_final_matched_signature_failure_is_not_fatal(output_path):
+    """The final signature VCF is an optional output: a failure is logged and does not raise."""
+    inputs = MrdReportInputs(
+        intersected_featuremaps_parquet=[],
+        matched_signature_vcf=str(output_path / "missing.vcf.gz"),
+        control_signatures_vcf_files=None,
+        db_control_signatures_vcf_files=None,
+        coverage_bed=None,
+        output_dir=str(output_path),
+        output_basename="missing",
+        featuremap_file=None,
+        srsnv_metadata_json=None,
+    )
+    df_final = pd.DataFrame({"chrom": ["chr1"], "pos": [1], "ref": ["A"], "alt": ["C"]}).set_index(["chrom", "pos"])
+
+    result = generate_mrd_report_module._write_final_matched_signature(inputs, df_final, filters=())
+
+    assert result is None

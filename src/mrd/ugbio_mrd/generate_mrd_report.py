@@ -185,6 +185,34 @@ def _matched_subset(df: pd.DataFrame) -> pd.DataFrame:
     return df
 
 
+def _write_final_matched_signature(
+    mrd_report_inputs: "MrdReportInputs",
+    df_final_matched: pd.DataFrame,
+    filters: tuple[tuple[str, str], ...],
+) -> Path | None:
+    """
+    Write the matched signature restricted to the records used for detection.
+
+    This is an optional output: any failure is logged as a warning and None is returned,
+    so that it never aborts the MRD report.
+    """
+    final_matched_vcf = Path(mrd_report_inputs.output_dir) / (
+        mrd_report_inputs.output_basename + MATCHED_FINAL_SIGNATURE_VCF
+    )
+    try:
+        n_final = mrd.write_filtered_signature_vcf(
+            mrd_report_inputs.matched_signature_vcf,
+            df_final_matched,
+            str(final_matched_vcf),
+            filters_description="; ".join(f"{name}: {desc}" for name, desc in filters if desc),
+        )
+    except Exception as e:  # noqa: BLE001
+        logger.warning(f"Could not write final matched signature VCF {final_matched_vcf}: {e}")
+        return None
+    logger.info(f"Final matched signature ({n_final} records) saved to {final_matched_vcf}")
+    return final_matched_vcf
+
+
 def _n_loci(df: pd.DataFrame) -> int:
     """Count distinct signature loci (``chrom``/``pos``) in a per-read features dataframe."""
     if df.empty:
@@ -663,29 +691,6 @@ def generate_mrd_report(mrd_report_inputs: MrdReportInputs) -> tuple[Path, Path]
         with open(filter_funnel_output_path, "w") as f:
             json.dump({"signature_funnel": filter_funnel, "read_funnel": read_funnel}, f, indent=2)
         logger.info(f"Filter funnel saved to {filter_funnel_output_path}")
-
-        # Persist the matched signature restricted to the loci actually used for detection
-        # (signature filter query minus noisy-locus and multi-read exclusions).
-        df_final_matched = _matched_subset(mrd.get_active_signatures(df_signatures_filt, excluded_per_sig))
-        final_signature_filters = "; ".join(
-            f"{name}: {desc}"
-            for name, desc in (
-                ("signature_filter_query", signature_filter_query),
-                ("noisy_loci", low_quality_read_filter_desc),
-                ("multi_read_locus", multi_read_locus_filter_desc),
-            )
-            if desc
-        )
-        final_matched_vcf = Path(mrd_report_inputs.output_dir) / (
-            mrd_report_inputs.output_basename + MATCHED_FINAL_SIGNATURE_VCF
-        )
-        n_final = mrd.write_filtered_signature_vcf(
-            mrd_report_inputs.matched_signature_vcf,
-            df_final_matched,
-            str(final_matched_vcf),
-            filters_description=final_signature_filters,
-        )
-        logger.info(f"Final matched signature ({n_final} records) saved to {final_matched_vcf}")
     else:
         logger.info("No matched signature — skipping filter funnel output")
 
@@ -889,6 +894,18 @@ def generate_mrd_report(mrd_report_inputs: MrdReportInputs) -> tuple[Path, Path]
         "alpha": detection.alpha,
     }
     pd.DataFrame([detection_record]).to_hdf(output_h5_file, key="detection_result", mode="a")
+
+    # Optional output, written after the core detection outputs so a failure here cannot prevent them.
+    if matched_exists:
+        _write_final_matched_signature(
+            mrd_report_inputs,
+            df_final_matched=_matched_subset(mrd.get_active_signatures(df_signatures_filt, excluded_per_sig)),
+            filters=(
+                ("signature_filter_query", signature_filter_query),
+                ("noisy_loci", low_quality_read_filter_desc),
+                ("multi_read_locus", multi_read_locus_filter_desc),
+            ),
+        )
 
     # ── QC report: compute secondary analyses, render via Jinja2 ──
     logger.info(f"Generating MRD QC report (Jinja2). {qc_html_path=}")

@@ -1385,18 +1385,18 @@ def write_filtered_signature_vcf(
             strict=True,
         )
     )
-    n_written = 0
     with pysam.VariantFile(input_vcf) as vcf_in:
         header = vcf_in.header.copy()
         if filters_description:
             header.add_meta("ugbio_mrd_signature_filters", filters_description)
+        records = [rec for rec in vcf_in if rec.alts and (rec.chrom, rec.pos, rec.ref, rec.alts[0]) in keep]
+        # The input may be unsorted (read_signature tolerates that); sort so the output can be tabix-indexed
+        records.sort(key=lambda rec: (rec.rid, rec.pos))
         with pysam.VariantFile(output_vcf, "wz", header=header) as vcf_out:
-            for rec in vcf_in:
-                if rec.alts and (rec.chrom, rec.pos, rec.ref, rec.alts[0]) in keep:
-                    vcf_out.write(rec)
-                    n_written += 1
+            for rec in records:
+                vcf_out.write(rec)
     pysam.tabix_index(output_vcf, preset="vcf", force=True)
-    return n_written
+    return len(records)
 
 
 def get_tf_from_filtered_data(
