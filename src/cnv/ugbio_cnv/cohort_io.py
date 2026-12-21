@@ -191,21 +191,24 @@ def bedgraph_bin_means(bedgraph: str, bins: pd.DataFrame, fasta_index: str, thre
             print_and_execute(f"bash -c {q(pipe)}", output_file=mapped)
         except subprocess.CalledProcessError as e:
             raise ValueError(f"{bedgraph}: the bedtools map pipe failed (exit {e.returncode})") from e
-        if not os.path.getsize(mapped):
-            if len(bins):
-                raise ValueError(
-                    f"{bedgraph}: no record with depth > 0 on the chromosomes of the bins ({', '.join(chroms)})"
-                )
+        if not len(bins):
             return np.zeros(0)
-        values = pd.read_csv(
-            mapped,
-            sep="\t",
-            header=None,
-            usecols=[3],
-            na_values=".",
-            dtype={3: np.float64},
-            float_precision="round_trip",
-        )[3]
+        # empty when the bedGraph has no record left; "." in every bin when none of them is on a bin's chromosome
+        values = (
+            pd.read_csv(
+                mapped,
+                sep="\t",
+                header=None,
+                usecols=[3],
+                na_values=".",
+                dtype={3: np.float64},
+                float_precision="round_trip",
+            )[3]
+            if os.path.getsize(mapped)
+            else pd.Series(dtype=np.float64)
+        )
+    if values.isna().all():
+        raise ValueError(f"{bedgraph}: no record with depth > 0 on the chromosomes of the bins ({', '.join(chroms)})")
     if len(values) != len(bins):
         raise ValueError(f"{bedgraph}: bedtools map gave {len(values)} values for {len(bins)} bins")
     return values.fillna(0.0).to_numpy()

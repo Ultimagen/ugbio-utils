@@ -127,9 +127,16 @@ def test_bedgraph_bin_means_number_forms(tmp_path, fai):
     np.testing.assert_allclose(bedgraph_bin_means(path, BINS, fai)[:2], [(0.5 + 5.0 + 0.5) / 3, 2.0])
 
 
-def test_bedgraph_bin_means_no_record(tmp_path, fai):
-    """No record with depth > 0 (here, only depth-0 lines): an error."""
-    path = write_bedgraph(tmp_path / "s.bedGraph", "chr1\t0\t10\t0\n", compress="plain")
+@pytest.mark.parametrize(
+    "text",
+    [
+        "chr1\t0\t10\t0\n",  # only depth-0 lines
+        "chrUn_x\t0\t10\t9\nchr3\t0\t100\t4\n",  # only chromosomes without bins
+    ],
+)
+def test_bedgraph_bin_means_no_record(tmp_path, fai, text):
+    """No record with depth > 0 on the chromosomes of the bins: an error, not an all-zero sample."""
+    path = write_bedgraph(tmp_path / "s.bedGraph", text, compress="plain")
     with pytest.raises(ValueError, match="no record"):
         bedgraph_bin_means(path, BINS, fai)
 
