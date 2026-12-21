@@ -22,6 +22,8 @@ def run_call_cohort_cnvs(out_dir, *, mod: bool) -> pd.DataFrame:
             "call_cohort_cnvs",
             "--bedgraph",
             str(RESOURCES / "sample.bedGraph.gz"),
+            "--fasta-index",
+            str(RESOURCES / "ref.fa.fai"),
             "--cohort",
             str(RESOURCES / "cohort.parquet"),
             "--ploidy",
@@ -257,7 +259,7 @@ def test_build_cohort_counts_list_files_two_samples(tmp_path):
 def test_call_cohort_cnvs_bedgraphs_summed(tmp_path):
     bg = RESOURCES / "sample.bedGraph.gz"
     common = ["--cohort", str(RESOURCES / "cohort.parquet"), "--ploidy", str(RESOURCES / "cohort_plus_sample.ploidy")]
-    common += ["--sample-name", "TEST"]
+    common += ["--sample-name", "TEST", "--fasta-index", str(RESOURCES / "ref.fa.fai")]
     cohort_cnv_caller.run(["call_cohort_cnvs", *common, "--bedgraph", str(bg), "--out-dir", str(tmp_path / "one")])
     cohort_cnv_caller.run(
         ["call_cohort_cnvs", *common, "--bedgraph", str(bg), str(bg), "--out-dir", str(tmp_path / "two")]
@@ -270,10 +272,21 @@ def test_call_cohort_cnvs_rebins_the_sample_with_the_cohort(tmp_path):
     """With --window-length, the sample's bin means are on the cohort's bins, then summed as the cohort's."""
     bg = RESOURCES / "sample.bedGraph.gz"
     common = ["--cohort", str(RESOURCES / "cohort.parquet"), "--ploidy", str(RESOURCES / "cohort_plus_sample.ploidy")]
-    common += ["--sample-name", "TEST", "--bedgraph", str(bg)]
+    common += ["--sample-name", "TEST", "--bedgraph", str(bg), "--fasta-index", str(RESOURCES / "ref.fa.fai")]
     cohort_cnv_caller.run(["call_cohort_cnvs", *common, "--out-dir", str(tmp_path / "w1")])
     cohort_cnv_caller.run(["call_cohort_cnvs", *common, "--window-length", "2000", "--out-dir", str(tmp_path / "w2")])
     w1, w2 = (read_bed(tmp_path / d / "TEST.raw.cov.bed") for d in ("w1", "w2"))
     w1["pair"] = w1.groupby(0).cumcount() // 2
     expected = w1.groupby([0, "pair"], sort=False)[4].sum().to_numpy()
     np.testing.assert_allclose(w2[4].to_numpy(), expected)
+
+
+def test_call_cohort_cnvs_bedgraph_needs_fasta_index(tmp_path):
+    with pytest.raises(ValueError, match="fasta index"):
+        cohort_cnv_caller.call_cohort_cnvs(
+            str(RESOURCES / "cohort.parquet"),
+            str(RESOURCES / "cohort_plus_sample.ploidy"),
+            str(tmp_path),
+            bedgraph=str(RESOURCES / "sample.bedGraph.gz"),
+            sample_name="TEST",
+        )

@@ -63,7 +63,7 @@ def build_cohort_counts(  # noqa: PLR0913
     bins = genome_bins(fasta_index, window_length, chromosomes)
 
     def sample_means(name: str, bedgraph: str):
-        means = bedgraph_bin_means(bedgraph, bins, threads=1)
+        means = bedgraph_bin_means(bedgraph, bins, fasta_index, threads=1)
         logger.info(f"{name}: {bedgraph} ({time.time() - t0:.0f}s)")
         return means
 

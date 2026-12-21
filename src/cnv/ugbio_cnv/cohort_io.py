@@ -124,12 +124,7 @@ def write_cov_bed(prefixes: list[str], score: np.ndarray, path: str) -> None:
 # ------------------------------------------------------------------------------------------------ bedGraph to bins
 
 
-def _ere_escape(text: str) -> str:
-    """text as a literal in a grep -E pattern."""
-    return "".join(f"\\{c}" if c in ".[]()*+?{}|^$\\" else c for c in text)
-
-
-def bedgraph_bin_means(bedgraph: str, bins: pd.DataFrame, threads: int = 4) -> np.ndarray:
+def bedgraph_bin_means(bedgraph: str, bins: pd.DataFrame, fasta_index: str, threads: int = 4) -> np.ndarray:
     """
     Mean of the bedGraph values of the lines overlapping each bin, not length-weighted, 0 for bins without lines
     (bedtools map -a bins -b bedgraph -c 4 -o mean).
@@ -139,18 +134,23 @@ def bedgraph_bin_means(bedgraph: str, bins: pd.DataFrame, threads: int = 4) -> n
     and the per-base coverage of the pipeline unnecessary, but on HG002 they lowered the DEL precision with the
     current filtering model; they need a model retrained on them before they can replace the per-base cohorts.
 
-    Only the lines of the bins' chromosomes with a depth other than 0 are used (grep, which is fast, so that the
-    pipe runs at the speed of bedtools map): the bedGraphs of the sequencing data, which the cohorts are built from,
-    have no depth-0 lines, and mosdepth's per-base output has them; both give the same means. bedtools map does not
-    check the values: a non-numeric one makes its bin 0 (with a warning).
+    The bedGraph is checked against the reference: every chromosome of it has to be in the fasta index, in the same
+    order (as mosdepth writes them, in the order of the CRAM header); its lines on chromosomes without bins (e.g. the
+    HLA and alt contigs) are skipped. The lines with depth 0 are skipped (grep, which is fast, so that the pipe runs
+    at the speed of bedtools map): the bedGraphs of the sequencing data, which the cohorts are built from, have no
+    depth-0 lines, and mosdepth's per-base output has them; both give the same means. bedtools map does not check the
+    values: a non-numeric one makes its bin 0 (with a warning).
 
     Parameters
     ----------
     bedgraph : str
         bedGraph (chrom, start, end, value; 0-based), plain or gzip / bgzip compressed; sorted by start within each
-        chromosome, with the chromosomes in the order of the bins
+        chromosome, with the chromosomes in the order of the fasta index
     bins : pd.DataFrame
-        chrom, start (1-based), end; the bins of each chromosome together, sorted by start, not overlapping
+        chrom, start (1-based), end; the bins of each chromosome together, sorted by start, not overlapping, with the
+        chromosomes in the order of the fasta index
+    fasta_index : str
+        .fai of the reference the bedGraph was made on (its chromosomes and their order: the bedtools genome file)
     threads : int
         decompression threads (bgzip -@)
 
@@ -164,20 +164,24 @@ def bedgraph_bin_means(bedgraph: str, bins: pd.DataFrame, threads: int = 4) -> n
     chroms = chrom[first]
     if len(set(chroms)) != len(chroms) or (np.diff(bins["start"].to_numpy())[~first[1:]] <= 0).any():
         raise ValueError("the bins must be sorted: the bins of each chromosome together, by start")
+    fai_chroms = pd.read_csv(fasta_index, sep="\t", header=None, usecols=[0], dtype=str)[0]
+    fai_order = {c: i for i, c in enumerate(fai_chroms)}
+    missing = [c for c in chroms if c not in fai_order]
+    if missing:
+        raise ValueError(f"{fasta_index}: no {missing}, chromosomes of the bins")
+    if (np.diff([fai_order[c] for c in chroms]) < 0).any():
+        raise ValueError(f"the chromosomes of the bins are not in the order of {fasta_index}")
     with tempfile.TemporaryDirectory() as tmp:
-        genome, bed = os.path.join(tmp, "bins.genome"), os.path.join(tmp, "bins.bed")
-        bins.groupby("chrom", sort=False)["end"].max().to_csv(genome, sep="\t", header=False)
+        bed = os.path.join(tmp, "bins.bed")
         bins.assign(start=bins["start"] - 1)[BIN_COLUMNS].to_csv(bed, sep="\t", header=False, index=False)
         threads = max(threads, 1)
         read = f"bgzip -dc -@ {threads}" if bedgraph.endswith(".gz") else "cat"
-        chromosomes = "^(" + "|".join(_ere_escape(c) for c in chroms) + ")\t"  # the bins' chromosomes
         depth_0 = "\t0(\\.0*)?$"
         q = shlex.quote
         pipe = (  # { grep ... || [ $? -eq 1 ]; }: grep exits 1 when it selects no line
             f"set -o pipefail; export LC_ALL=C; {read} {q(bedgraph)}"  # LC_ALL=C: byte-wise grep, much faster
-            f" | {{ grep -E {q(chromosomes)} || [ $? -eq 1 ]; }}"
             f" | {{ grep -v -E {q(depth_0)} || [ $? -eq 1 ]; }}"
-            f" | bedtools map -g {q(genome)} -a {q(bed)} -b stdin -c 4 -o mean"
+            f" | bedtools map -g {q(fasta_index)} -a {q(bed)} -b stdin -c 4 -o mean"
         )
         mapped = os.path.join(tmp, "mapped.bed")
         try:

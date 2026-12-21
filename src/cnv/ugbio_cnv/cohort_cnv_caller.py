@@ -2,7 +2,7 @@
 Cohort CNV caller: calls CNVs by comparing samples with a cohort of read counts (the cn.mops method).
 
 Two modes:
-- Single sample (--bedgraph and --sample-name): one new sample is called against the cohort.
+- Single sample (--bedgraph, --sample-name and --fasta-index): one new sample is called against the cohort.
 - Cohort (no --bedgraph): every sample of the cohort is called.
 
 Steps:
@@ -89,6 +89,7 @@ def call_cohort_cnvs(  # noqa: PLR0913
     out_dir: str,
     bedgraph: str | list[str] | None = None,
     sample_name: str | None = None,
+    fasta_index: str | None = None,
     window_length: int = 1000,
     chrx_name: str = "chrX",
     chry_name: str = "chrY",
@@ -110,6 +111,8 @@ def call_cohort_cnvs(  # noqa: PLR0913
         per-base depth bedGraph(s) of the sample (several: their bin means are summed); None: cohort mode
     sample_name : str | None
         name of the sample (with bedgraph)
+    fasta_index : str | None
+        .fai of the reference of the bedGraph (with bedgraph)
     window_length : int
         bin length of the calling, a multiple of the cohort's
     chrx_name, chry_name : str
@@ -126,6 +129,8 @@ def call_cohort_cnvs(  # noqa: PLR0913
     """
     if (bedgraph is None) != (sample_name is None):
         raise ValueError("give both the bedgraph and the sample name of the sample, or neither (cohort mode)")
+    if bedgraph is not None and fasta_index is None:
+        raise ValueError("the bedgraph needs the fasta index of its reference")
     p = params or CohortCnvParams.mod_cnv()
     t0 = time.time()
     cohort = read_cohort_parquet(cohort_path)
@@ -136,7 +141,7 @@ def call_cohort_cnvs(  # noqa: PLR0913
             raise ValueError(f"sample {sample_name} is already in the cohort {cohort_path}")
         raw = np.zeros(len(cohort))
         for path in [bedgraph] if isinstance(bedgraph, str) else bedgraph:
-            raw += bedgraph_bin_means(path, bin_table(cohort), threads)
+            raw += bedgraph_bin_means(path, bin_table(cohort), fasta_index, threads)
             logger.info(f"{path}: mean depth of the bins ({time.time() - t0:.0f}s)")
         cohort[sample_name] = raw  # on the cohort's bins, so that the sample is rebinned as the cohort samples
         names = [*samples, sample_name]
@@ -189,6 +194,9 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
         "cohort samples are called",
     )
     parser.add_argument("--sample-name", help="Sample name of --bedgraph (the sampleName of the calls)")
+    parser.add_argument(
+        "--fasta-index", help="Reference .fai of --bedgraph (its chromosomes, in the order of the bedGraph)"
+    )
     parser.add_argument("--window-length", type=int, default=1000, help="Bin length, default 1000")
     parser.add_argument("--chrX-name", default="chrX", help="chrX name in the cohort, default chrX")
     parser.add_argument("--chrY-name", default="chrY", help="chrY name in the cohort, default chrY")
@@ -216,6 +224,7 @@ def run(argv: list[str]) -> pd.DataFrame:
         a.out_dir,
         a.bedgraph,
         a.sample_name,
+        a.fasta_index,
         a.window_length,
         a.chrX_name,
         a.chrY_name,

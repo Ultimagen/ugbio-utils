@@ -37,9 +37,18 @@ chr2\t100\t200\t0
 chr2\t200\t300\t1.25
 chr2\t1999\t2001\t2e1
 chr3\t0\t100\t4"""  # no newline at the end
+# the reference of BEDGRAPH: its chromosomes in its order, some without bins (chrUn_x, chr3)
+FAI = "chr1\t5000\t0\t60\t61\nchrUn_x\t100\t0\t60\t61\nchr2\t2500\t0\t60\t61\nchr3\t100\t0\t60\t61\n"
 # bedtools map -a BINS -b BEDGRAPH -c 4 -o mean (records overlapping each bin, not length-weighted), the records with
 # value 0 skipped (the 0 record of chr2; the 0.5 record of chr1 is kept)
 EXPECTED = [5.0, (7 + 0.5) / 2, 12.0, 12.0, 12.0, 1.25, 20.0, 20.0]
+
+
+@pytest.fixture
+def fai(tmp_path) -> str:
+    path = tmp_path / "ref.fa.fai"
+    path.write_text(FAI)
+    return str(path)
 
 
 def write_bedgraph(path: Path, text: str, *, compress: str) -> str:
@@ -56,54 +65,63 @@ def write_bedgraph(path: Path, text: str, *, compress: str) -> str:
 
 
 @pytest.mark.parametrize("compress", ["plain", "gzip", "bgzip"])
-def test_bedgraph_bin_means(tmp_path, compress):
+def test_bedgraph_bin_means(tmp_path, fai, compress):
     if compress == "bgzip" and not shutil.which("bgzip"):
         pytest.skip("no bgzip")
     path = write_bedgraph(tmp_path / "s.bedGraph", BEDGRAPH, compress=compress)
-    np.testing.assert_array_equal(bedgraph_bin_means(path, BINS), EXPECTED)
+    np.testing.assert_array_equal(bedgraph_bin_means(path, BINS, fai), EXPECTED)
 
 
-def test_bedgraph_bin_means_unsorted_bins(tmp_path):
+def test_bedgraph_bin_means_unsorted_bins(tmp_path, fai):
     path = write_bedgraph(tmp_path / "s.bedGraph", BEDGRAPH, compress="plain")
     with pytest.raises(ValueError, match="bins must be sorted"):
-        bedgraph_bin_means(path, BINS.iloc[[1, 0, 2, 3, 4, 5, 6, 7]])
+        bedgraph_bin_means(path, BINS.iloc[[1, 0, 2, 3, 4, 5, 6, 7]], fai)
     with pytest.raises(ValueError, match="bins must be sorted"):
-        bedgraph_bin_means(path, BINS.iloc[[0, 1, 5, 2, 3, 4, 6, 7]])  # chr1 split by chr2
+        bedgraph_bin_means(path, BINS.iloc[[0, 1, 5, 2, 3, 4, 6, 7]], fai)  # chr1 split by chr2
+    with pytest.raises(ValueError, match="not in the order"):
+        bedgraph_bin_means(path, BINS.iloc[[5, 6, 7, 0, 1, 2, 3, 4]], fai)  # chr2 before chr1
+
+
+def test_bedgraph_bin_means_bins_not_in_fasta_index(tmp_path, fai):
+    path = write_bedgraph(tmp_path / "s.bedGraph", BEDGRAPH, compress="plain")
+    with pytest.raises(ValueError, match=r"no \['chr4'\]"):
+        bedgraph_bin_means(path, pd.concat([BINS, pd.DataFrame({"chrom": ["chr4"], "start": [1], "end": [10]})]), fai)
 
 
 @pytest.mark.parametrize(
     "text",
     [
         "chr1\t500\t600\t1\nchr1\t100\t200\t1\n",  # starts not sorted
-        "chr2\t100\t200\t1\nchr1\t100\t200\t1\n",  # chromosomes not in the order of the bins
+        "chr2\t100\t200\t1\nchr1\t100\t200\t1\n",  # chromosomes not in the order of the fasta index
+        "chr1\t100\t200\t1\nchrHLA\t0\t10\t1\n",  # a chromosome not in the fasta index (another reference)
     ],
 )
-def test_bedgraph_bin_means_unsorted(tmp_path, text):
+def test_bedgraph_bin_means_unsorted(tmp_path, fai, text):
     path = write_bedgraph(tmp_path / "u.bedGraph", text, compress="plain")
     with pytest.raises(ValueError, match="pipe failed"):
-        bedgraph_bin_means(path, BINS)
+        bedgraph_bin_means(path, BINS, fai)
 
 
-def test_bedgraph_bin_means_malformed_line(tmp_path):
+def test_bedgraph_bin_means_malformed_line(tmp_path, fai):
     """A record bedtools cannot read is an error."""
     bad = write_bedgraph(tmp_path / "b.bedGraph", "chr1\tx\t600\t1\nchr1\t20\t30\t4\n", compress="plain")
     with pytest.raises(ValueError, match="pipe failed"):
-        bedgraph_bin_means(bad, BINS)
+        bedgraph_bin_means(bad, BINS, fai)
 
 
-def test_bedgraph_bin_means_number_forms(tmp_path):
-    """Depth written as .5, 5., 5e-1, +2E0 or 0.00 (skipped); header lines and other chromosomes skipped."""
+def test_bedgraph_bin_means_number_forms(tmp_path, fai):
+    """Depth written as .5, 5., 5e-1, +2E0 or 0.00 (skipped); header lines and chromosomes without bins skipped."""
     text = "track type=bedGraph\nchr1\t0\t10\t.5\nchr1\t10\t20\t5.\nchr1\t20\t30\t5e-1\nchr1\t30\t40\t0.00\n"
-    text += "chr1\t1000\t1010\t+2E0\nchr1.x\t0\t10\t7\nchrUn\t0\t10\t9\n"
+    text += "chr1\t1000\t1010\t+2E0\nchrUn_x\t0\t10\t9\n"
     path = write_bedgraph(tmp_path / "s.bedGraph", text, compress="plain")
-    np.testing.assert_allclose(bedgraph_bin_means(path, BINS)[:2], [(0.5 + 5.0 + 0.5) / 3, 2.0])
+    np.testing.assert_allclose(bedgraph_bin_means(path, BINS, fai)[:2], [(0.5 + 5.0 + 0.5) / 3, 2.0])
 
 
-def test_bedgraph_bin_means_no_record(tmp_path):
-    """No record of the bins' chromosomes (e.g. other chromosome names): an error."""
-    path = write_bedgraph(tmp_path / "s.bedGraph", "1\t0\t10\t4\n", compress="plain")
+def test_bedgraph_bin_means_no_record(tmp_path, fai):
+    """No record with depth > 0 (here, only depth-0 lines): an error."""
+    path = write_bedgraph(tmp_path / "s.bedGraph", "chr1\t0\t10\t0\n", compress="plain")
     with pytest.raises(ValueError, match="no record"):
-        bedgraph_bin_means(path, BINS)
+        bedgraph_bin_means(path, BINS, fai)
 
 
 def test_read_cohort_parquet():

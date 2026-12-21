@@ -62,7 +62,7 @@ the same as the R package's.
 ```bash
 # one sample against the cohort of the genome
 call_cohort_cnvs --cohort solaris_max_pe_66samples_cohort_v1.0.hg38.ReadsCount.parquet \
-  --bedgraph S.per-base.bed.gz --sample-name S \
+  --bedgraph S.per-base.bed.gz --sample-name S --fasta-index Homo_sapiens_assembly38.fasta.fai \
   --ploidy solaris_max_pe_66samples_cohort_v1.0.plus_male.ploidy --out-dir out
 # every sample of a cohort (cohort mode: no --bedgraph)
 call_cohort_cnvs --cohort cohort.parquet --ploidy cohort.ploidy --out-dir out
@@ -70,11 +70,13 @@ call_cohort_cnvs --cohort cohort.parquet --ploidy cohort.ploidy --out-dir out
 
 - `--cohort` - the cohort of read counts, a parquet made by `build_cohort_counts` (below)
 - `--bedgraph` - per-base depth of the reads with MAPQ >= 1 (mosdepth per-base output; plain or bgzip), sorted, with
-  the chromosomes in the order of the cohort. Each cohort bin gets the plain mean of the depths on the bedGraph lines
+  the chromosomes in the order of the reference. Each cohort bin gets the plain mean of the depths on the bedGraph lines
   in the bin (`bedtools map -o mean`: every line counts once, whatever its length), the same values the cohort holds.
   mosdepth's window output (`--by`) is a different number (the mean over the bin's bases), so it can't be used with
   these cohorts. Lines with depth 0 are skipped, so mosdepth's per-base output, which has them, gives the same means
   as the sequencing bedGraphs, which don't. Several bedGraphs of the sample (e.g. per lane): their bin means are summed
+- `--fasta-index` - the `.fai` of the reference of the bedGraph (required with `--bedgraph`): every chromosome of the
+  bedGraph has to be in it, in its order; the lines on chromosomes the cohort has no bins on (HLA, alt) are skipped
 - `--ploidy` - chrX ploidy of the cohort samples and then of the sample (1 male, 2 female), one per line; without it
   the ploidy is estimated from the chrX coverage (as `normalize_reads_count.R` without `--ploidy`)
 - `--mod-cnv` / `--no-mod-cnv` - also call moderate CNVs (CN1.5 / CN2.5), default on; `--min-width` (bins, default 2)
