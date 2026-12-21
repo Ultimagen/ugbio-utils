@@ -168,50 +168,45 @@ def test_calls_sharing_a_start_keep_their_own_end(tmp_path):
     assert list(read["id"]) == ["C0", "C1"] and list(read["end"]) == [105_000, 160_000]
 
 
-def test_duplication_with_insertion_inside(tmp_path):
-    """A repeat expansion written as a 1.6 kb insertion near the end of a 3 kb duplication: truvari compares the
-    duplication as an insertion at its start and misses it; the inside rule matches it. The second has no insertion."""
+def write_dups(path, dups):
     h = header()
     h.add_line('##ALT=<ID=DUP,Description="Duplication">')
-    calls = str(tmp_path / "dups.vcf.gz")
-    with pysam.VariantFile(calls, "wz", header=h) as out:
-        for k, start in enumerate((200_000, 400_000)):
-            r = out.new_record(contig="chr1", start=start, stop=start + 3000, alleles=("N", "<DUP>"), id=f"D{k}")
-            r.info["SVTYPE"], r.info["SVLEN"], r.info["CN_MEAN"], r.info["BASE_CN"] = "DUP", 3000, 3.0, 2
+    with pysam.VariantFile(path, "wz", header=h) as out:
+        for k, (start, length) in enumerate(dups):
+            r = out.new_record(contig="chr1", start=start, stop=start + length, alleles=("N", "<DUP>"), id=f"D{k}")
+            r.info["SVTYPE"], r.info["SVLEN"], r.info["CN_MEAN"], r.info["BASE_CN"] = "DUP", length, 3.0, 2
             r.samples["S"]["GT"] = (0, 1)
             out.write(r)
-    pysam.tabix_index(calls, preset="vcf", force=True)
-    truth = str(tmp_path / "ins.vcf.gz")
-    with pysam.VariantFile(truth, "wz", header=header()) as out:
-        r = out.new_record(contig="chr1", start=202_799, alleles=("A", "A" + "ACGT" * 400), id="I0")
-        r.info["SVTYPE"], r.info["SVLEN"] = "INS", 1600
-        r.samples["S"]["GT"] = (0, 1)
-        out.write(r)
-    pysam.tabix_index(truth, preset="vcf", force=True)
+    pysam.tabix_index(path, preset="vcf", force=True)
+    return path
+
+
+def write_insertions(path, insertions):
+    with pysam.VariantFile(path, "wz", header=header()) as out:
+        for k, (pos, length) in enumerate(insertions):
+            r = out.new_record(contig="chr1", start=pos - 1, alleles=("A", "A" + "C" * length), id=f"I{k}")
+            r.info["SVTYPE"], r.info["SVLEN"] = "INS", length
+            r.samples["S"]["GT"] = (0, 1)
+            out.write(r)
+    pysam.tabix_index(path, preset="vcf", force=True)
+    return path
+
+
+def test_duplication_matches_a_longer_insertion_in_the_repeat(tmp_path):
+    """A repeat expansion written as an insertion 2.5x the call in the middle of it: the default truvari run misses it
+    (size within 2x, overlap), the duplication run matches it. An insertion 12x the call and no insertion: 0."""
+    calls = write_dups(str(tmp_path / "dups.vcf.gz"), [(200_000, 1000), (400_000, 1000), (600_000, 1000)])
+    truth = write_insertions(str(tmp_path / "ins.vcf.gz"), [(200_500, 2500), (400_500, 12_000)])
     bed = tmp_path / "benchmark.bed"
     bed.write_text("chr1\t0\t5000000\n")
     train, _ = tp.training_prep_cnv(calls, truth, str(bed), ["chr1"], str(tmp_path / "dups"))
-    assert dict(zip(train["id"], train["label"], strict=True)) == {"D0": 1, "D1": 0}
+    assert dict(zip(train["id"], train["label"], strict=True)) == {"D0": 1, "D1": 0, "D2": 0}
 
 
 def test_insertion_outside_the_benchmark_regions_does_not_match(tmp_path):
     """The duplication is inside the benchmark BED, the insertion 300 bp past its end is not: no match."""
-    h = header()
-    h.add_line('##ALT=<ID=DUP,Description="Duplication">')
-    calls = str(tmp_path / "dups.vcf.gz")
-    with pysam.VariantFile(calls, "wz", header=h) as out:
-        r = out.new_record(contig="chr1", start=200_000, stop=202_000, alleles=("N", "<DUP>"), id="D0")
-        r.info["SVTYPE"], r.info["SVLEN"], r.info["CN_MEAN"], r.info["BASE_CN"] = "DUP", 2000, 3.0, 2
-        r.samples["S"]["GT"] = (0, 1)
-        out.write(r)
-    pysam.tabix_index(calls, preset="vcf", force=True)
-    truth = str(tmp_path / "ins.vcf.gz")
-    with pysam.VariantFile(truth, "wz", header=header()) as out:
-        r = out.new_record(contig="chr1", start=202_299, alleles=("A", "A" + "ACGT" * 400), id="I0")
-        r.info["SVTYPE"], r.info["SVLEN"] = "INS", 1600
-        r.samples["S"]["GT"] = (0, 1)
-        out.write(r)
-    pysam.tabix_index(truth, preset="vcf", force=True)
+    calls = write_dups(str(tmp_path / "dups.vcf.gz"), [(200_000, 2000)])
+    truth = write_insertions(str(tmp_path / "ins.vcf.gz"), [(202_300, 1600)])
     for end, label in ((202_100, 0), (5_000_000, 1)):
         bed = tmp_path / "benchmark.bed"
         bed.write_text(f"chr1\t0\t{end}\n")
@@ -219,27 +214,11 @@ def test_insertion_outside_the_benchmark_regions_does_not_match(tmp_path):
         assert dict(zip(train["id"], train["label"], strict=True)) == {"D0": label}
 
 
-def test_insertion_below_half_of_an_odd_length_duplication_does_not_match(tmp_path):
-    """A 1,001 bp duplication needs an insertion of at least 500.5 bp: 500 bp does not match, 501 bp does."""
-    h = header()
-    h.add_line('##ALT=<ID=DUP,Description="Duplication">')
-    calls = str(tmp_path / "dups.vcf.gz")
-    with pysam.VariantFile(calls, "wz", header=h) as out:
-        for k, start in enumerate((200_000, 400_000)):
-            r = out.new_record(contig="chr1", start=start, stop=start + 1001, alleles=("N", "<DUP>"), id=f"D{k}")
-            r.info["SVTYPE"], r.info["SVLEN"], r.info["CN_MEAN"], r.info["BASE_CN"] = "DUP", 1001, 3.0, 2
-            r.samples["S"]["GT"] = (0, 1)
-            out.write(r)
-    pysam.tabix_index(calls, preset="vcf", force=True)
-    truth = str(tmp_path / "ins.vcf.gz")
-    with pysam.VariantFile(truth, "wz", header=header()) as out:
-        for k, (pos, n) in enumerate(((200_900, 500), (400_900, 501))):
-            r = out.new_record(contig="chr1", start=pos - 1, alleles=("A", "A" + "C" * n), id=f"I{k}")
-            r.info["SVTYPE"], r.info["SVLEN"] = "INS", n
-            r.samples["S"]["GT"] = (0, 1)
-            out.write(r)
-    pysam.tabix_index(truth, preset="vcf", force=True)
+def test_deletions_keep_the_default_match(tmp_path):
+    """A 1 kb deletion call on a 3 kb truth deletion: size within 10x, but deletions are not matched again: 0."""
+    calls = write_vcf(str(tmp_path / "calls.vcf.gz"), [("chr1", 200_000, 201_000, {})])
+    truth = write_vcf(str(tmp_path / "truth.vcf.gz"), [("chr1", 200_000, 203_000, {})])
     bed = tmp_path / "benchmark.bed"
     bed.write_text("chr1\t0\t5000000\n")
-    train, _ = tp.training_prep_cnv(calls, truth, str(bed), ["chr1"], str(tmp_path / "dups"))
-    assert dict(zip(train["id"], train["label"], strict=True)) == {"D0": 0, "D1": 1}
+    train, _ = tp.training_prep_cnv(calls, truth, str(bed), ["chr1"], str(tmp_path / "dels"))
+    assert list(train["label"]) == [0]
