@@ -514,3 +514,38 @@ def test_plot_logit_histograms_writes_legacy_and_mixed_start_keys(
             assert (
                 "/logit_histogram_mixed_start" in store.keys()
             ), "new logit_histogram_mixed_start key should be written for display"
+
+
+def test_quality_per_ppmseq_tags_start_tag_only(test_resources_calc_run_info, real_models_calc_run_info, tmp_path):
+    """Without an end tag column, the table must still be split by the start tag."""
+    featuremap_df, metadata, metadata_path = test_resources_calc_run_info
+    tags = ["MIXED", "PLUS", "MINUS"]
+    ppmseq_cols = ["st", "et", "as", "ts", "ae", "te", "st_fillna", "et_fillna"]
+    ppmseq_cols += ["is_mixed", "is_mixed_start", "is_mixed_end"]
+    data_df = featuremap_df.drop(columns=ppmseq_cols, errors="ignore")
+    data_df["st"] = pd.Categorical(np.resize(tags, len(data_df)))
+
+    report = SRSNVReport(
+        models=real_models_calc_run_info,
+        data_df=data_df,
+        params={
+            "num_CV_folds": len(real_models_calc_run_info),
+            "start_tag_col": "st",
+            "end_tag_col": "et",
+        },
+        out_path=str(tmp_path),
+        srsnv_metadata=str(metadata_path),
+        base_name="test_",
+        raise_exceptions=True,
+    )
+    report.quality_per_ppmseq_tags()
+
+    h5_file = tmp_path / "test_single_read_snv.applicationQC.h5"
+    table = pd.read_hdf(h5_file, key="ppmseq_category_quality_table_mixed_start")
+    table = table[table["% of reads"] > 0]
+    assert set(table.index) == set(tags)
+    assert table["Median SNVQ"].notna().all()
+    # The legacy start x end table is kept, with a single missing end category
+    legacy_table = pd.read_hdf(h5_file, key="ppmseq_category_quantity_table")
+    assert set(legacy_table.index.get_level_values("st_fillna")) >= set(tags)
+    assert legacy_table.index.get_level_values("et").isna().all()
