@@ -1100,9 +1100,7 @@ def analyze_cnv_breakpoints(
             threads=threads,
         )
         return
-    logger.info(
-        f"Discordant pairs: minimum deletion span {min_pair_span}, minimum mapping quality {min_pair_mapping_quality}"
-    )
+    logger.info(f"Discordant pairs: minimum span {min_pair_span}, minimum mapping quality {min_pair_mapping_quality}")
     alignment_file = pysam.AlignmentFile(bam_file, "r", reference_filename=reference_fasta)
 
     # Open input VCF and add new INFO fields to header

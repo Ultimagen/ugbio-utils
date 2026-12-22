@@ -7,10 +7,9 @@ pair_cnv_candidates:
      classified by the pair rule of the breakpoint evidence (analyze_cnv_breakpoint_reads.pair_svtype).
      Forward read left, reverse mate right (FR) supports a deletion when the span (TLEN) is >= MIN_PAIR_SPAN, the
      span floor of the breakpoint evidence (analyze_cnv_breakpoint_reads). Reverse read left, forward mate right
-     (RF, everted) supports a tandem duplication when the mate starts > min_rf_gap (MIN_RF_GAP, 50 bp) after the read:
-     overlapping short fragments also read RF, with the mates within ~50 bp. An everted pair lies inside the
-     duplicated copy, so its span is at most the duplication length and a span floor of 800 would miss the
-     duplications below ~1 kb (the breakpoint evidence uses the same rule).
+     (RF, everted) supports a tandem duplication when the mate starts > min_rf_gap (50 bp) after the read: overlapping
+     short fragments also read RF, with the mates within ~50 bp. An everted pair lies inside the duplicated copy, so
+     its span is at most the duplication length and a span floor of 800 would miss the duplications below ~1 kb.
   2. Pairs are clustered per chromosome and type when both the left reads' ends and the mates' starts agree within
      cluster_tol; clusters with >= min_pairs pairs and up to 1 Mb are kept. A deletion is the gap between the left
      reads' ends (90th percentile) and the mates' starts (10th percentile), the interval breakpoint refinement allows
