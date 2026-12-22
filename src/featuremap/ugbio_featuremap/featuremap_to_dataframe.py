@@ -1110,6 +1110,88 @@ def _enrich_hmer_multi_alt(  # noqa: PLR0913
     return out
 
 
+def _enrich_nonhmer_share(  # noqa: PLR0913
+    merged: pl.DataFrame,
+    annotated_files: list[str],
+    min_share: float,
+    seed: int | None,
+    tier_order: list[str],
+) -> pl.DataFrame:
+    """Raise the non-hmer-indel share of the selected rows toward ``min_share`` (never lowers it).
+
+    Swaps never cross ``duplex_group`` tiers: within a tier, randomly chosen selected rows of the other classes
+    (SNV / hmer indel, uniformly, so their relative mix is kept) are swapped for the same number of not-yet-selected
+    non-hmer-indel rows of that tier from the pre-downsample pool (``annotated_files``, which carry
+    :data:`_ROW_ID_COL` and the tier column). Every tier keeps its row count (the priority fill /
+    ``--duplex-group-min-fraction`` floors are preserved) and the total is unchanged. The swaps are split over tiers
+    by their selected row counts, capped by what each tier can swap (its unselected non-hmer supply and its selected
+    other-class rows); best-effort when the caps prevent the share. The sampling strata include the variant class,
+    so ``sample_weight = n_pre / n_post`` undoes the oversampling exactly.
+    """
+    is_nh = is_non_hmer_indel_expr(merged.columns)
+    n_sel = merged.height
+    have = merged.filter(is_nh).height
+    target = min(round(min_share * n_sel), n_sel)
+    need = target - have
+    log.info(
+        f"non-hmer indel enrichment: selected rows={n_sel}, non-hmer before={have} ({have / max(n_sel, 1):.2%}), "
+        f"target share={min_share:.2%} ({target})"
+    )
+    if need <= 0 or n_sel == 0:
+        return merged
+    chosen = merged.filter(is_nh)[_ROW_ID_COL].implode()
+    pool_counts: dict[str, list[int]] = {g: [0] * len(annotated_files) for g in tier_order}
+    for i, f in enumerate(annotated_files):
+        lf = pl.scan_parquet(f)
+        unselected = is_non_hmer_indel_expr(lf.collect_schema().names()) & ~pl.col(_ROW_ID_COL).is_in(chosen)
+        tally = lf.filter(unselected).group_by(DUPLEX_GROUP_COL).len().collect()
+        for g, c in tally.iter_rows():
+            pool_counts.setdefault(g, [0] * len(annotated_files))[i] = int(c)
+    order = [*tier_order, *(g for g in pool_counts if g not in tier_order)]
+    others = merged.filter(~is_nh)
+    others_n = dict(others.group_by(DUPLEX_GROUP_COL).len().iter_rows())
+    sel_n = dict(merged.group_by(DUPLEX_GROUP_COL).len().iter_rows())
+    caps = {g: min(others_n.get(g, 0), sum(pool_counts.get(g, []))) for g in order}
+    alloc = _allocate_capped(need, sel_n, caps, order)
+    swapped = sum(alloc.values())
+    if swapped < need:
+        log.warning(
+            f"non-hmer indel enrichment is best-effort: {swapped}/{need} swaps possible within duplex_group tiers "
+            f"(per-tier swap capacity {caps})"
+        )
+    if swapped == 0:
+        return merged
+
+    # Swap-in rows: exact per-tier global sample over the parts (bounded memory: one part at a time).
+    tier_idx = {g: j for j, g in enumerate(order)}
+    rngs = {g: _stratum_rng(seed, 104729 + tier_idx[g]) for g in order if alloc[g]}
+    per_part = {g: _allocate_across_parts(pool_counts[g], alloc[g], rngs[g]) for g in rngs}
+    adds = []
+    for i, f in enumerate(annotated_files):
+        tiers_here = [g for g in rngs if per_part[g][i]]
+        if not tiers_here:
+            continue
+        part = pl.read_parquet(f)
+        part = part.filter(is_non_hmer_indel_expr(part.columns) & ~pl.col(_ROW_ID_COL).is_in(chosen))
+        for g in tiers_here:
+            adds.append(_take_rows(part.filter(pl.col(DUPLEX_GROUP_COL) == g), per_part[g][i], rngs[g]))
+    add_df = pl.concat(adds, how="vertical").select(merged.columns)
+    drop_ids = pl.concat(
+        [
+            others.filter(pl.col(DUPLEX_GROUP_COL) == g).sample(n=alloc[g], seed=_part_seed(seed, 104729 + tier_idx[g]))
+            for g in rngs
+        ],
+        how="vertical",
+    )[_ROW_ID_COL].implode()
+    out = pl.concat([merged.filter(~pl.col(_ROW_ID_COL).is_in(drop_ids)), add_df], how="vertical")
+    after = out.filter(is_nh).height
+    log.info(
+        f"non-hmer indel enrichment: swapped {swapped} rows within tiers {alloc}; non-hmer after={after} "
+        f"({after / max(out.height, 1):.2%})"
+    )
+    return out
+
+
 def _priority_preserve_downsample(  # noqa: C901, PLR0912, PLR0913, PLR0917, PLR0915
     parquet_files: list[str],
     output_path: str,
@@ -1119,6 +1201,7 @@ def _priority_preserve_downsample(  # noqa: C901, PLR0912, PLR0913, PLR0917, PLR
     indel_snv_balance_fraction: float | None,
     min_group_fraction: float | None = None,
     hmer_multi_alt_min_share: float | None = None,
+    nonhmer_indel_min_share: float | None = None,
 ) -> None:
     """Downsample to ``downsample_reads`` while preserving reads by ``duplex_group`` priority.
 
@@ -1144,10 +1227,15 @@ def _priority_preserve_downsample(  # noqa: C901, PLR0912, PLR0913, PLR0917, PLR
     CS molecule has >= 2 ALT-carrying rows toward this value by swapping selected single-ALT hmer rows for
     unselected multi-ALT ones within the same ``duplex_group`` tier (see :func:`_enrich_hmer_multi_alt`).
 
+    ``nonhmer_indel_min_share`` (0..1, optional): after the selection (and before the multi-ALT enrichment), raise
+    the share of non-hmer-indel rows toward this value by swapping selected SNV / hmer rows for unselected non-hmer
+    rows within the same ``duplex_group`` tier (see :func:`_enrich_nonhmer_share`).
+
     ``downsample_seed`` None means unseeded (random), as on the uniform / stratified paths.
     """
     seed = downsample_seed
     enrich = bool(hmer_multi_alt_min_share)
+    enrich_nh = bool(nonhmer_indel_min_share)
 
     # Pass 1: annotate each part with duplex_group (per-part is safe — molecules don't span regions) and
     # tally per-part counts per (group, is_indel) stratum (is_indel only distinguished when balancing).
@@ -1157,7 +1245,9 @@ def _priority_preserve_downsample(  # noqa: C901, PLR0912, PLR0913, PLR0917, PLR
     for f in parquet_files:
         part = _add_duplex_group_column(pl.read_parquet(f))
         if enrich:
-            part = _add_hmer_multi_alt_column(part).with_columns(
+            part = _add_hmer_multi_alt_column(part)
+        if enrich or enrich_nh:
+            part = part.with_columns(
                 pl.concat_str([pl.lit(f"{len(annotated_files)}:"), pl.int_range(pl.len()).cast(pl.Utf8)]).alias(
                     _ROW_ID_COL
                 )
@@ -1266,9 +1356,13 @@ def _priority_preserve_downsample(  # noqa: C901, PLR0912, PLR0913, PLR0917, PLR
     else:
         merged = _add_duplex_group_column(pl.read_parquet(annotated_files[0])).head(0)
 
+    if enrich_nh:
+        merged = _enrich_nonhmer_share(merged, annotated_files, float(nonhmer_indel_min_share), seed, ordered)
     if enrich:
         merged = _enrich_hmer_multi_alt(merged, annotated_files, float(hmer_multi_alt_min_share), seed, ordered)
-        merged = merged.drop(HMER_MULTI_ALT_COL, _ROW_ID_COL)
+        merged = merged.drop(HMER_MULTI_ALT_COL)
+    if enrich or enrich_nh:
+        merged = merged.drop(_ROW_ID_COL)
 
     # Drop the helper column, shuffle (deterministically when seeded) so groups interleave, write.
     merged = merged.drop(DUPLEX_GROUP_COL).sample(fraction=1.0, shuffle=True, seed=seed)
@@ -1671,6 +1765,7 @@ def _merge_parquet_files_lazy(  # noqa: PLR0913
     per_class_counts_json: str | None = None,
     hmer_multi_alt_min_share: float | None = None,
     per_class_counts_regions: str | None = None,
+    nonhmer_indel_min_share: float | None = None,
 ) -> None:
     """Merge part-files (optionally downsampling) and record what the downsample kept.
 
@@ -1688,6 +1783,7 @@ def _merge_parquet_files_lazy(  # noqa: PLR0913
         indel_snv_balance_fraction=indel_snv_balance_fraction,
         duplex_group_min_fraction=duplex_group_min_fraction,
         hmer_multi_alt_min_share=hmer_multi_alt_min_share,
+        nonhmer_indel_min_share=nonhmer_indel_min_share,
     )
     if per_class_counts_json and parquet_files:
         _write_per_class_counts(parquet_files, per_class_counts_json, per_class_counts_regions)
@@ -1711,6 +1807,7 @@ def _merge_parquet_files_lazy(  # noqa: PLR0913
         duplex_oversample_priority,
         duplex_group_min_fraction,
         hmer_multi_alt_min_share,
+        nonhmer_indel_min_share=nonhmer_indel_min_share,
     )
     if pre_counts is not None:
         _attach_sample_weight(output_path, pre_counts)
@@ -1725,6 +1822,7 @@ def _merge_parquet_files_dispatch(  # noqa: PLR0912, PLR0915, C901
     duplex_oversample_priority: list[str] | None = None,
     duplex_group_min_fraction: float | None = None,
     hmer_multi_alt_min_share: float | None = None,
+    nonhmer_indel_min_share: float | None = None,
 ) -> None:
     """
     Merge multiple Parquet files using Polars lazy evaluation for memory efficiency (downsample dispatch).
@@ -1761,6 +1859,7 @@ def _merge_parquet_files_dispatch(  # noqa: PLR0912, PLR0915, C901
         indel_snv_balance_fraction=indel_snv_balance_fraction,
         duplex_group_min_fraction=duplex_group_min_fraction,
         hmer_multi_alt_min_share=hmer_multi_alt_min_share,
+        nonhmer_indel_min_share=nonhmer_indel_min_share,
     )
     # Duplex priority-preserve downsample: opt-in (duplex_oversample_priority set) and only when it can
     # change the result. Short-circuits to the paths below (byte-identical) when: no priority requested,
@@ -1782,8 +1881,14 @@ def _merge_parquet_files_dispatch(  # noqa: PLR0912, PLR0915, C901
                     indel_snv_balance_fraction,
                     duplex_group_min_fraction,
                     hmer_multi_alt_min_share,
+                    nonhmer_indel_min_share,
                 )
                 return
+    if nonhmer_indel_min_share:
+        log.warning(
+            "--nonhmer-indel-min-share is only applied by the duplex priority-preserve downsample "
+            "(needs --duplex-oversample-priority, a CS column and a dataset larger than --downsample-reads); ignored"
+        )
     if hmer_multi_alt_min_share:
         log.warning(
             "--hmer-multi-alt-min-share is only applied by the duplex priority-preserve downsample "
@@ -2147,6 +2252,7 @@ def vcf_to_parquet(  # noqa: PLR0915, C901, PLR0912, PLR0913, PLR0917
     per_class_counts_json: str | None = None,
     hmer_multi_alt_min_share: float | None = None,
     per_class_counts_regions: str | None = None,
+    nonhmer_indel_min_share: float | None = None,
 ) -> None:
     """
     Convert VCF to Parquet using region-based parallel processing.
@@ -2203,6 +2309,7 @@ def vcf_to_parquet(  # noqa: PLR0915, C901, PLR0912, PLR0913, PLR0917
         indel_snv_balance_fraction=indel_snv_balance_fraction,
         duplex_group_min_fraction=duplex_group_min_fraction,
         hmer_multi_alt_min_share=hmer_multi_alt_min_share,
+        nonhmer_indel_min_share=nonhmer_indel_min_share,
     )
     log.info(f"Input: {vcf}")
     log.info(f"Output: {out}")
@@ -2401,6 +2508,7 @@ def vcf_to_parquet(  # noqa: PLR0915, C901, PLR0912, PLR0913, PLR0917
                 per_class_counts_json,
                 hmer_multi_alt_min_share,
                 per_class_counts_regions,
+                nonhmer_indel_min_share=nonhmer_indel_min_share,
             )
 
         final_row_count = pl.scan_parquet(out).select(pl.len()).collect().item()
@@ -2877,6 +2985,17 @@ def main(argv: list[str] | None = None) -> None:
         ),
     )
     parser.add_argument(
+        "--nonhmer-indel-min-share",
+        type=_unit_fraction,
+        default=None,
+        help=(
+            "Enrich non-hmer-indel rows to at least this share (0..1) of the downsampled set, by swapping selected "
+            "SNV / hmer rows (uniformly) for unselected non-hmer rows within each duplex_group tier (total and tier "
+            "counts unchanged). Applied in the duplex priority-preserve downsample only (needs "
+            "--duplex-oversample-priority); sample_weight (per variant-class stratum) undoes it in recalibration."
+        ),
+    )
+    parser.add_argument(
         "--per-class-counts-json",
         default=None,
         help=(
@@ -2944,6 +3063,7 @@ def main(argv: list[str] | None = None) -> None:
         per_class_counts_json=args.per_class_counts_json,
         hmer_multi_alt_min_share=args.hmer_multi_alt_min_share,
         per_class_counts_regions=args.per_class_counts_regions,
+        nonhmer_indel_min_share=args.nonhmer_indel_min_share,
     )
 
 

@@ -255,6 +255,7 @@ def test_indel_pool_sampled_per_part_not_collected_fully(tmp_path: Path, monkeyp
         {"indel_snv_balance_fraction": -0.1},
         {"duplex_group_min_fraction": 1.5},
         {"hmer_multi_alt_min_share": float("nan")},
+        {"nonhmer_indel_min_share": 1.5},
     ],
 )
 def test_fraction_options_out_of_range_rejected_before_touching_parts(tmp_path: Path, kwargs) -> None:
@@ -267,7 +268,13 @@ def test_fraction_options_out_of_range_rejected_before_touching_parts(tmp_path: 
 
 
 @pytest.mark.parametrize(
-    "flag", ["--indel-snv-balance-fraction", "--duplex-group-min-fraction", "--hmer-multi-alt-min-share"]
+    "flag",
+    [
+        "--indel-snv-balance-fraction",
+        "--duplex-group-min-fraction",
+        "--hmer-multi-alt-min-share",
+        "--nonhmer-indel-min-share",
+    ],
 )
 def test_cli_rejects_out_of_range_fraction(flag: str) -> None:
     with pytest.raises(SystemExit):
