@@ -250,7 +250,8 @@ class Linker:
             else:
                 lo, hi = cipos
                 target = lo + (hi - lo) / 2.0
-                is_higher = _mate(rec) is not None and rec.id < _mate(rec)
+                mate = _mate(rec)
+                is_higher = mate is not None and rec.id < mate
                 adjust = math.ceil(target) if is_higher and same_strand else math.floor(target)
             if adjust and ("[" in a or "]" in a):  # a single breakend keeps POS; only its CIPOS / IHOMPOS move
                 m = BND_ALT.match(a)
