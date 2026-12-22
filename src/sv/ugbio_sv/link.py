@@ -191,6 +191,12 @@ def _mate(rec: pysam.VariantRecord) -> str | None:
 
 
 class Linker:
+    """Links and filters the calls of one germline sample (the steps of the module docstring).
+
+    It drops breakpoints whose mate is missing and keeps the FILTER of each call in ``filters`` while the steps run.
+    ``run()`` runs all steps and returns the records with their new INFO, QUAL and FILTER.
+    """
+
     def __init__(
         self,
         header: pysam.VariantHeader,
