@@ -167,11 +167,14 @@ def _check_tr_annotation(gz_tsv: Path, input_vcf: Path) -> None:
     try:
         # columns: chrom, pos, TR_START, ... ; bedtools reports a missing hit as TR_START == -1
         # (TR_DISTANCE == -1 is also a valid distance to a repeat ending right before the locus)
-        tr = pl.read_csv(gz_tsv, separator="\t", has_header=False, columns=[0, 1, 2], infer_schema_length=0).select(
-            pl.col("column_1").alias("chrom"),
-            pl.col("column_2").alias("pos"),
-            pl.col("column_3").cast(pl.Int64).alias("tr_start"),
-        )
+        tr = pl.read_csv(
+            gz_tsv,
+            separator="\t",
+            has_header=False,
+            columns=[0, 1, 2],
+            new_columns=["chrom", "pos", "tr_start"],
+            infer_schema_length=0,
+        ).with_columns(pl.col("tr_start").cast(pl.Int64))
     except pl.exceptions.NoDataError:
         tr = pl.DataFrame(schema={"chrom": pl.Utf8, "pos": pl.Utf8, "tr_start": pl.Int64})
     n_annotated = tr.select(pl.struct("chrom", "pos").n_unique()).item() if len(tr) else 0
