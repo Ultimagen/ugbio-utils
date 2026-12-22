@@ -336,7 +336,9 @@ class Linker:
                 raise ValueError(f"{rec.id}: BEID and BEIDL differ in length")
             if _mate(rec) is None and rec.info["AS"] + rec.info["RAS"] + rec.info["CAS"] < 2:  # noqa: PLR2004
                 continue
-            links.extend(Link(rec.id, f"{a}/{o}", assembly=a) for a, o in zip(beid, beidl, strict=True))
+            for assembly, offset in zip(beid, beidl, strict=True):
+                # an assembly position, written to LOCAL_LINKED_BY as <assembly>/<offset>
+                links.append(Link(rec.id, f"{assembly}/{offset}", assembly=assembly))
         links = _links_of_size(links, 2)
         calls = defaultdict(set)  # both breakends of the linked breakpoints
         for link in links:
