@@ -3,6 +3,8 @@
 The sample has split reads, deletion reads and reference reads; the assembly contig spans the deletion and its
 rematched read support lists the split and deletion reads. Support comes from the assembly only. The paired-end
 variant adds read pairs that span each breakpoint without covering it (REFPAIR).
+REF / REFPAIR count the fragments at the break that do not support the call, so the deletion reads, which span the
+break in the reference alignment and support the call, are not in REF.
 """
 
 import random
@@ -11,8 +13,6 @@ from pathlib import Path
 import pysam
 import pytest
 from ugbio_sv import annotate
-from ugbio_sv import collect_metrics as cm
-from ugbio_sv.metrics import LibraryMetrics
 
 DEL_START, DEL_END = 3001, 3200  # deleted bases of the first event (1-based, inclusive)
 EVENT_SPACING = 10_000
@@ -236,11 +236,11 @@ def test_annotate_synthetic_deletion(synthetic, processes):
         assert r.info["ASSR"] == r.samples[0]["ASSR"] == n_support
         # no direct read support fields
         assert not {"SR", "IC", "RP", "BSC"} & (set(r.info) | set(r.samples[0]))
-        # GRIDSS counts every read whose alignment spans the position, so the deletion reads count as reference too
-        assert r.info["REF"] == N_REF + N_INDEL
+        # the deletion reads span the position but support the call: not in REF
+        assert r.info["REF"] == N_REF
         assert r.info["REFPAIR"] == 0  # single-end
         assert list(r.filter.keys()) == ["PASS"]
-        ref = N_REF + N_INDEL
+        ref = N_REF
         assert r.samples[0]["AF"][0] == pytest.approx(n_support / (n_support + ref), abs=1e-3)
         # assembly quality: min(sum of the rematched read scores, MAPQ x reads)
         assert r.qual == pytest.approx(min(n_support * ASM_READ_QUAL, n_support * MAPQ))
@@ -264,60 +264,20 @@ def test_processes_give_the_single_process_records(tmp_path):
     assert _records(three) == records
 
 
-@pytest.fixture
-def paired(tmp_path):
+def test_paired_end_reference_pairs(tmp_path):
+    """REFPAIR counts the pairs spanning each breakpoint; AF leaves it out for an event this short. Paired-end input
+    needs no metrics."""
     s = make_synthetic(tmp_path, paired=True)
-    s["metrics"] = tmp_path / "reads.sv_metrics.json"
-    cm.main(["--input", str(s["reads"]), "--output", str(s["metrics"])])
-    return s
-
-
-def test_paired_end_reference_pairs(paired):
-    """REFPAIR counts the concordant pairs spanning each breakpoint; AF ignores it for an event this short."""
-    s = paired
-    metrics = LibraryMetrics.from_json(s["metrics"])
-    assert metrics.read_pairs == 2 * N_PAIR
-    assert (metrics.min_fragment_size, metrics.max_fragment_size) == (FRAGMENT, FRAGMENT)
-    argv = _argv(s, "--input", str(s["reads"]), "--metrics", str(s["metrics"]), "--output_vcf", str(s["out"]))
-    annotate.main(argv)
+    annotate.main(_argv(s, "--input", str(s["reads"]), "--output_vcf", str(s["out"])))
     with pysam.VariantFile(str(s["out"])) as vcf:
         records = list(vcf)
     assert len(records) == 2
-    n_support, ref = N_SPLIT + N_INDEL, N_REF + N_INDEL
+    n_support, ref = N_SPLIT + N_INDEL, N_REF
     for r in records:
         assert r.info["REF"] == r.samples[0]["REF"] == ref
         assert r.info["REFPAIR"] == r.samples[0]["REFPAIR"] == N_PAIR
-        # the 200 bp deletion is shorter than maxFS + (maxFS - minFS) = 350, so REFPAIR is left out of AF
+        # the 200 bp deletion is shorter than REFPAIR_MIN_EVENT_SIZE, so REFPAIR is left out of AF
         assert r.samples[0]["AF"][0] == pytest.approx(n_support / (n_support + ref), abs=1e-3)
-
-
-def test_paired_end_input_needs_metrics(paired):
-    s = paired
-    with pytest.raises(ValueError, match="has paired reads: give its --metrics"):
-        annotate.main(_argv(s, "--input", str(s["reads"]), "--output_vcf", str(s["out"])))
-
-
-def test_metrics_once_per_input(paired):
-    s = paired
-    inputs = ["--input", str(s["reads"]), "--input", str(s["reads"])]
-    with pytest.raises(ValueError, match="once per --input"):
-        annotate.main(_argv(s, *inputs, "--metrics", str(s["metrics"]), "--output_vcf", str(s["out"])))
-
-
-def test_paired_end_metrics_without_pairs(paired, tmp_path):
-    s = paired
-    empty = tmp_path / "empty.json"
-    LibraryMetrics().to_json(empty)
-    with pytest.raises(ValueError, match="has paired reads: give its --metrics"):
-        annotate.main(_argv(s, "--input", str(s["reads"]), "--metrics", str(empty), "--output_vcf", str(s["out"])))
-
-
-def test_paired_end_metrics_without_fragment_sizes(paired, tmp_path):
-    s = paired
-    no_fr = tmp_path / "no_fr.json"
-    LibraryMetrics(read_pairs=5).to_json(no_fr)
-    with pytest.raises(ValueError, match="has no fragment sizes"):
-        annotate.main(_argv(s, "--input", str(s["reads"]), "--metrics", str(no_fr), "--output_vcf", str(s["out"])))
 
 
 def _split_bam(path, parts):
@@ -341,7 +301,7 @@ def test_inputs_of_one_sample_share_a_column(synthetic):
         assert list(vcf.header.samples) == ["sample"]
         for r in vcf:
             assert r.info["VF"] == N_SPLIT + N_INDEL
-            assert r.info["REF"] == r.samples[0]["REF"] == N_REF + N_INDEL
+            assert r.info["REF"] == r.samples[0]["REF"] == N_REF
             assert r.samples[0]["ASSR"] == N_SPLIT + N_INDEL
 
 
@@ -420,7 +380,8 @@ def test_tumor_and_normal_get_their_own_columns(tmp_path):
         t, n = r.samples["tumor"], r.samples["normal"]
         assert (t["ASSR"], n["ASSR"], r.info["ASSR"]) == (N_SPLIT, N_INDEL, N_SPLIT + N_INDEL)
         assert (t["VF"], n["VF"], r.info["VF"]) == (N_SPLIT, N_INDEL, N_SPLIT + N_INDEL)
-        assert t["REF"] == n["REF"] == N_REF + N_INDEL
+        # both files have all the reads: the deletion reads support the normal only, so they are tumor REF
+        assert (t["REF"], n["REF"]) == (N_REF + N_INDEL, N_REF)
         # the call QUAL is shared in proportion to the rematched read scores of each sample
         assert t["QUAL"] == pytest.approx(r.qual * N_SPLIT / (N_SPLIT + N_INDEL), abs=0.01)
         assert n["QUAL"] == pytest.approx(r.qual * N_INDEL / (N_SPLIT + N_INDEL), abs=0.01)
@@ -454,7 +415,7 @@ def test_soft_clipped_contig_supports_a_single_breakend(tmp_path):
     records = _annotate(s)
     assert set(records) == {"ev0b"}
     r = records["ev0b"]
-    n_support, ref = N_SPLIT + N_INDEL, N_REF + N_INDEL
+    n_support, ref = N_SPLIT + N_INDEL, N_REF
     assert r.pos == DEL_START - 1 and r.alts == (f"{anchor}{clipped}.",)
     assert r.info["BASSR"] == r.samples[0]["BASSR"] == n_support
     assert r.info["BVF"] == r.samples[0]["BVF"] == n_support

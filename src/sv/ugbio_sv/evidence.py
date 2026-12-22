@@ -10,7 +10,7 @@ The quality and supporting fragments of the evidence come from the read support 
 names, ``eq`` alignment scores, ``os``/``oe`` contig offsets, ``ec`` sample, ``et`` support type (read or read
 pair), plus ``sb`` strand bias and ``ad`` assembly direction. The read-to-haplotype rematching step rewrites them for
 the contigs in its regions; other contigs keep the tags of the GRIDSS assembler. The sample reads themselves are not
-evidence; they only give the reference support (REF/REFPAIR).
+evidence; they only give the fragment depth at the break (REF/REFPAIR).
 """
 
 from __future__ import annotations

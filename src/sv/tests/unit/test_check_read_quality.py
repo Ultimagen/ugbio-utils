@@ -1,11 +1,11 @@
-"""sv_collect_metrics: --processes and the JSON read by the pipeline QC gate."""
+"""sv_check_read_quality: --processes and the JSON read by the pipeline QC gate."""
 
 import argparse
 import json
 
 import pysam
 import pytest
-from ugbio_sv import collect_metrics as cm
+from ugbio_sv import check_read_quality as cm
 from ugbio_sv.geometry import parse_cigar
 from ugbio_sv.metrics import LibraryMetrics
 
@@ -65,7 +65,8 @@ def _args(**kw):
 def test_processes_and_chunks_give_the_whole_file_metrics(bam):
     whole = cm.collect(_args(input=bam))
     chunked = cm.collect(_args(input=bam, processes=2), chunk_size=1_000)
-    assert whole.read_pairs == 20 + 1 + 1  # the supplementary is not counted, the unplaced pair is
+    # the mapped primary records of the 21 pairs; the supplementary and the unplaced pair are not counted
+    assert (whole.chimeras, whole.chimeras_denominator) == (0, 42)
     assert chunked.__dict__ == whole.__dict__
 
 
@@ -82,7 +83,24 @@ def test_tasks_cut_long_contigs_and_group_small_ones():
 
 
 def test_json_has_the_chimeric_rate_of_the_qc_gate(tmp_path):
-    m = LibraryMetrics(read_pairs=1, chimeras=1, chimeras_denominator=4)
+    m = LibraryMetrics(chimeras=1, chimeras_denominator=4)
     m.to_json(tmp_path / "m.json")
     assert json.loads((tmp_path / "m.json").read_text())["pct_chimeras"] == 0.25
     assert LibraryMetrics.from_json(tmp_path / "m.json") == m
+
+
+def test_max_chimeric_rate_fails_above_the_limit(bam, tmp_path):
+    """With --max_chimeric_rate the JSON is written and the run fails when the rate is above the limit."""
+    out = tmp_path / "m.json"
+    cm.main(["--input", bam, "--output", str(out), "--max_chimeric_rate", "0"])  # 0 is not above 0
+    split = tmp_path / "split.bam"
+    with pysam.AlignmentFile(bam) as src, pysam.AlignmentFile(str(split), "wb", template=src) as dst:
+        for read in src:
+            if read.query_name == "p0":
+                read.set_tag("SA", "chr2,100,+,100M,60,0;")
+            dst.write(read)
+    pysam.index(str(split))
+    with pytest.raises(SystemExit) as err:
+        cm.main(["--input", str(split), "--output", str(out), "--max_chimeric_rate", "0.01"])
+    assert err.value.code == 1
+    assert json.loads(out.read_text())["pct_chimeras"] == pytest.approx(2 / 42)

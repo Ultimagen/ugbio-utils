@@ -8,10 +8,11 @@ For every candidate breakpoint/breakend (GRIDSS IdentifyVariants VCF) this:
 3. rebuilds the record: QUAL, per-sample assembly support and quality, fragment counts (VF/BVF), assembly ids
    (BEID), call position / inserted sequence / homology from the best evidence, strand bias, support CIGAR and
    GRIDSS filters,
-4. adds reference coverage from the sample reads (REF/REFPAIR) and inexact homology (IHOMPOS),
+4. adds inexact homology (IHOMPOS),
 5. shares support between the two breakends of a breakpoint: per sample, both take the side with the higher
    FORMAT QUAL (GRIDSS supports the other side with split reads),
-6. computes the allele fraction (AF) from the shared fragment counts.
+6. adds the fragments at the break that do not support the call (REF: reads across it, REFPAIR: pairs whose mates
+   are on both sides of it) and computes the allele fraction (AF) from the fragment depth.
 
 The output keeps the subset of the GRIDSS VCF schema that the downstream linking (sv_link), GRIPSS and
 format conversion steps read. There is no direct read support, so the GRIDSS read fields (SR, IC, RP, BSC) are not
@@ -46,18 +47,18 @@ from ugbio_sv.geometry import (
     Breakend,
     Breakpoint,
     aligned_blocks,
-    end_clip,
-    parse_cigar,
-    read_length_with_hard_clips,
-    ref_length,
-    start_clip,
 )
-from ugbio_sv.metrics import LibraryMetrics
 
 CHUNKS_PER_PROCESS = 4
 logger = logging.getLogger("sv_annotate")
 
 READ_WINDOW_PAD = 50
+# a pair spanning a break is found from its left read, up to this many bases before the break; a supporting pair
+# further away is still counted through the supporting fragments
+PAIR_PAD = 2000
+# AF leaves out the spanning pairs for breakpoints shorter than this: a pair spanning a short event looks normal
+# whether or not it carries the variant (sv_link uses the same size)
+REFPAIR_MIN_EVENT_SIZE = 1000
 TWO_BASE_BREAK_WIDTH = 2
 
 
@@ -166,48 +167,24 @@ def owner_position(call: Call, by_id: dict[str, Call]) -> tuple[int, int]:
 
 
 # ---------------------------------------------------------------------------------------------- reading
-class PairConcordance:
-    """GRIDSS ``PercentageReadPairConcordanceCalculator``: a pair is concordant if it is FR on one contig and its
-    fragment size is in the library's concordant range (``sv_collect_metrics``)."""
-
-    def __init__(self, metrics: LibraryMetrics):
-        self.min_fragment, self.max_fragment = max(1, metrics.min_fragment_size), metrics.max_fragment_size
-        # SAMEvidenceSource.getMaxConcordantFragmentSize
-        self.max_concordant_fragment_size = max(metrics.max_read_length, self.max_fragment)
-
-    def is_concordant(self, read: pysam.AlignedSegment) -> bool:
-        return self.min_fragment <= fragment_size(read) <= self.max_fragment  # 0: not FR on one contig
+def _spans(rows: list[tuple[int, int, str]]) -> tuple[np.ndarray, np.ndarray, list[str]]:
+    """Intervals ``start <= p < end`` with their fragment names: the starts and ends as arrays, to find the ones at a
+    break fast."""
+    starts = np.fromiter((r[0] for r in rows), dtype=np.int64, count=len(rows))
+    ends = np.fromiter((r[1] for r in rows), dtype=np.int64, count=len(rows))
+    return starts, ends, [r[2] for r in rows]
 
 
-def fragment_size(read: pysam.AlignedSegment) -> int:
-    """GRIDSS SAMRecordUtil.estimateFragmentSize; 0 unless both mates are mapped on one contig on opposite strands.
-
-    The mate is only known through the record's mate fields and the optional ``MC`` tag. Without ``MC`` a reverse
-    read takes the mate start as the mate's unclipped start, and a forward read assumes the mate has the same read
-    length (with hard clips) as the read itself."""
-    if (
-        read.is_unmapped
-        or read.mate_is_unmapped
-        or read.reference_id != read.next_reference_id
-        or read.is_reverse == read.mate_is_reverse
-    ):
-        return 0
-    cigar = read.cigartuples or ()
-    mc = parse_cigar(read.get_tag("MC")) if read.has_tag("MC") else None
-    mate_start = read.next_reference_start + 1
-    if read.is_reverse:  # from the mate's (unclipped) start to this read's unclipped end
-        r2start = mate_start if mc is None else mate_start - start_clip(mc)
-        return read.reference_start + ref_length(cigar) + end_clip(cigar) - r2start + 1
-    if mc is None:
-        r2end = mate_start + read_length_with_hard_clips(cigar) - 1
-    else:
-        r2end = mate_start + ref_length(mc) - 1 + end_clip(mc)
-    return r2end - (read.reference_start + 1 - start_clip(cigar)) + 1
+def _overlapping(spans: tuple, first: int, last: int) -> list[tuple[int, int, str]]:
+    """The intervals (start, end, name) that contain a position of ``first``..``last``."""
+    starts, ends, names = spans
+    idx = np.nonzero((starts <= last) & (ends > first))[0]
+    return list(zip(starts[idx].tolist(), ends[idx].tolist(), [names[i] for i in idx], strict=True))
 
 
 class SampleCoverage:
-    """REF / REFPAIR coverage of one sample file over the call windows: per window the sorted starts and ends of the
-    reads, and of the gaps between the mates of the concordant pairs."""
+    """The reads and read pairs of one sample file over the call windows: per window the start, end and name of each
+    mapped non-duplicate record, and of the gap between the mates of each pair with both mates on the contig."""
 
     def __init__(
         self,
@@ -218,16 +195,13 @@ class SampleCoverage:
         *,
         category: int,
         filter_duplicates: bool = True,
-        concordance: PairConcordance | None = None,
     ):
         self.category = category  # sample column
         self._path, self._reference, self._names = path, reference, names
         self._filter_duplicates = filter_duplicates
-        self._concordance = concordance
-        self._pad = concordance.max_concordant_fragment_size if concordance is not None else 0
         self._bam: pysam.AlignmentFile | None = None
-        # per contig: the window starts and the windows (tid, start, end, read starts, read ends, pair starts,
-        # pair ends), in start order; the windows of an IntervalSet do not overlap
+        # per contig: the window starts and the windows (tid, start, end, reads, pairs), in start order; the windows
+        # of an IntervalSet do not overlap
         self._windows: dict[int, tuple[list[int], list[tuple]]] = {}
         self._extra: list[tuple] = []  # windows read later for spans outside the call windows
         with pysam.AlignmentFile(path, reference_filename=reference) as bam:
@@ -237,31 +211,20 @@ class SampleCoverage:
                 self._windows[tid] = ([w[1] for w in ws], ws)
 
     def _window(self, bam: pysam.AlignmentFile, tid: int, first: int, last: int, fetch_start: int) -> tuple:
-        """The coverage of one window ``first``..``last``: sorted starts and ends of the mapped, non-duplicate reads
-        from ``fetch_start``, and of the gaps between the mates of the concordant pairs."""
-        rstarts, rends, pstarts, pends = [], [], [], []
+        """One window ``first``..``last`` read from ``fetch_start``: the reads (start, end, name) and the pairs (gap
+        start, gap end, name). Every mapped non-duplicate record counts, secondary and supplementary too; a pair
+        counts once, from its left read, with no orientation or size check."""
+        reads, pairs = [], []
         for read in bam.fetch(self._names[tid], fetch_start, last):
             if read.is_unmapped or (self._filter_duplicates and read.is_duplicate):
                 continue
-            if read.is_paired and self._concordance is None:
-                # REFPAIR needs the concordant fragment size range of the library
-                raise ValueError(
-                    f"{self._path} has paired reads: give its --metrics (from sv_collect_metrics, with read pairs)"
-                )
-            # every mapped non-duplicate record counts, secondary and supplementary too (as in GRIDSS)
-            rs, re_ = read.reference_start + 1, read.reference_end
-            rstarts.append(rs)
-            rends.append(re_)  # the read supports no break after p when rs <= p < re_
-            mate = read.next_reference_start + 1
-            # a concordant pair has its mate mapped on the same contig (fragment_size)
-            if read.is_paired and re_ < mate and self._concordance.is_concordant(read):
-                pstarts.append(re_)
-                pends.append(mate)
-
-        def arr(x):
-            return np.sort(np.asarray(x, dtype=np.int64))
-
-        return (tid, first, last, arr(rstarts), arr(rends), arr(pstarts), arr(pends))
+            rs, re_, name = read.reference_start + 1, read.reference_end, read.query_name
+            reads.append((rs, re_, name))  # the read is across the break after p when rs <= p < re_
+            if read.is_paired and not read.mate_is_unmapped and read.next_reference_id == read.reference_id:
+                mate = read.next_reference_start + 1
+                if re_ < mate:
+                    pairs.append((re_, mate, name))
+        return (tid, first, last, _spans(reads), _spans(pairs))
 
     def _find_window(self, tid: int, first: int, last: int) -> tuple:
         """The window that contains positions ``first``..``last``; read from the file if there is none."""
@@ -274,23 +237,15 @@ class SampleCoverage:
                 return w
         if self._bam is None:  # a span outside the windows (e.g. a call whose CI grew after the position update)
             self._bam = pysam.AlignmentFile(self._path, reference_filename=self._reference)
-        # pairs spanning the window start up to a fragment before it
-        w = self._window(self._bam, tid, first, last, max(0, first - 1 - self._pad))
+        # pairs spanning the window start up to PAIR_PAD before it
+        w = self._window(self._bam, tid, first, last, max(0, first - 1 - PAIR_PAD))
         self._extra.append(w)
         return w
 
-    def ref_counts(self, tid: int, positions: range) -> tuple[int, int]:
-        """min over positions of (reads spanning p..p+1, concordant pairs spanning p)."""
-        if len(positions) == 0:
-            return 0, 0
-        _, _, _, starts, ends, pstarts, pends = self._find_window(tid, positions.start, positions.stop - 1)
-        p = np.fromiter(positions, dtype=np.int64)
-        reads = np.searchsorted(starts, p, side="right") - np.searchsorted(ends, p, side="right")
-        if len(pstarts):
-            pairs = np.searchsorted(pstarts, p, side="right") - np.searchsorted(pends, p, side="right")
-        else:
-            pairs = np.zeros_like(p)
-        return int(reads.min()), int(pairs.min())
+    def spans(self, tid: int, first: int, last: int) -> tuple[list, list]:
+        """The reads and pairs of the window around ``first``..``last`` that overlap it."""
+        _, _, _, reads, pairs = self._find_window(tid, first, last)
+        return _overlapping(reads, first, last), _overlapping(pairs, first, last)
 
     def close(self) -> None:
         if self._bam is not None:
@@ -392,6 +347,7 @@ class Annotation:
         self.info: dict[str, object] = {}
         self.fmt: list[dict[str, object]] = [{} for _ in range(n_samples)]
         self.filters: list[str] = []
+        self.support_names: list[set[str]] = [set() for _ in range(n_samples)]  # the VF/BVF fragments per sample
 
 
 def _by_best_breakpoint(e: Evidence):
@@ -536,7 +492,8 @@ class CallBuilder:
         """Distinct supporting fragments (VF for breakpoints, BVF for breakends), per sample and in total."""
         bp = ann.call.is_breakpoint
         for i, f in enumerate(ann.fmt):
-            n_frags = len(set().union(*(e.fragments(i, overlap) for e in assemblies)))
+            ann.support_names[i] = set().union(*(e.fragments(i, overlap) for e in assemblies))
+            n_frags = len(ann.support_names[i])
             f["VF"], f["BVF"] = (n_frags, 0) if bp else (0, n_frags)
         ann.info["VF"], ann.info["BVF"] = (sum(f["VF"] for f in ann.fmt), sum(f["BVF"] for f in ann.fmt))
 
@@ -598,13 +555,15 @@ class CallBuilder:
             b = by_id.get(a.call.mate_id)
             if b is None or a.call.id > b.call.id:  # each pair once
                 continue
-            shared = []
-            for fa, fb in zip(a.fmt, b.fmt, strict=True):
-                stronger = fb if (fb["QUAL"], b.qual) > (fa["QUAL"], a.qual) else fa
-                shared.append({key: stronger[key] for key in MATE_SHARED_FORMAT})
+            shared, names = [], []
+            for i, (fa, fb) in enumerate(zip(a.fmt, b.fmt, strict=True)):
+                stronger = b if (fb["QUAL"], b.qual) > (fa["QUAL"], a.qual) else a
+                shared.append({key: stronger.fmt[i][key] for key in MATE_SHARED_FORMAT})
+                names.append(stronger.support_names[i])
             qual = max(a.qual, b.qual, sum(s["QUAL"] for s in shared))
             for ann in (a, b):
                 ann.qual = qual
+                ann.support_names = list(names)
                 for f, s in zip(ann.fmt, shared, strict=True):
                     f.update(s)
                 for key in MATE_SHARED_INFO:
@@ -631,18 +590,31 @@ class CallBuilder:
 
 # ---------------------------------------------------------------------------------------------- post annotation
 def annotate_reference_coverage(ann: Annotation, scans: list[SampleCoverage]) -> None:
-    """REF / REFPAIR per sample and in total: the minimum, over the positions of the break interval, of the reads that
-    span the break and of the concordant pairs whose mates are on both sides of it."""
+    """REF / REFPAIR per sample and in total: the fragments at the break that do not support the call (V, the VF/BVF
+    fragments). REF: the reads across the break that are not in V; REFPAIR: the pairs whose mates are on both sides of
+    it, in neither. Fragments are counted by name, so overlapping mates and the parts of a split read count once,
+    and VF + REF + REFPAIR is the fragment depth |V u D|. Over the positions of the break interval, the position with
+    the fewest fragments is used."""
     loc = ann.bs.local
     offset = 0 if loc.direction == FWD else -1
-    positions = range(loc.start + offset, loc.end + 1 + offset)
-    for f in ann.fmt:
-        f["REF"] = f["REFPAIR"] = 0
+    first, last = loc.start + offset, loc.end + offset
+    reads, pairs = defaultdict(list), defaultdict(list)
     for scan in scans:
-        reads, pairs = scan.ref_counts(loc.tid, positions)
-        f = ann.fmt[scan.category]
-        f["REF"] += reads
-        f["REFPAIR"] += pairs
+        r, p = scan.spans(loc.tid, first, last)
+        reads[scan.category] += r
+        pairs[scan.category] += p
+    for i, f in enumerate(ann.fmt):
+        support = ann.support_names[i]
+        r_i = [s for s in reads[i] if s[2] not in support]
+        p_i = [s for s in pairs[i] if s[2] not in support]
+        # the fragments change only where a read or a gap starts or ends
+        positions = sorted({first} | {x for s in r_i + p_i for x in s[:2] if first < x <= last})
+        depths = []
+        for p in positions:
+            r = {name for start, end, name in r_i if start <= p < end}
+            pr = {name for start, end, name in p_i if start <= p < end} - r
+            depths.append((len(r), len(pr)))
+        f["REF"], f["REFPAIR"] = min(depths, key=sum)  # the first of equal depths
     for key in ("REF", "REFPAIR"):
         ann.info[key] = sum(f[key] for f in ann.fmt)
 
@@ -713,12 +685,12 @@ def _sw_overhang(query: str, target: str, tail: int) -> int:
     return max(0, tail - (len(query) - 1 - r.end_query))
 
 
-def annotate_allele_fraction(ann: Annotation, rp_exclusion_threshold: int | None) -> None:
+def annotate_allele_fraction(ann: Annotation) -> None:
     """AF per sample: variant fragments / (variant fragments + REF + REFPAIR), without REFPAIR for breakpoints smaller
-    than ``rp_exclusion_threshold``."""
+    than REFPAIR_MIN_EVENT_SIZE."""
     bp = isinstance(ann.bs, Breakpoint)
-    size = ann.bs.event_size() if bp and rp_exclusion_threshold is not None else None
-    ignore_rp = size is not None and size < rp_exclusion_threshold
+    size = ann.bs.event_size() if bp else None
+    ignore_rp = size is not None and size < REFPAIR_MIN_EVENT_SIZE
     for f in ann.fmt:
         var = f["VF" if bp else "BVF"]
         ref = f["REF"] + (0 if ignore_rp else f["REFPAIR"])
@@ -750,15 +722,27 @@ HEADER_FIELDS = {
 }
 
 
+# REF / REFPAIR are fragment depth, not GRIDSS reference support: their definitions are written here
+DEPTH_FIELDS = {
+    "REF": "Fragments with a read mapped across this breakend that do not support the call",
+    "REFPAIR": "Read pairs with mates on both sides of this breakend that do not support the call and have no read "
+    "across it",
+}
+
+
 def build_header(template: pysam.VariantHeader) -> pysam.VariantHeader:
-    """The output header: the contigs and the INFO/FORMAT/FILTER definitions of HEADER_FIELDS from the candidate VCF,
-    and its samples. Raises when the candidate VCF lacks a definition."""
+    """The output header: the contigs and the INFO/FORMAT/FILTER definitions of HEADER_FIELDS from the candidate VCF
+    (REF / REFPAIR from DEPTH_FIELDS), and its samples. Raises when the candidate VCF lacks a definition."""
     fields = {(kind, key) for kind, keys in HEADER_FIELDS.items() for key in keys.split()}
     header = pysam.VariantHeader()
     for rec in template.records:
-        if rec.type in {"CONTIG", "GENERIC"} or (rec.type, rec.get("ID")) in fields:
+        key = (rec.type, rec.get("ID"))
+        if rec.type in {"INFO", "FORMAT"} and key[1] in DEPTH_FIELDS:
+            fields.discard(key)
+            header.add_line(f'##{rec.type}=<ID={key[1]},Number=1,Type=Integer,Description="{DEPTH_FIELDS[key[1]]}">')
+        elif rec.type in {"CONTIG", "GENERIC"} or key in fields:
             header.add_record(rec)
-            fields.discard((rec.type, rec.get("ID")))
+            fields.discard(key)
     if fields:
         raise ValueError(f"the input VCF header does not define {' '.join(f'{k}/{i}' for k, i in sorted(fields))}")
     header.add_line("##source=ugbio_sv sv_annotate")
@@ -831,22 +815,10 @@ def run(args: argparse.Namespace) -> None:  # noqa: PLR0915
     regions = IntervalSet({tid: [(start, end)] for tid, start, end in chunk}) if chunk is not None else None
     blacklist = IntervalSet.from_bed(args.blacklist, tid_of) if args.blacklist else IntervalSet()
     inputs = args.input
-    metrics_files = args.metrics or []
-    if metrics_files and len(metrics_files) != len(inputs):
-        raise ValueError("--metrics must be given once per --input")
-    sample_metrics: list[LibraryMetrics | None] = []
-    for i in range(len(inputs)):
-        m = LibraryMetrics.from_json(metrics_files[i]) if metrics_files else None
-        if m is not None and m.read_pairs and not m.max_fragment_size:
-            raise ValueError(f"{metrics_files[i]} has no fragment sizes (no FR pair with both mates mapped)")
-        sample_metrics.append(m)  # paired reads without metrics with pairs fail in SampleCoverage
-
     with pysam.VariantFile(args.input_vcf) as template:
         categories = sample_categories(template.header, inputs, args.reference)
         header = build_header(template.header)
-    concordances = [PairConcordance(m) if m is not None and m.read_pairs else None for m in sample_metrics]
-    max_fragment = max((c.max_concordant_fragment_size for c in concordances if c is not None), default=0)
-    pad = config.breakend_margin + READ_WINDOW_PAD + max_fragment
+    pad = config.breakend_margin + READ_WINDOW_PAD + PAIR_PAD
     calls = load_calls(args.input_vcf, tid_of, regions, context=2 * pad if regions else 0)
     logger.info("%d candidate calls (%d owned)", len(calls), sum(c.owned for c in calls))
     windows = call_windows(calls, pad)
@@ -856,7 +828,7 @@ def run(args: argparse.Namespace) -> None:  # noqa: PLR0915
     evidence = read_assembly_evidence(args.assembly, args.reference, windows, names, factory)
     logger.info("%d assembly evidence", len(evidence))
 
-    # reference coverage (REF/REFPAIR) from the sample reads
+    # the reads and pairs at the calls (REF/REFPAIR)
     scans = [
         SampleCoverage(
             path,
@@ -865,20 +837,11 @@ def run(args: argparse.Namespace) -> None:  # noqa: PLR0915
             windows,
             category=categories[i],
             filter_duplicates=config.filter_duplicates,
-            concordance=concordances[i],
         )
         for i, path in enumerate(inputs)
     ]
 
     allocate(calls, evidence, config)
-
-    rp_threshold = None
-    pe = [c for c in concordances if c is not None]
-    if pe:
-        # AlleleFractionAnnotator: REFPAIR is ignored for events smaller than maxFS + (maxFS - minFS)
-        max_fs = max(c.max_concordant_fragment_size for c in pe)
-        min_fs = min(c.min_fragment for c in pe)
-        rp_threshold = max_fs + (max_fs - min_fs)
 
     builder = CallBuilder(config, len(header.samples))
     annotations = []
@@ -887,16 +850,16 @@ def run(args: argparse.Namespace) -> None:  # noqa: PLR0915
         key=lambda c: (c.bs.local.sort_key(), c.order),
     ):
         ann = builder.build(call)
-        annotate_reference_coverage(ann, scans)
         if isinstance(ann.bs, Breakpoint) and not ann.imprecise:
             lh, rh = inexact_homology(ref, ann.bs, ann.untemplated, config)
             ann.info["IHOMPOS"] = [-lh, rh] if ann.bs.local.direction == FWD else [-rh, lh]
         annotations.append(ann)
-    for scan in scans:
-        scan.close()
     builder.share_mate_support(annotations)
     for ann in annotations:
-        annotate_allele_fraction(ann, rp_threshold)
+        annotate_reference_coverage(ann, scans)
+        annotate_allele_fraction(ann)
+    for scan in scans:
+        scan.close()
 
     annotations.sort(key=lambda a: (a.bs.local.tid, a.bs.local.nominal, a.call.order))
     with pysam.VariantFile(args.output_vcf, "w", header=header) as out:
@@ -914,12 +877,6 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     )
     p.add_argument("--reference", required=True, help="Reference FASTA (indexed)")
     p.add_argument("--output_vcf", required=True)
-    p.add_argument(
-        "--metrics",
-        action="append",
-        help="Metrics JSON of each input (sv_collect_metrics), once per --input (all or none); "
-        "required when an input has paired reads",
-    )
     p.add_argument("--blacklist", help="BED of regions to ignore evidence from")
     p.add_argument("--processes", type=int, default=1, help="annotate genome chunks in this many processes")
     return p.parse_args(argv)

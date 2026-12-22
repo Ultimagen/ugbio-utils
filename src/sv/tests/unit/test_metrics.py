@@ -1,28 +1,7 @@
-"""LibraryMetrics: insert size histogram, its trimming and the concordant fragment size range."""
+"""LibraryMetrics: the chimeric read counts (Picard PCT_CHIMERAS)."""
 
-import numpy as np
 import pysam
-from ugbio_sv.metrics import LibraryMetrics, _median, insert_size_bounds
-
-
-def test_histogram_median_matches_htsjdk():
-    assert _median(np.array([1, 2, 3, 4]), np.array([1, 1, 1, 1])) == 2.5
-    assert _median(np.array([1, 2, 3]), np.array([1, 5, 1])) == 2
-    assert _median(np.array([3, 1, 2]), np.array([1, 1, 2])) == 2  # unsorted values
-    assert _median(np.array([7]), np.array([1])) == 7
-
-
-def test_finalise_trims_insert_histogram_to_median_plus_10_mad():
-    # 10 of 2110 pairs at 5000 are above the 99.75% quantile: without the trimming the range would end at 5000
-    m = LibraryMetrics(insert_sizes={**dict.fromkeys(range(290, 311), 100), 5000: 10})
-    m.finalise()
-    assert (m.min_fragment_size, m.max_fragment_size) == (290, 310)
-
-
-def test_insert_size_bounds_inverse_cdf():
-    sizes, counts = np.array([100, 200, 300]), np.array([1, 98, 1])
-    assert insert_size_bounds(sizes, counts, 0.99) == (100, 300)
-    assert insert_size_bounds(sizes, counts, 0.9) == (200, 200)
+from ugbio_sv.metrics import LibraryMetrics
 
 
 def _segment(header, **kw):
@@ -42,15 +21,21 @@ def _segment(header, **kw):
     return a
 
 
-def test_insert_size_histogram_uses_second_of_pair_fr():
-    header = pysam.AlignmentHeader.from_dict({"SQ": [{"SN": "chr1", "LN": 10_000}]})
+def test_pct_chimeras_counts_supplementary_and_discordant_pairs():
+    """A read with an SA tag and a pair on two contigs are chimeric; an FR pair is not; secondary, supplementary and
+    unmapped records are not counted."""
+    header = pysam.AlignmentHeader.from_dict({"SQ": [{"SN": "chr1", "LN": 10_000}, {"SN": "chr2", "LN": 10_000}]})
     m = LibraryMetrics()
-    r1 = _segment(header, flag=1 | 2 | 32 | 64, pos=100, mpos=300, tlen=300)
-    r2 = _segment(header, flag=1 | 2 | 16 | 128, pos=300, mpos=100, tlen=-300)
-    m.add_read(r1)
-    m.add_read(r2)
-    assert m.insert_sizes == {300: 1}
-    assert m.read_pairs == 1
+    split = _segment(header)
+    split.set_tag("SA", "chr1,5000,+,100M,60,0;")
+    fr1 = _segment(header, name="fr", flag=1 | 2 | 32 | 64, pos=100, mpos=300, tlen=300)
+    fr2 = _segment(header, name="fr", flag=1 | 2 | 16 | 128, pos=300, mpos=100, tlen=-300)
+    other = _segment(header, name="tr", flag=1 | 32 | 64, pos=100, mpos=300)
+    other.next_reference_id = 1
+    skipped = [_segment(header, flag=256), _segment(header, flag=2048), _segment(header, flag=4)]
+    for read in (split, fr1, fr2, other, *skipped):
+        m.add_read(read)
+    assert (m.chimeras, m.chimeras_denominator) == (2, 4)
 
 
 def test_duplicates_are_not_counted_in_pct_chimeras():

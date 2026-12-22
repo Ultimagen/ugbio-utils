@@ -1,13 +1,9 @@
-"""sv_collect_metrics: library metrics for sv_annotate (replaces GRIDSS CollectGridssMetrics).
+"""sv_check_read_quality: the chimeric read rate of a CRAM/BAM, and the SV pipeline's read quality gate.
 
-Collects, in one pass over the reads:
-
-* the pair count and maximum read lengths (CollectIdsvMetrics),
-* the concordant fragment size range, the central 99.5% of the FR insert size histogram (CollectInsertSizeMetrics),
-  used for read pair concordance (REFPAIR),
-* PCT_CHIMERAS (CollectAlignmentSummaryMetrics), used by the pipeline QC gate.
-
-The output JSON is read by ``sv_annotate --metrics`` and by the pipeline QC gate (``pct_chimeras``).
+Computes PCT_CHIMERAS (as Picard CollectAlignmentSummaryMetrics) in one pass over the reads and writes it to a JSON.
+With ``--max_chimeric_rate`` it fails when the rate is above that value, so the pipeline stops before calling SVs
+on a library with too many chimeric reads. Replaces GRIDSS CollectGridssMetrics and the pipeline's chimeric rate
+check.
 """
 
 from __future__ import annotations
@@ -22,7 +18,7 @@ from multiprocessing import get_context
 import pysam
 from ugbio_sv.metrics import LibraryMetrics
 
-logger = logging.getLogger("sv_collect_metrics")
+logger = logging.getLogger("sv_check_read_quality")
 
 CHUNK_SIZE = 5_000_000  # bases per task with --processes > 1
 
@@ -84,25 +80,17 @@ def collect(args: argparse.Namespace, chunk_size: int = CHUNK_SIZE) -> LibraryMe
             for part, count in pool.map(collect_regions, repeat(args.input), repeat(args.reference), tasks):
                 metrics.merge(part)
                 n += count
-    metrics.finalise()
-    logger.info(
-        "%d records: %d pairs, max read length %d, fragment size %d-%d, PCT_CHIMERAS %.4f",
-        n,
-        metrics.read_pairs,
-        metrics.max_read_length,
-        metrics.min_fragment_size,
-        metrics.max_fragment_size,
-        metrics.pct_chimeras,
-    )
+    logger.info("%d records: PCT_CHIMERAS %.4f", n, metrics.pct_chimeras)
     return metrics
 
 
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
-    ap = argparse.ArgumentParser(prog="sv_collect_metrics", description=__doc__.split("\n")[0])
+    ap = argparse.ArgumentParser(prog="sv_check_read_quality", description=__doc__.split("\n")[0])
     ap.add_argument("--input", required=True, help="CRAM/BAM")
     ap.add_argument("--reference", help="reference FASTA (required for CRAM)")
-    ap.add_argument("--output", required=True, help="output metrics JSON")
+    ap.add_argument("--output", required=True, help="output JSON with the chimeric read counts and pct_chimeras")
     ap.add_argument("--processes", type=int, default=1, help="worker processes, each reading part of the genome")
+    ap.add_argument("--max_chimeric_rate", type=float, help="fail (exit code 1) when PCT_CHIMERAS is above this value")
     return ap.parse_args(argv)
 
 
@@ -115,6 +103,14 @@ def main(argv: list[str] | None = None) -> None:
     )
     metrics = collect(args)
     metrics.to_json(args.output)
+    if args.max_chimeric_rate is not None and metrics.pct_chimeras > args.max_chimeric_rate:
+        logger.error(
+            "%s: the chimeric read rate %.4f is above --max_chimeric_rate %s",
+            args.input,
+            metrics.pct_chimeras,
+            args.max_chimeric_rate,
+        )
+        sys.exit(1)
 
 
 if __name__ == "__main__":

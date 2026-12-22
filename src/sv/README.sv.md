@@ -10,8 +10,10 @@ and somatic (tumor/normal) calling, single-end and paired-end reads.
 The support of a call comes only from the assemblies: the reads `sv_rematch` aligned across the break of a contig
 give its quality (the sum of their alignment scores to the contig, `eq` tag, capped at MAPQ x reads for the local
 and the remote alignment of the contig), its per-sample support (ASSR/ASRP, BASSR/BASRP) and its fragment count (VF/BVF). The
-sample reads are not evidence; they give the reference support (REF, and REFPAIR for paired-end) and so the allele
-fraction.
+sample reads are not evidence; they give the fragment depth at the break and so the allele fraction:
+REF is the reads across the break and REFPAIR the pairs spanning it, both without the supporting fragments (counted
+by read name). AF = VF / (VF + REF + REFPAIR), without REFPAIR for events shorter than 1000 bases. No insert size
+distribution is needed.
 
 The assemblies of a breakpoint are often anchored on one side only. GRIDSS covers the other side with split reads;
 here that side would get QUAL 0, and GRIPSS would drop the whole breakpoint. So the two breakends of a breakpoint
@@ -24,7 +26,7 @@ stronger side's.
 | Tool | Purpose |
 |---|---|
 | `sv_annotate` | Annotate candidate calls with assembly support, reference coverage, homology, allele fraction and GRIDSS filters |
-| `sv_collect_metrics` | Collect the library metrics `sv_annotate` needs (insert size, read length) and the chimeric read rate of the QC gate, as JSON |
+| `sv_check_read_quality` | The chimeric read rate (PCT_CHIMERAS) of a CRAM/BAM, as JSON; fails above `--max_chimeric_rate` (the pipeline's read quality gate) |
 | `sv_link` | Link breakends into events and apply the final germline filters (replaces GRIDSS `link_breakpoints.R`) |
 | `sv_convert` | Convert a linked (germline) or GRIPSS (somatic) VCF to DEL/INS/DUP/BND records (replaces GRIDSS `convert_vcf_format.R`) |
 
@@ -40,13 +42,13 @@ biopython).
 ## Usage
 
 ```bash
-sv_collect_metrics --input tumor.cram --reference Homo_sapiens_assembly38.fasta --processes 8 \
-    --output tumor.sv_metrics.json
+sv_check_read_quality --input tumor.cram --reference Homo_sapiens_assembly38.fasta --processes 8 \
+    --output tumor.read_quality.json --max_chimeric_rate 0.1
 sv_annotate \
     --input_vcf candidates.vcf.gz \
     --assembly sample.assembly.support.bam \
-    --input tumor.cram --metrics tumor.sv_metrics.json \
-    --input normal.cram --metrics normal.sv_metrics.json \
+    --input tumor.cram \
+    --input normal.cram \
     --reference Homo_sapiens_assembly38.fasta \
     --blacklist blacklist.bed \
     --processes 8 \
@@ -54,15 +56,14 @@ sv_annotate \
 ```
 
 - `--input` is repeatable. Each input goes to the candidate VCF sample column named by its read group sample (SM); inputs of one sample share the column.
-- `--metrics` is given once per `--input`: the JSON written by `sv_collect_metrics`. Paired-end inputs need it
-  (insert size distribution for REFPAIR); single-end inputs don't.
 - The BAM/CRAM files must be aligned to `--reference` (same contigs in the same order).
 - `--processes N` splits the genome into chunks and annotates them in parallel. A chunk owns the events whose lowest
   breakend starts inside it, so the output is identical to a single-process run.
 
-`sv_collect_metrics` gives the same values as GRIDSS `CollectGridssMetrics`: the pair count, the read lengths, the
-concordant fragment size range (the central 99.5% of the insert size histogram) and PCT_CHIMERAS. `--processes N`
-splits the genome into chunks and counts each read once. The pipeline QC gate reads `pct_chimeras` from the JSON.
+`sv_check_read_quality` computes PCT_CHIMERAS as Picard `CollectAlignmentSummaryMetrics` (duplicates are not counted).
+`--processes N` splits the genome into chunks and counts each read once. With `--max_chimeric_rate` it exits with
+code 1 when the rate is above that value, after writing the JSON. The pipeline uses 0.10 for paired-end and 0.05
+for single-end reads.
 
 ```bash
 sv_link --input sample.ann.vcf.gz --fulloutput sample_linked.vcf.gz --ref Homo_sapiens_assembly38.fasta --min_qual 300

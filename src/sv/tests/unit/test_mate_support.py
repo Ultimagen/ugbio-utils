@@ -12,6 +12,7 @@ def _ann(call_id, mate_id, qual, assr, vf, *, is_breakpoint=True):
         info={"ASSR": assr, "ASRP": 0, "VF": vf},
         fmt=[{"QUAL": qual, "ASSR": assr, "ASRP": 0, "VF": vf}, {"QUAL": 0.0, "ASSR": 0, "ASRP": 0, "VF": 0}],
         filters=["LOW_QUAL"] if qual == 0 else [],
+        support_names=[{f"{call_id}.{i}" for i in range(vf)}, set()],
     )
 
 
@@ -28,6 +29,7 @@ def test_weak_side_takes_mate_support():
     assert weak.info == {"ASSR": 14, "ASRP": 0, "VF": 14}
     assert weak.fmt[0] == {"QUAL": 840.0, "ASSR": 14, "ASRP": 0, "VF": 14}
     assert weak.filters == []  # recomputed, not kept
+    assert weak.support_names == strong.support_names  # the supporting fragments of AF come with the support
     assert strong.qual == 840.0  # the stronger side is unchanged
     assert strong.info["ASSR"] == 14
 
@@ -56,6 +58,7 @@ def _two_sample(call_id, mate_id, tumor, normal):
         info={key: sum(f[key] for f in fmt) for key in ("ASSR", "ASRP", "VF")},
         fmt=fmt,
         filters=[],
+        support_names=[{f"{call_id}.{s}{i}" for i in range(f["VF"])} for s, f in zip("tn", fmt)],
     )
 
 
