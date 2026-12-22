@@ -241,21 +241,22 @@ class Linker:
         for rec in self.records:
             cipos = rec.info.get("CIPOS")
             a = rec.alts[0]
-            # both breakends on the same strand (inversion): [p[t and t]p
-            opposite = a.startswith("[") or a.endswith("]")
+            # ALT t]p] or [p[t: both breakends on the same strand (an inversion), so the partner interval is mirrored:
+            # when this side moves by adjust, the partner moves by -adjust
+            same_strand = a.startswith("[") or a.endswith("]")
             if cipos is None:
                 adjust = None
             else:
                 lo, hi = cipos
                 target = lo + (hi - lo) / 2.0
                 is_higher = _mate(rec) is not None and rec.id < _mate(rec)
-                adjust = math.ceil(target) if is_higher and opposite else math.floor(target)
+                adjust = math.ceil(target) if is_higher and same_strand else math.floor(target)
             if adjust and ("[" in a or "]" in a):  # a single breakend keeps POS; only its CIPOS / IHOMPOS move
                 m = BND_ALT.match(a)
                 if m is None:
                     raise ValueError(f"{rec.id}: cannot parse ALT {a}")
                 pre, chrom, pos, bracket, post = m.group("pre", "chrom", "pos", "b2", "post")
-                partner_pos = int(pos) + (-adjust if opposite else adjust)
+                partner_pos = int(pos) + (-adjust if same_strand else adjust)
                 rec.alts = ("N" * len(pre) + bracket + chrom + ":" + str(partner_pos) + bracket + "N" * len(post),)
                 rec.pos += adjust
             for key in ("CIPOS", "IHOMPOS"):
