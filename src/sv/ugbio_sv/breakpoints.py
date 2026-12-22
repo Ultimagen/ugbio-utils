@@ -48,13 +48,11 @@ def info_first(rec: pysam.VariantRecord, key: str):
     return value
 
 
-def alt(rec: pysam.VariantRecord) -> str:
-    return rec.alts[0] if rec.alts else "."
-
-
 def is_structural(rec: pysam.VariantRecord) -> bool:
-    a = alt(rec)
-    if a in (".", "<NON_REF>"):  # no alternative allele: not an SV
+    if not rec.alts:
+        raise ValueError(f"{rec.id}: record without ALT")
+    a = rec.alts[0]
+    if a == "<NON_REF>":  # no alternative allele: not an SV
         return False
     return len(rec.ref) != len(a) or any(c in a for c in "<[].")
 
@@ -81,7 +79,7 @@ def _structural(records: list[pysam.VariantRecord]) -> list[int]:
     if len(set(names)) != len(names) or None in names:
         raise ValueError("breakend records need unique IDs")
     for i in rows:
-        a = alt(records[i])
+        a = records[i].alts[0]
         if not _is_breakpoint(a) and not a.startswith(".") and not a.endswith("."):
             raise NotImplementedError(f"{records[i].id}: ALT {a} is not in breakend notation")
     return rows
@@ -94,7 +92,7 @@ def _is_breakpoint(a: str) -> bool:
 def _breakend(records: list[pysam.VariantRecord], i: int) -> BreakendRange:
     """The breakend of record ``i`` (a breakpoint side or a single breakend)."""
     rec = records[i]
-    a = alt(rec)
+    a = rec.alts[0]
     if _is_breakpoint(a):
         m = BND_ALT.match(a)
         if m is None:
@@ -116,12 +114,12 @@ def _breakend(records: list[pysam.VariantRecord], i: int) -> BreakendRange:
 
 def single_breakends(records: list[pysam.VariantRecord]) -> list[BreakendRange]:
     """The single breakends (``A.`` / ``.A``) of the records."""
-    return [_breakend(records, i) for i in _structural(records) if not _is_breakpoint(alt(records[i]))]
+    return [_breakend(records, i) for i in _structural(records) if not _is_breakpoint(records[i].alts[0])]
 
 
 def breakpoint_breakends(records: list[pysam.VariantRecord]) -> list[BreakendRange]:
     """The two breakends of each breakpoint whose MATEIDs point to each other, with ``sv_len``."""
-    out = [_breakend(records, i) for i in _structural(records) if _is_breakpoint(alt(records[i]))]
+    out = [_breakend(records, i) for i in _structural(records) if _is_breakpoint(records[i].alts[0])]
     present = {b.name for b in out}
     out = [b for b in out if b.partner is not None and b.partner in present]
     by_name = {b.name: b for b in out}

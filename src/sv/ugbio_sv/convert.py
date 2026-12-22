@@ -18,7 +18,7 @@ import sys
 from dataclasses import dataclass
 
 import pysam
-from ugbio_sv.breakpoints import alt, breakpoint_breakends, info_first, simple_event_type, write_vcf
+from ugbio_sv.breakpoints import breakpoint_breakends, info_first, simple_event_type, write_vcf
 
 logger = logging.getLogger("sv_convert")
 
@@ -95,7 +95,7 @@ def _simple_alleles(
         rec.alts = ("<DEL>",)
         return "DEL", svlen, rec.pos - svlen, None, None
     if svtype == "INS":
-        ins_alt, left, right = _insertion(alt(rec))
+        ins_alt, left, right = _insertion(rec.alts[0])
         rec.alts = (ins_alt,)
         return "INS", svlen, rec.pos + len(rec.ref) - 1, left, right  # END is the end of REF: pysam writes no END
     if svtype == "DUP":

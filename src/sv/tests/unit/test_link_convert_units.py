@@ -139,6 +139,12 @@ def test_breakpoint_breakends_insseq_and_svlen():
     assert (bps["bo"].strand, bps["bh"].strand) == ("+", "-")
 
 
+def test_record_without_alt_is_an_error():
+    _, recs = _vcf("chr1 1000 bo A . 100 PASS SVTYPE=BND")
+    with pytest.raises(ValueError, match="bo: record without ALT"):
+        breakpoint_breakends(recs)
+
+
 @pytest.mark.parametrize(
     "alt", ["ACGTNNNNNNNNNNTTGG[chr23:1100[", "ACGT.NNNNNNNNNN.TTGG[chr2:1100[", "]chr1:100].ACGTNNNNNNNNNNTTGG."]
 )

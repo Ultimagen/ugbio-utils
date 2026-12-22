@@ -34,7 +34,6 @@ from Bio.Seq import reverse_complement
 from ugbio_sv.breakpoints import (
     BND_ALT,
     BreakendRange,
-    alt,
     breakpoint_breakends,
     info_first,
     single_breakends,
@@ -207,6 +206,8 @@ class Linker:
         self.header = header
         self.reference = reference
         self.min_qual = min_qual
+        if missing := [r.id for r in records if not r.alts]:
+            raise ValueError(f"records without ALT: {', '.join(map(str, missing[:5]))}")
         names = {r.id for r in records}
         # hard filter unpaired breakpoints
         self.records = [r for r in records if _mate(r) is None or _mate(r) in names]
@@ -238,7 +239,7 @@ class Linker:
         ref_names = set(self.reference.references)
         for rec in self.records:
             cipos = rec.info.get("CIPOS")
-            a = alt(rec)
+            a = rec.alts[0]
             # both breakends on the same strand (inversion): [p[t and t]p
             opposite = a.startswith("[") or a.endswith("]")
             if cipos is None:
@@ -434,7 +435,7 @@ class Linker:
         for label, group in by_label.items():
             recs = [self.by_name[link.call] for link in group]
             fragments = [rec.info["BVF"] if _mate(rec) is None else rec.info["VF"] for rec in recs]
-            poly_a = any("A" * 16 in alt(rec) for rec in recs)
+            poly_a = any("A" * 16 in rec.alts[0] for rec in recs)
             if min(fragments) >= MIN_RESCUE_PORTION * max(fragments) or poly_a:
                 kept.add(label)
             qual = sum(rec.qual for rec in recs) if any(link.has_pair for link in group) else 0
@@ -532,7 +533,7 @@ class Linker:
         """A pair of single breakends linked together becomes one breakpoint."""
         linked = [rec for rec in records if _mate(rec) is None and rec.id in local]
         first = [local[rec.id].split(",", 1)[0] for rec in linked]
-        alts = [alt(rec) for rec in linked]
+        alts = [rec.alts[0] for rec in linked]
         mate: list[str | None] = [None] * len(linked)
         groups: dict[str, list[int]] = defaultdict(list)
         for k, lb in enumerate(first):
@@ -543,7 +544,7 @@ class Linker:
             a, b = idx
             mate[a], mate[b] = linked[b].id, linked[a].id
             # the joined ALT names the partner contig, also for breakends on different contigs
-            joined = f"{alt(linked[a])}{INS_JOIN}{alt(linked[b])}"
+            joined = f"{linked[a].alts[0]}{INS_JOIN}{linked[b].alts[0]}"
             alts[a] = f"{joined}[{linked[b].chrom}:{linked[b].pos}["
             alts[b] = f"]{linked[a].chrom}:{linked[a].pos}]{joined}"
         for k, rec in enumerate(linked):
