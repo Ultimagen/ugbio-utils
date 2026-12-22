@@ -70,8 +70,7 @@ def read_calls(call_vcf: str) -> pd.DataFrame:
 
 def label_calls(call_vcf: str, truth_vcf: str, benchmark_bed: str, workdir: str, min_len: int = 500) -> pd.DataFrame:
     """
-    Label every call of at least min_len inside the benchmark BED against the truth with truvari bench
-    (TRUVARI_OPTIONS).
+    Label every call of at least min_len inside the benchmark BED against the truth with truvari bench.
 
     Parameters
     ----------
@@ -96,13 +95,13 @@ def label_calls(call_vcf: str, truth_vcf: str, benchmark_bed: str, workdir: str,
     vcf_utils = VcfUtils()
     vcf_utils.view_vcf(call_vcf, selected, extra_args=f"-i 'abs(INFO/SVLEN)>={min_len}'")
     vcf_utils.remove_filter_annotations(selected, allpass)
-    outdir = os.path.join(workdir, "truvari")
+    bench = os.path.join(workdir, "truvari")
     SVComparison().run_truvari(
-        allpass, truth_vcf, outdir, bed=benchmark_bed, ignore_filter=True, ignore_type=False, **TRUVARI_OPTIONS
+        allpass, truth_vcf, bench, bed=benchmark_bed, ignore_filter=True, ignore_type=False, **TRUVARI_OPTIONS
     )
     rows = []
-    for name, label in (("tp-comp.vcf.gz", 1), ("fp.vcf.gz", 0)):
-        with pysam.VariantFile(os.path.join(outdir, name)) as vcf:
+    for name, label in (("tp-comp", 1), ("fp", 0)):
+        with pysam.VariantFile(os.path.join(bench, f"{name}.vcf.gz")) as vcf:
             rows += [(r.chrom, r.pos, r.id, label) for r in vcf]
     return pd.DataFrame(rows, columns=[*KEY_COLUMNS, "label"]).drop_duplicates(KEY_COLUMNS)
 
