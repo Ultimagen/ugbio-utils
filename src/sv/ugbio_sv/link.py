@@ -326,9 +326,12 @@ class Linker:
 
     # ----- step 3: links -----
     def assembly_links(self) -> list[Link]:
-        """Calls linked by a shared assembly (BEID/BEIDL): an assembly position shared by exactly two calls that join
-        two different breakpoints, in groups of one assembly where at least one call passes the final filters. Single
-        breakends with fewer than two assemblies (AS + RAS + CAS) take no part."""
+        """Assembly links. An assembly contig aligned in pieces (A -> B -> C) gives one call per junction, and the two
+        calls around piece B come from the same place of the contig. BEID lists the assembly contigs that support a
+        call and BEIDL where on each contig's split alignment the call is, so an assembly position (BEID/BEIDL) shared
+        by exactly two calls that join two different breakpoints is a link. The links of an assembly are kept when at
+        least one of its calls passes the final filters. Single breakends with fewer than two assemblies
+        (AS + RAS + CAS) take no part."""
         links = []
         for rec in self.records:
             beid, beidl = rec.info.get("BEID", ()), rec.info.get("BEIDL", ())
