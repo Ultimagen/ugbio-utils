@@ -238,7 +238,6 @@ class Linker:
     def align_breakpoints(self) -> None:
         """Move each breakpoint to the centre of its CIPOS interval (the partner position in ALT moves with it), shift
         CIPOS / IHOMPOS by the same amount, drop CIRPOS, and take REF from the reference."""
-        ref_names = set(self.reference.references)
         for rec in self.records:
             cipos = rec.info.get("CIPOS")
             a = rec.alts[0]
@@ -262,8 +261,7 @@ class Linker:
             for key in ("CIPOS", "IHOMPOS"):
                 _shift_info(rec, key, adjust)
             rec.info.pop("CIRPOS", None)
-            if rec.chrom in ref_names:
-                rec.ref = self.reference.fetch(rec.chrom, rec.pos - 1, rec.pos).upper()
+            rec.ref = self.reference.fetch(rec.chrom, rec.pos - 1, rec.pos).upper()
 
     # ----- step 2: allele fraction and filters -----
     def _af(self, rec: pysam.VariantRecord, support_key: str, *, include_ref_pair: bool) -> float:
