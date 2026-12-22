@@ -5,6 +5,8 @@ Tests for pair_consensus_reads.py on small synthetic unaligned consensus BAMs.
 Run with:  pytest src/consensus/tests/unit/test_pair_consensus_reads.py
 """
 
+from array import array
+
 import pysam
 import pytest
 from ugbio_consensus import pair_consensus_reads as pcr
@@ -66,6 +68,25 @@ def test_f2r1_pair_is_r1_reverse_complemented_and_r2_forward(tmp_path):
     assert (r1.flag, r2.flag) == (77, 141)
     assert r1.query_sequence == comp_rev(REV_SEQ)
     assert r2.query_sequence == FWD_SEQ
+
+
+@pytest.mark.parametrize("po", ["F1R2", "F2R1"])
+def test_reverse_mate_tp_t0_follow_the_bases(tmp_path, po):
+    # UA (--tp reference) reverses tp with the bases on reverse alignments, so the mate's tp/t0 must be
+    # in sequencing order like its bases; else each hmer gets the tp of the hmer at the other end.
+    fwd_tp, rev_tp = array("b", [0, 1, 1, 0, -1, -1, 0, 0, 0, 0]), array("b", [-1, 0, 0, 1, 0, 0, 0, 0, 2, 2])
+    records = [
+        read("p6x0", FWD_SEQ, FWD_QUAL, po=po, tags={"tp": fwd_tp, "t0": "0123456789"}),
+        read("p6x1", REV_SEQ, REV_QUAL, po=po, tags={"tp": rev_tp, "t0": "ABCDEFGHIJ"}),
+    ]
+    got, _ = run(tmp_path, records, buckets=2)
+    mate = {r.query_sequence: r for r in got}
+    fwd, rev = mate[FWD_SEQ], mate[comp_rev(REV_SEQ)]
+    assert list(fwd.get_tag("tp")) == list(fwd_tp)
+    assert fwd.get_tag("t0") == "0123456789"
+    assert list(rev.get_tag("tp")) == list(rev_tp[::-1])
+    assert rev.get_tag("tp").typecode == "b"
+    assert rev.get_tag("t0") == "JIHGFEDCBA"
 
 
 def test_tags_header_and_mate_fields_are_kept(tmp_path):

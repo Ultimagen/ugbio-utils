@@ -44,11 +44,13 @@
 from __future__ import annotations
 
 import argparse
+import gzip
 import json
 import logging
 import multiprocessing as _mp
 import os
 import re
+import resource
 import shutil
 import subprocess
 import tempfile
@@ -58,11 +60,20 @@ from dataclasses import dataclass
 from io import StringIO
 from pathlib import Path
 
+import numpy as np
 import polars as pl
 from ugbio_core.logger import logger as log
 from ugbio_core.vcf_utils import get_vcf_sample_names
 
-from ugbio_featuremap.featuremap_utils import CELL_HMER_INDEL, CELL_SEP, FeatureMapFields, cell_key_expr
+from ugbio_featuremap.featuremap_utils import (
+    CELL_HMER_INDEL,
+    CELL_SEP,
+    FeatureMapFields,
+    cell_key_expr,
+    is_hmer_indel_expr,
+    is_indel_expr,
+    is_non_hmer_indel_expr,
+)
 from ugbio_featuremap.filter_dataframe import (
     FIELD_GNOMAD_AF,
     FIELD_ID,
@@ -74,6 +85,7 @@ from ugbio_featuremap.filter_dataframe import (
     KEY_TYPE,
     KEY_VALUE,
     KEY_VALUE_FIELD,
+    OP_ANY_OF,
     TYPE_DOWNSAMPLE,
     TYPE_RAW,
     TYPE_REGION,
@@ -160,6 +172,29 @@ def _validate_duplex_oversample_priority(duplex_oversample_priority: list[str] |
         raise ValueError(
             f"Unknown duplex_oversample_priority tier(s) {unknown}; valid tiers: {', '.join(DUPLEX_PRIORITY_FP)}"
         )
+    dupes = sorted({t for t in duplex_oversample_priority if duplex_oversample_priority.count(t) > 1})
+    if dupes:
+        raise ValueError(
+            f"duplex_oversample_priority lists tier(s) {dupes} more than once: {duplex_oversample_priority}"
+        )
+
+
+def _validate_unit_fractions(**fractions: float | None) -> None:
+    """Raise ``ValueError`` if any given (non-None) fraction option lies outside [0, 1] (or is NaN)."""
+    bad = {k: v for k, v in fractions.items() if v is not None and not 0.0 <= float(v) <= 1.0}
+    if bad:
+        raise ValueError(f"fraction option(s) must be in [0, 1]: {bad}")
+
+
+def _unit_fraction(text: str) -> float:
+    """argparse ``type`` for a fraction in [0, 1]."""
+    try:
+        value = float(text)
+    except ValueError as e:
+        raise argparse.ArgumentTypeError(f"invalid float value: {text!r}") from e
+    if not 0.0 <= value <= 1.0:
+        raise argparse.ArgumentTypeError(f"must be in [0, 1], got {value}")
+    return value
 
 
 def _configure_logging(log_level: int, *, check_worker_cache: bool = False) -> None:
@@ -339,46 +374,6 @@ def _load_read_filters(read_filters_json: str | None, read_filter_json_key: str 
         raise RuntimeError(f"Failed to load read filters from {read_filters_json}\n{e}") from e
 
 
-def _apply_id_null_handling(
-    lazy_frame: pl.LazyFrame, col_name: str, filter_name: str, op: str, value: str
-) -> pl.LazyFrame:
-    """
-    Apply special null handling for ID filters.
-
-    In VCF files, variants not in dbSNP have ID = ".". However, Polars converts
-    "." to null during TSV parsing (via null_values=["."]).
-
-    For ID filters checking for "." (not in dbSNP), we need to treat null values
-    as passing the filter, since null means the original value was ".".
-    """
-    if op == "eq" and value == ".":
-        log.debug(f"Adding null handling for ID filter: '{filter_name}' (treating null as '.')")
-        return lazy_frame.with_columns((pl.col(col_name) | pl.col(FIELD_ID).is_null()).alias(col_name))
-    return lazy_frame
-
-
-def _apply_gnomad_null_handling(lazy_frame: pl.LazyFrame, col_name: str, filter_name: str) -> pl.LazyFrame:
-    """
-    Apply special null handling for gnomAD_AF filters.
-
-    Variants not present in gnomAD have null/missing gnomAD_AF values.
-    For filtering, missing gnomAD_AF should be treated as rare (passing the filter).
-    """
-    log.debug(f"Adding null handling for gnomAD_AF filter: '{filter_name}'")
-    return lazy_frame.with_columns((pl.col(col_name) | pl.col(FIELD_GNOMAD_AF).is_null()).alias(col_name))
-
-
-def _apply_ug_hcr_null_handling(lazy_frame: pl.LazyFrame, col_name: str, filter_name: str) -> pl.LazyFrame:
-    """
-    Apply special null handling for UG_HCR filters.
-
-    For UG_HCR (Ultimagen High Confidence Region), null values indicate the variant
-    is NOT in the HCR and should be filtered out. Only non-null TRUE values pass.
-    """
-    log.debug(f"Adding NOT-null requirement for UG_HCR filter: '{filter_name}'")
-    return lazy_frame.with_columns((pl.col(col_name) & pl.col(FIELD_UG_HCR).is_not_null()).alias(col_name))
-
-
 def _prepare_filter_config(read_filters: dict | list | None) -> list[dict]:
     """
     Extract and validate filter configuration from input.
@@ -415,6 +410,26 @@ def _prepare_filter_config(read_filters: dict | list | None) -> list[dict]:
     return filters_to_apply
 
 
+def _region_null_handled_mask(rule: dict, mask: pl.Expr) -> pl.Expr:
+    """Apply the VCF-specific null handling of a region ``rule`` to its boolean ``mask`` expression.
+
+    - gnomAD_AF: null = not in gnomAD = rare (passes)
+    - ID == ".": null = "." in VCF = not in dbSNP (passes)
+    - UG_HCR != ...: null = not in HCR (fails)
+    Other rules return ``mask`` itself (identity), so callers can tell nothing was applied.
+    """
+    if rule.get(KEY_TYPE) != TYPE_REGION:
+        return mask
+    field_name = rule.get(KEY_FIELD, "")
+    if field_name == FIELD_GNOMAD_AF:
+        return mask | pl.col(FIELD_GNOMAD_AF).is_null()
+    if field_name == FIELD_ID and rule.get(KEY_OP) == "eq" and rule.get(KEY_VALUE) == ".":
+        return mask | pl.col(FIELD_ID).is_null()
+    if field_name == FIELD_UG_HCR and rule.get(KEY_OP) == "ne":
+        return mask & pl.col(FIELD_UG_HCR).is_not_null()
+    return mask
+
+
 def _apply_null_handling_to_filters(
     lazy_frame: pl.LazyFrame, filters_to_apply: list[dict], filter_cols: list[str]
 ) -> pl.LazyFrame:
@@ -424,21 +439,24 @@ def _apply_null_handling_to_filters(
     - gnomAD_AF: null = not in gnomAD = rare (should pass filter)
     - ID: null = "." in VCF = not in dbSNP (special handling)
     - UG_HCR: null = not in HCR (should fail filter)
+
+    ``filter_cols`` must be the list returned by ``_create_filter_columns`` for ``filters_to_apply``: one column
+    per rule, in rule order. Rules are paired with their columns positionally, so duplicate rule names (whose
+    columns get a ``__<n>`` suffix) and unnamed rules are handled. Composite (``any_of``) rules are handled per
+    leaf when their columns are created (see :func:`_region_null_handled_mask` / ``leaf_hook``).
     """
-    for f in filters_to_apply:
-        field_name = f.get(KEY_FIELD, "")
-        filter_name = f.get(KEY_NAME, f"{field_name}_filter")
-        col_name = f"__filter_{filter_name}"
-
-        if col_name not in filter_cols:
-            continue
-
-        if field_name == FIELD_GNOMAD_AF and f.get(KEY_TYPE) == TYPE_REGION:
-            lazy_frame = _apply_gnomad_null_handling(lazy_frame, col_name, filter_name)
-        elif field_name == FIELD_ID and f.get(KEY_TYPE) == TYPE_REGION:
-            lazy_frame = _apply_id_null_handling(lazy_frame, col_name, filter_name, f.get(KEY_OP), f.get(KEY_VALUE))
-        elif field_name == FIELD_UG_HCR and f.get(KEY_TYPE) == TYPE_REGION and f.get(KEY_OP) == "ne":
-            lazy_frame = _apply_ug_hcr_null_handling(lazy_frame, col_name, filter_name)
+    if len(filters_to_apply) != len(filter_cols):
+        raise ValueError(
+            f"filter_cols ({len(filter_cols)}) must pair 1:1 with filters_to_apply ({len(filters_to_apply)})"
+        )
+    for f, col_name in zip(filters_to_apply, filter_cols, strict=True):
+        if f.get(KEY_OP) == OP_ANY_OF:
+            continue  # handled per leaf inside the composite mask
+        col = pl.col(col_name)
+        handled = _region_null_handled_mask(f, col)
+        if handled is not col:
+            log.debug(f"Adding null handling for {f.get(KEY_FIELD)} filter column '{col_name}'")
+            lazy_frame = lazy_frame.with_columns(handled.alias(col_name))
 
     return lazy_frame
 
@@ -495,7 +513,9 @@ def _apply_read_filters(frame: pl.DataFrame, read_filters: dict | list | None) -
         log.debug(f"Applying {len(filters_to_apply)} filters to dataframe with {frame.height:,} rows")
 
         lazy_frame = frame.lazy()
-        lazy_frame, filter_cols = _create_filter_columns(lazy_frame, filters_to_apply)
+        lazy_frame, filter_cols = _create_filter_columns(
+            lazy_frame, filters_to_apply, leaf_hook=_region_null_handled_mask
+        )
         log.debug(f"Created filter columns: {filter_cols}")
 
         lazy_frame = _apply_null_handling_to_filters(lazy_frame, filters_to_apply, filter_cols)
@@ -897,8 +917,11 @@ def _add_duplex_group_column(frame: pl.DataFrame) -> pl.DataFrame:
         c for c in (COL_CHROM, COL_POS, "REF", "ALT", COL_X_IC, "X_IL", "X_INDEL_SEQ", COL_CS) if c in frame.columns
     ]
     if COL_CS in frame.columns and mol_keys:
-        has_f = pl.col("_is_fwd").any().over(mol_keys)
-        has_r = pl.col("_is_rev").any().over(mol_keys)
+        # A null CS is not a molecule id: polars would window all null-CS rows of a variant together and call
+        # unrelated reads with opposite po "duplex". Such rows keep their own per-row observation.
+        has_cs = pl.col(COL_CS).is_not_null()
+        has_f = pl.when(has_cs).then(pl.col("_is_fwd").any().over(mol_keys)).otherwise(pl.col("_is_fwd"))
+        has_r = pl.when(has_cs).then(pl.col("_is_rev").any().over(mol_keys)).otherwise(pl.col("_is_rev"))
     else:  # no molecule key available -> classify each row on its own observation
         has_f, has_r = pl.col("_is_fwd"), pl.col("_is_rev")
     frame = frame.with_columns(
@@ -1043,76 +1066,22 @@ def _molecule_variant_keys(columns: list[str]) -> list[str]:
 
 
 def _is_hmer_indel_expr(columns: list[str]) -> pl.Expr:
-    """hmer-indel rows: X_IC in {ins, del} and X_INDEL_CLASS hmer (absent/null class -> indels count as hmer)."""
-    is_indel = (
-        pl.col(COL_X_IC).is_in(["ins", "del"]).fill_null(value=False) if COL_X_IC in columns else pl.lit(value=False)
-    )
-    if COL_X_INDEL_CLASS in columns:
-        cls = pl.col(COL_X_INDEL_CLASS).cast(pl.Utf8)
-        return is_indel & (cls.is_null() | (cls == "hmer"))
-    return is_indel
+    """hmer-indel rows: an indel that is not non-hmer (absent/null class -> hmer); see :func:`is_hmer_indel_expr`."""
+    return is_hmer_indel_expr(columns)
 
 
 def _add_hmer_multi_alt_column(frame: pl.DataFrame) -> pl.DataFrame:
     """Flag hmer-indel rows whose CS molecule has >= 2 rows carrying the same variant (per part: molecules never
-    span regions). Without CS no molecule is known, so nothing is flagged."""
+    span regions). Without CS (column absent, or a null CS on the row) no molecule is known, so the row is not
+    flagged: null-CS rows of one variant are unrelated reads, not one multi-read molecule."""
     keys = _molecule_variant_keys(frame.columns)
     is_hmer = _is_hmer_indel_expr(frame.columns)
-    flag = (is_hmer & (pl.len().over(keys) >= 2)) if keys else pl.lit(value=False)  # noqa: PLR2004
+    flag = (
+        (is_hmer & pl.col(COL_CS).is_not_null() & (pl.len().over(keys) >= 2))  # noqa: PLR2004
+        if keys
+        else pl.lit(value=False)
+    )
     return frame.with_columns(flag.fill_null(value=False).alias(HMER_MULTI_ALT_COL))
-
-
-def _enrich_hmer_multi_alt(  # noqa: PLR0913
-    merged: pl.DataFrame,
-    annotated_files: list[str],
-    min_share: float,
-    seed: int,
-) -> pl.DataFrame:
-    """Raise the multi-ALT share of the selected hmer-indel rows to ``min_share`` (never lowers it).
-
-    The hmer-row count is unchanged: ``need`` randomly chosen single-ALT hmer rows are swapped for ``need``
-    not-yet-selected multi-ALT hmer rows from the pre-downsample pool (``annotated_files``, which carry
-    :data:`HMER_MULTI_ALT_COL` and :data:`_ROW_ID_COL`). Limited by the multi-ALT rows available.
-    """
-    is_hmer = _is_hmer_indel_expr(merged.columns)
-    k = merged.filter(is_hmer).height
-    have = merged.filter(pl.col(HMER_MULTI_ALT_COL)).height
-    target = min(round(min_share * k), k)
-    need = target - have
-    pool_n = sum(
-        pl.scan_parquet(f).filter(pl.col(HMER_MULTI_ALT_COL)).select(pl.len()).collect().item() for f in annotated_files
-    )
-    log.info(
-        f"hmer multi-ALT enrichment: pool multi-ALT hmer rows={pool_n}, selected hmer rows={k}, "
-        f"multi-ALT before={have} ({have / max(k, 1):.2%}), target share={min_share:.2%} ({target})"
-    )
-    if need <= 0 or k == 0:
-        return merged
-    chosen = set(merged.filter(pl.col(HMER_MULTI_ALT_COL))[_ROW_ID_COL].to_list())
-    avail = pool_n - len(chosen)
-    need = min(need, avail)
-    if need <= 0:
-        log.warning("hmer multi-ALT enrichment: no unselected multi-ALT hmer rows left in the pool")
-        return merged
-    frac = min(1.0, need / avail * 1.05 + 1000.0 / avail)
-    adds = []
-    for i, f in enumerate(annotated_files):
-        p = pl.read_parquet(f).filter(pl.col(HMER_MULTI_ALT_COL) & ~pl.col(_ROW_ID_COL).is_in(list(chosen)))
-        if p.height:
-            adds.append(p.sample(fraction=frac, seed=seed + 7919 + i))
-    add_df = pl.concat(adds, how="vertical") if adds else merged.head(0)
-    if add_df.height > need:
-        add_df = add_df.sample(n=need, seed=seed)
-    need = add_df.height
-    single = merged.filter(is_hmer & ~pl.col(HMER_MULTI_ALT_COL))
-    drop_ids = single.sample(n=min(need, single.height), seed=seed)[_ROW_ID_COL].to_list()
-    add_df = add_df.head(len(drop_ids))
-    out = pl.concat(
-        [merged.filter(~pl.col(_ROW_ID_COL).is_in(drop_ids)), add_df.select(merged.columns)], how="vertical"
-    )
-    after = out.filter(pl.col(HMER_MULTI_ALT_COL)).height
-    log.info(f"hmer multi-ALT enrichment: swapped {len(drop_ids)} rows; multi-ALT after={after} ({after / k:.2%})")
-    return out
 
 
 def _part_seed(seed: int | None, i: int) -> int | None:
@@ -1120,39 +1089,139 @@ def _part_seed(seed: int | None, i: int) -> int | None:
     return None if seed is None else seed + i
 
 
-def _balanced_sample(
-    frame: pl.DataFrame,
-    n: int,
-    indel_snv_balance_fraction: float | None,
-    seed: int,
-) -> pl.DataFrame:
-    """Pick ``n`` rows from ``frame``; if a balance fraction is given, keep ~that fraction of indel rows."""
-    if frame.height <= n:
+# numpy's multivariate hypergeometric ("marginals") requires sum(colors) < 1e9.
+_MAX_HYPERGEOMETRIC_POOL = 10**9 - 1
+
+
+def _allocate_across_parts(part_counts: list[int], target: int, rng: np.random.Generator) -> list[int]:
+    """Split a uniform without-replacement sample of ``target`` pooled rows into per-part row counts.
+
+    The pool is the concatenation of ``part_counts[i]`` rows from each part; the returned ``k[i]`` are distributed
+    exactly as the per-part counts of a global simple random sample (multivariate hypergeometric), so
+    ``sum(k) == min(target, sum(part_counts))`` however small the parts are (per-part ``sample(fraction=...)``
+    truncates each part's size down and can return 0 rows from many 1-row parts). Memory is O(#parts) for
+    pools < 1e9 rows; larger pools fall back to a global index draw (O(pool) memory).
+    """
+    counts = np.asarray(part_counts, dtype=np.int64)
+    total = int(counts.sum())
+    if target >= total:
+        return counts.tolist()
+    if target <= 0:
+        return [0] * len(part_counts)
+    if total <= _MAX_HYPERGEOMETRIC_POOL:
+        return rng.multivariate_hypergeometric(counts, target, method="marginals").tolist()
+    picked = np.sort(rng.choice(total, size=target, replace=False))
+    bounds = np.concatenate([[0], np.cumsum(counts)])
+    return np.diff(np.searchsorted(picked, bounds, side="left")).tolist()
+
+
+def _take_rows(frame: pl.DataFrame, k: int, rng: np.random.Generator) -> pl.DataFrame:
+    """``k`` uniformly chosen rows of ``frame`` (without replacement, input order kept)."""
+    if k >= frame.height:
         return frame
+    if k <= 0:
+        return frame.head(0)
+    return frame[np.sort(rng.choice(frame.height, size=k, replace=False))]
 
-    def _take(sub: pl.DataFrame, k: int) -> pl.DataFrame:
-        if sub.height <= k:
-            return sub
-        return sub.sample(n=k, seed=seed)
 
-    if indel_snv_balance_fraction is None:
-        return _take(frame, n)
-    pred = (
-        pl.col(COL_X_IC).is_in(["ins", "del"]).fill_null(value=False)
-        if COL_X_IC in frame.columns
-        else pl.lit(value=False)
+def _stratum_rng(seed: int | None, offset: int) -> np.random.Generator:
+    """Independent, reproducible RNG per sampling stratum (unseeded / random when ``seed`` is None)."""
+    return np.random.default_rng(_part_seed(seed, offset))
+
+
+def _allocate_capped(total: int, weights: dict[str, int], caps: dict[str, int], order: list[str]) -> dict[str, int]:
+    """Split ``total`` over keys proportionally to ``weights`` without exceeding ``caps``; any remainder goes to
+    keys with spare capacity in ``order``. The result sums to ``min(total, sum(caps))``."""
+    w_sum = sum(weights.get(g, 0) for g in order)
+    alloc = {g: min(caps.get(g, 0), (total * weights.get(g, 0)) // w_sum if w_sum else 0) for g in order}
+    left = total - sum(alloc.values())
+    for g in order:
+        if left <= 0:
+            break
+        add = min(caps.get(g, 0) - alloc[g], left)
+        alloc[g] += add
+        left -= add
+    return alloc
+
+
+def _enrich_hmer_multi_alt(  # noqa: PLR0913
+    merged: pl.DataFrame,
+    annotated_files: list[str],
+    min_share: float,
+    seed: int | None,
+    tier_order: list[str],
+) -> pl.DataFrame:
+    """Raise the multi-ALT share of the selected hmer-indel rows toward ``min_share`` (never lowers it).
+
+    Swaps never cross ``duplex_group`` tiers: within a tier, randomly chosen selected single-ALT hmer rows are
+    swapped for the same number of not-yet-selected multi-ALT hmer rows of that tier from the pre-downsample pool
+    (``annotated_files``, which carry :data:`HMER_MULTI_ALT_COL`, :data:`_ROW_ID_COL` and the tier column). So
+    every tier keeps its row count (the priority fill / ``--duplex-group-min-fraction`` floors are preserved) and
+    the hmer-row count is unchanged. The swaps needed are split over tiers by their selected hmer rows, capped by
+    what each tier can swap; enrichment is best-effort when those caps (or the multi-ALT supply) prevent the share.
+    """
+    is_hmer = _is_hmer_indel_expr(merged.columns)
+    hma = pl.col(HMER_MULTI_ALT_COL)
+    k = merged.filter(is_hmer).height
+    have = merged.filter(hma).height
+    target = min(round(min_share * k), k)
+    need = target - have
+    log.info(
+        f"hmer multi-ALT enrichment: selected hmer rows={k}, multi-ALT before={have} ({have / max(k, 1):.2%}), "
+        f"target share={min_share:.2%} ({target})"
     )
-    indel_df = frame.filter(pred)
-    snv_df = frame.filter(~pred)
-    want_indel = min(round(indel_snv_balance_fraction * n), indel_df.height)
-    want_snv = min(n - want_indel, snv_df.height)
-    want_indel = min(indel_df.height, n - want_snv)  # refill if SNV-scarce
-    parts = []
-    if want_indel > 0:
-        parts.append(_take(indel_df, want_indel))
-    if want_snv > 0:
-        parts.append(_take(snv_df, want_snv))
-    return pl.concat(parts, how="vertical") if parts else frame.head(0)
+    if need <= 0 or k == 0:
+        return merged
+    chosen = merged.filter(hma)[_ROW_ID_COL].implode()
+    unselected = hma & ~pl.col(_ROW_ID_COL).is_in(chosen)
+    # Per tier and part: unselected multi-ALT rows (swap-in supply); per tier: selected single-ALT hmer rows.
+    pool_counts: dict[str, list[int]] = {g: [0] * len(annotated_files) for g in tier_order}
+    for i, f in enumerate(annotated_files):
+        tally = pl.scan_parquet(f).filter(unselected).group_by(DUPLEX_GROUP_COL).len().collect()
+        for g, c in tally.iter_rows():
+            pool_counts.setdefault(g, [0] * len(annotated_files))[i] = int(c)
+    order = [*tier_order, *(g for g in pool_counts if g not in tier_order)]
+    single = merged.filter(is_hmer & ~hma)
+    single_n = dict(single.group_by(DUPLEX_GROUP_COL).len().iter_rows())
+    hmer_n = dict(merged.filter(is_hmer).group_by(DUPLEX_GROUP_COL).len().iter_rows())
+    caps = {g: min(single_n.get(g, 0), sum(pool_counts.get(g, []))) for g in order}
+    alloc = _allocate_capped(need, hmer_n, caps, order)
+    swapped = sum(alloc.values())
+    if swapped < need:
+        log.warning(
+            f"hmer multi-ALT enrichment is best-effort: {swapped}/{need} swaps possible within duplex_group tiers "
+            f"(per-tier swap capacity {caps})"
+        )
+    if swapped == 0:
+        return merged
+
+    # Swap-in rows: exact per-tier global sample over the parts (bounded memory: one part at a time).
+    tier_idx = {g: j for j, g in enumerate(order)}
+    rngs = {g: _stratum_rng(seed, 7919 + tier_idx[g]) for g in order if alloc[g]}
+    per_part = {g: _allocate_across_parts(pool_counts[g], alloc[g], rngs[g]) for g in rngs}
+    adds = []
+    for i, f in enumerate(annotated_files):
+        tiers_here = [g for g in rngs if per_part[g][i]]
+        if not tiers_here:
+            continue
+        part = pl.read_parquet(f).filter(unselected)
+        for g in tiers_here:
+            adds.append(_take_rows(part.filter(pl.col(DUPLEX_GROUP_COL) == g), per_part[g][i], rngs[g]))
+    add_df = pl.concat(adds, how="vertical").select(merged.columns)
+    drop_ids = pl.concat(
+        [
+            single.filter(pl.col(DUPLEX_GROUP_COL) == g).sample(n=alloc[g], seed=_part_seed(seed, tier_idx[g]))
+            for g in rngs
+        ],
+        how="vertical",
+    )[_ROW_ID_COL].implode()
+    out = pl.concat([merged.filter(~pl.col(_ROW_ID_COL).is_in(drop_ids)), add_df], how="vertical")
+    after = out.filter(hma).height
+    log.info(
+        f"hmer multi-ALT enrichment: swapped {swapped} rows within tiers {alloc}; multi-ALT after={after} "
+        f"({after / k:.2%})"
+    )
+    return out
 
 
 def _priority_preserve_downsample(  # noqa: C901, PLR0912, PLR0913, PLR0917, PLR0915
@@ -1176,23 +1245,29 @@ def _priority_preserve_downsample(  # noqa: C901, PLR0912, PLR0913, PLR0917, PLR
     present group is guaranteed at least ``min(round(min_group_fraction * budget), its count)`` rows; the
     remaining budget is then distributed top-down by priority (so duplex enrichment still uses the surplus).
     This prevents a flooded high-priority tier (e.g. duplex_pe_full after dropping the dup filter) from
-    starving lower tiers such as SSC. With ``min_group_fraction`` unset the behavior is byte-identical to the
-    strict top-down fill (a single boundary group is subsampled; lower groups dropped).
+    starving lower tiers such as SSC. A floor whose supply-capped sum over the present groups (of those same
+    rounded integer floors) exceeds the budget is infeasible and raises ``ValueError`` (instead of silently
+    shrinking the lower-priority floors). With
+    ``min_group_fraction`` unset the behavior is the strict top-down fill (a single boundary group is
+    subsampled; lower groups dropped).
+
+    Each subsampled group (or, when balancing, each (group, indel/SNV) stratum) is drawn as an exact global
+    simple random sample across all part-files (see :func:`_allocate_across_parts`), reading one part at a time.
 
     ``hmer_multi_alt_min_share`` (0..1, optional): after the selection, raise the share of hmer-indel rows whose
-    CS molecule has >= 2 ALT-carrying rows to at least this value by swapping selected single-ALT hmer rows for
-    unselected multi-ALT ones (hmer-row count unchanged; see :func:`_enrich_hmer_multi_alt`).
+    CS molecule has >= 2 ALT-carrying rows toward this value by swapping selected single-ALT hmer rows for
+    unselected multi-ALT ones within the same ``duplex_group`` tier (see :func:`_enrich_hmer_multi_alt`).
+
+    ``downsample_seed`` None means unseeded (random), as on the uniform / stratified paths.
     """
-    seed = downsample_seed if downsample_seed is not None else 0
+    seed = downsample_seed
     enrich = bool(hmer_multi_alt_min_share)
 
     # Pass 1: annotate each part with duplex_group (per-part is safe — molecules don't span regions) and
-    # tally global per-group counts (and per-(group, indel/SNV) counts, used to pre-sample each stratum at its
-    # own rate when balancing).
+    # tally per-part counts per (group, is_indel) stratum (is_indel only distinguished when balancing).
     balance = indel_snv_balance_fraction is not None
     annotated_files: list[str] = []
-    counts: dict[str, int] = {}
-    indel_counts: dict[str, int] = {}
+    part_strata: list[dict[tuple[str, bool | None], int]] = []
     for f in parquet_files:
         part = _add_duplex_group_column(pl.read_parquet(f))
         if enrich:
@@ -1204,29 +1279,55 @@ def _priority_preserve_downsample(  # noqa: C901, PLR0912, PLR0913, PLR0917, PLR
         tmp = f + ".dg.parquet"
         part.write_parquet(tmp)
         annotated_files.append(tmp)
-        for grp, c in part.group_by(DUPLEX_GROUP_COL).len().iter_rows():
-            counts[grp] = counts.get(grp, 0) + int(c)
-        if balance and COL_X_IC in part.columns:
-            is_indel = pl.col(COL_X_IC).is_in(["ins", "del"]).fill_null(value=False)
-            for grp, c in part.filter(is_indel).group_by(DUPLEX_GROUP_COL).len().iter_rows():
-                indel_counts[grp] = indel_counts.get(grp, 0) + int(c)
+        tally: dict[tuple[str, bool | None], int] = {}
+        if balance:
+            is_indel = _is_indel_expr(part.columns).alias("_is_indel")
+            for grp, ind, c in part.group_by(DUPLEX_GROUP_COL, is_indel).len().iter_rows():
+                tally[(grp, bool(ind))] = int(c)
+        else:
+            for grp, c in part.group_by(DUPLEX_GROUP_COL).len().iter_rows():
+                tally[(grp, None)] = int(c)
+        part_strata.append(tally)
+
+    counts: dict[str, int] = {}
+    indel_counts: dict[str, int] = {}
+    for tally in part_strata:
+        for (grp, ind), c in tally.items():
+            counts[grp] = counts.get(grp, 0) + c
+            if ind:
+                indel_counts[grp] = indel_counts.get(grp, 0) + c
 
     total = sum(counts.values())
     budget = min(downsample_reads, total)
 
-    # Priority order: configured groups first (in order), then any unlisted groups (stable) last.
+    # Priority order: configured groups first (in order), then unlisted groups in the default ladder order (not the
+    # group_by order, which is not deterministic), then anything else sorted.
     ordered = [g for g in duplex_oversample_priority if g in counts]
-    ordered += [g for g in counts if g not in ordered]
+    ordered += [g for g in DUPLEX_PRIORITY_FP if g in counts and g not in ordered]
+    ordered += sorted(g for g in counts if g not in ordered)
 
     keep_n: dict[str, int] = dict.fromkeys(ordered, 0)
     remaining = budget
     # Phase 1 (optional): reserve a per-group floor so no present group is starved below the floor.
     if min_group_fraction:
+        # Feasibility on exactly the integer floors reserved below: every present group gets
+        # min(round(fraction * budget), its count). Checking unrounded floors would let rounding up overshoot the
+        # budget and silently starve the last tier(s) (budget 6, 4 tiers, 0.25 -> 2/2/2/0).
         floor = round(min_group_fraction * budget)
+        floors = {g: min(floor, counts[g]) for g in ordered}
+        reserved = sum(floors.values())
+        if reserved > budget:
+            for f in annotated_files:
+                Path(f).unlink(missing_ok=True)
+            raise ValueError(
+                f"--duplex-group-min-fraction={min_group_fraction} is infeasible: the supply-capped floors "
+                f"(round({min_group_fraction} * {budget}) = {floor} rows, capped at each group's count) of the "
+                f"{len(ordered)} present duplex_group(s) need {reserved} rows but the budget is {budget} "
+                f"(counts={counts}); lower the fraction to <= {1 / len(ordered):.4g} or raise --downsample-reads"
+            )
         for g in ordered:
-            f = min(floor, counts[g], remaining)
-            keep_n[g] = f
-            remaining -= f
+            keep_n[g] = floors[g]
+            remaining -= floors[g]
     # Phase 2: distribute the remaining budget top-down by priority (surplus -> duplex enrichment).
     for g in ordered:
         take = min(counts[g] - keep_n[g], remaining)
@@ -1241,58 +1342,49 @@ def _priority_preserve_downsample(  # noqa: C901, PLR0912, PLR0913, PLR0917, PLR
         f"full_keep={full_groups} partial={partial_groups} keep_n={keep_n}"
     )
 
-    # Per-(partial group, indel/SNV) pre-sample fractions when balancing. A single uniform
-    # group fraction would decimate the (rare) indel stratum before the balanced exact-trim, so the realized indel
-    # fraction would stay at its natural rate instead of the target. Pre-sample each stratum at the rate its
-    # balanced target needs (same targets as _balanced_sample), so the trim can reach the target.
-    stratum_frac: dict[str, tuple[float, float]] = {}
-    if balance:
-        for g in partial_groups:
+    # Exact per-stratum targets for the partial groups. When balancing, a partial group's target is split into
+    # (indel, SNV) strata at the balance fraction (deficit refilled from the other stratum).
+    stratum_target: dict[tuple[str, bool | None], int] = {}
+    for g in partial_groups:
+        if balance:
             n_ind = indel_counts.get(g, 0)
             n_snv = counts[g] - n_ind
             want_ind = min(round(indel_snv_balance_fraction * keep_n[g]), n_ind)
             want_snv = min(keep_n[g] - want_ind, n_snv)
             want_ind = min(n_ind, keep_n[g] - want_snv)  # refill if SNV-scarce
-            stratum_frac[g] = (
-                min(1.0, want_ind / n_ind * 1.05 + 1000.0 / n_ind) if n_ind else 0.0,
-                min(1.0, want_snv / n_snv * 1.05 + 1000.0 / n_snv) if n_snv else 0.0,
-            )
+            stratum_target[(g, True)] = want_ind
+            stratum_target[(g, False)] = want_snv
+        else:
+            stratum_target[(g, None)] = keep_n[g]
+    rngs = {st: _stratum_rng(seed, j * len(annotated_files)) for j, st in enumerate(stratum_target)}
+    per_part = {
+        st: _allocate_across_parts([t.get(st, 0) for t in part_strata], n, rngs[st]) for st, n in stratum_target.items()
+    }
 
-    # Pass 2: collect fully-kept groups in full, and a memory-bounded per-part pre-sample of each partial group.
+    # Pass 2: collect fully-kept groups in full and the allocated rows of each partial stratum, one part at a time.
     kept: list[pl.DataFrame] = []
     for i, tmp in enumerate(annotated_files):
         part = pl.read_parquet(tmp)
         if full_groups:
             kept.append(part.filter(pl.col(DUPLEX_GROUP_COL).is_in(full_groups)))
-        for g in partial_groups:
-            b = part.filter(pl.col(DUPLEX_GROUP_COL) == g)
-            if b.height:
-                frac = min(1.0, keep_n[g] / counts[g] * 1.05 + 1000.0 / counts[g])
-                if g in stratum_frac and COL_X_IC in b.columns:
-                    frac_ind, frac_snv = stratum_frac[g]
-                    pred = pl.col(COL_X_IC).is_in(["ins", "del"]).fill_null(value=False)
-                    kept.append(b.filter(pred).sample(fraction=frac_ind, seed=seed + i))
-                    kept.append(b.filter(~pred).sample(fraction=frac_snv, seed=seed + i))
-                else:
-                    kept.append(b.sample(fraction=frac, seed=seed + i))
+        for (g, ind), alloc in per_part.items():
+            if not alloc[i]:
+                continue
+            pred = pl.col(DUPLEX_GROUP_COL) == g
+            if ind is not None:
+                pred = pred & (_is_indel_expr(part.columns) if ind else ~_is_indel_expr(part.columns))
+            kept.append(_take_rows(part.filter(pred), alloc[i], rngs[(g, ind)]))
 
     if kept:
         merged = pl.concat(kept, how="vertical")
     else:
         merged = _add_duplex_group_column(pl.read_parquet(annotated_files[0])).head(0)
 
-    # Exact-trim each partial group to its target (balanced/uniform sample); leave full-kept groups intact.
-    for g in partial_groups:
-        gdf = merged.filter(pl.col(DUPLEX_GROUP_COL) == g)
-        rest_df = merged.filter(pl.col(DUPLEX_GROUP_COL) != g)
-        gdf = _balanced_sample(gdf, keep_n[g], indel_snv_balance_fraction, seed)
-        merged = pl.concat([rest_df, gdf], how="vertical")
-
     if enrich:
-        merged = _enrich_hmer_multi_alt(merged, annotated_files, float(hmer_multi_alt_min_share), seed)
+        merged = _enrich_hmer_multi_alt(merged, annotated_files, float(hmer_multi_alt_min_share), seed, ordered)
         merged = merged.drop(HMER_MULTI_ALT_COL, _ROW_ID_COL)
 
-    # Drop the helper column, shuffle deterministically so groups interleave, write.
+    # Drop the helper column, shuffle (deterministically when seeded) so groups interleave, write.
     merged = merged.drop(DUPLEX_GROUP_COL).sample(fraction=1.0, shuffle=True, seed=seed)
     realized = merged.height
     log.info(f"Duplex priority-preserve realized: {realized} rows (target {budget})")
@@ -1304,35 +1396,39 @@ def _priority_preserve_downsample(  # noqa: C901, PLR0912, PLR0913, PLR0917, PLR
         Path(f).unlink(missing_ok=True)
 
 
-def _sample_pool_from_parts(
+def _is_indel_expr(columns: list[str]) -> pl.Expr:
+    """Null-safe, case-insensitive indel predicate (``X_IC`` in {ins, del}); see :func:`is_indel_expr`."""
+    return is_indel_expr(columns)
+
+
+def _sample_pool_from_parts(  # noqa: PLR0913
     parquet_files: list[str],
     pool_pred: pl.Expr,
-    n_pool: int,
+    part_counts: list[int],
     target: int,
     downsample_seed: int | None,
     *,
     seed_offset: int,
 ) -> pl.DataFrame:
-    """Sample ``target`` rows matching ``pool_pred`` across part-files with bounded memory.
+    """Sample exactly ``min(target, sum(part_counts))`` rows matching ``pool_pred`` across part-files.
 
-    Each part is filtered to the pool and Bernoulli-sampled at a slightly inflated global fraction
-    (so the concatenation almost surely holds >= ``target`` rows), then trimmed exactly to ``target``.
-    Peak memory is one filtered part plus ~``target`` rows. Part ``i`` uses seed
-    ``_part_seed(downsample_seed, i + seed_offset)`` so different pools draw independent streams.
-    Returns an empty frame with the pool's schema when nothing is kept.
+    ``part_counts[i]`` is the number of pool rows in part ``i``. The rows are a global simple random sample of the
+    pool: the per-part counts are drawn jointly (:func:`_allocate_across_parts`), then each part contributes its
+    count of uniformly chosen pool rows. Peak memory is one filtered part plus ~``target`` rows. The RNG is seeded
+    with ``_part_seed(downsample_seed, seed_offset)`` so different pools draw independent streams (random when
+    unseeded). Returns an empty frame with the pool's schema when nothing is kept.
     """
-    if n_pool <= 0 or target <= 0:
+    rng = _stratum_rng(downsample_seed, seed_offset)
+    alloc = _allocate_across_parts(part_counts, target, rng)
+    parts = [
+        _take_rows(pl.read_parquet(f).filter(pool_pred), k, rng)
+        for f, k in zip(parquet_files, alloc, strict=True)
+        if k > 0
+    ]
+    if not parts:
         empty = [pl.scan_parquet(f).filter(pool_pred) for f in parquet_files]
         return pl.concat(empty, how="vertical").head(0).collect()
-    keep_frac = min(1.0, (target / n_pool) * 1.05 + 1000.0 / n_pool)
-    parts = []
-    for i, f in enumerate(parquet_files):
-        part_seed = _part_seed(downsample_seed, i + seed_offset)
-        parts.append(pl.read_parquet(f).filter(pool_pred).sample(fraction=keep_frac, seed=part_seed))
-    pool_df = pl.concat(parts, how="vertical")
-    if pool_df.height > target:
-        pool_df = pool_df.sample(n=target, seed=downsample_seed)
-    return pool_df
+    return pl.concat(parts, how="vertical")
 
 
 def _stratified_downsample_by_variant_type(
@@ -1349,8 +1445,8 @@ def _stratified_downsample_by_variant_type(
 
     This is best-effort and never upsamples/duplicates: if either pool is scarce, the
     realized fraction drifts toward what the data can supply (the deficit is refilled from
-    the other pool up to ``downsample_reads``). Both pools use the same memory-bounded
-    per-part sampling as the uniform path (see :func:`_sample_pool_from_parts`), so memory
+    the other pool up to ``downsample_reads``). Each pool is an exact, memory-bounded global
+    random sample across the part-files (see :func:`_sample_pool_from_parts`), so memory
     scales with the targets, not with the pool sizes. The combined survivors are fully
     shuffled (deterministically) so types interleave.
 
@@ -1370,8 +1466,8 @@ def _stratified_downsample_by_variant_type(
     """
     # Null-safe predicates: SNV rows carry a null X_IC, and `null.is_in(...)` yields null
     # (not False), so negating the raw predicate would silently drop SNV rows. fill_null(False)
-    # makes "not an indel" == "SNV" hold for null/other values.
-    pred = pl.col(COL_X_IC).is_in(["ins", "del"]).fill_null(value=False)
+    # makes "not an indel" == "SNV" hold for null/other values (shared, case-insensitive class predicate).
+    pred = _is_indel_expr(pl.scan_parquet(parquet_files[0]).collect_schema().names() if parquet_files else [])
     snv_pred = ~pred
 
     # Count indel vs SNV rows across parts lazily (bounded memory).
@@ -1394,13 +1490,16 @@ def _stratified_downsample_by_variant_type(
         f"(target fraction {indel_snv_balance_fraction})"
     )
 
-    # Both pools use memory-bounded per-part sampling, then an exact trim. Indels are NOT rare on WGS with hmer
+    # Both pools are sampled exactly with bounded memory (one part at a time). Indels are NOT rare on WGS with hmer
     # indels enabled (e.g. 171M post-filter indel rows at 100X), so they must never be materialized in full.
-    # SNVs keep their historical per-part seeds (offset 0 -> unchanged SNV sample); indels get an independent stream.
+    # The two pools use independent RNG streams (different seed offsets).
+    part_snv_counts = [t - i for t, i in zip(part_total_counts, part_indel_counts, strict=True)]
     indel_df = _sample_pool_from_parts(
-        parquet_files, pred, n_indel, target_indel, downsample_seed, seed_offset=len(parquet_files)
+        parquet_files, pred, part_indel_counts, target_indel, downsample_seed, seed_offset=len(parquet_files)
     )
-    snv_df = _sample_pool_from_parts(parquet_files, snv_pred, n_snv, target_snv, downsample_seed, seed_offset=0)
+    snv_df = _sample_pool_from_parts(
+        parquet_files, snv_pred, part_snv_counts, target_snv, downsample_seed, seed_offset=0
+    )
 
     # Combine and deterministically shuffle so indel/SNV rows interleave.
     merged_df = pl.concat([indel_df, snv_df], how="vertical")
@@ -1420,45 +1519,129 @@ def _stratified_downsample_by_variant_type(
         Path(f).unlink(missing_ok=True)
 
 
-def _write_per_class_counts(parquet_files: list[str], out_json: str) -> dict:
+def _load_count_regions(path: str) -> dict[str, tuple[np.ndarray, np.ndarray]]:
+    """Per-contig sorted, merged 1-based closed intervals ``(starts, ends)`` from a Picard interval_list or BED.
+
+    interval_list (name ends in ``.interval_list`` / ``.interval_list.gz``, or ``@``-header lines): 1-based closed
+    ``contig start end ...``. Anything else is BED (0-based half-open), converted to 1-based closed. Optional ``.gz``.
+    Overlapping/adjacent intervals merge. The same format rule and merge are used by the srsnv opportunity counters
+    (``srsnv_training._iter_intervals``), so numerators and denominators cover identical bases.
+    """
+    opener = gzip.open if str(path).endswith(".gz") else open
+    is_interval_list = str(path).endswith((".interval_list", ".interval_list.gz"))
+    raw: dict[str, list[tuple[int, int]]] = {}
+    with opener(path, "rt") as fh:
+        for line in fh:
+            if line.startswith("@"):
+                is_interval_list = True
+                continue
+            if not line.strip() or line.startswith(("#", "track", "browser")):
+                continue
+            fields = line.split("\t")
+            start, end = int(fields[1]), int(fields[2])
+            if not is_interval_list:
+                start += 1  # BED 0-based half-open -> 1-based closed
+            if end >= start:
+                raw.setdefault(fields[0], []).append((start, end))
+    regions = {}
+    for contig, ivs in raw.items():
+        ivs.sort()
+        merged = [list(ivs[0])]
+        for start, end in ivs[1:]:
+            if start <= merged[-1][1] + 1:
+                merged[-1][1] = max(merged[-1][1], end)
+            else:
+                merged.append([start, end])
+        arr = np.asarray(merged, dtype=np.int64)
+        regions[contig] = (arr[:, 0], arr[:, 1])
+    return regions
+
+
+def _in_regions_mask(chrom: np.ndarray, pos: np.ndarray, regions: dict[str, tuple[np.ndarray, np.ndarray]]):
+    """Boolean mask: row (CHROM, 1-based POS) falls inside a region of :func:`_load_count_regions`."""
+    mask = np.zeros(len(pos), dtype=bool)
+    for contig in np.unique(chrom):
+        ivs = regions.get(contig)
+        if ivs is None:
+            continue
+        rows = np.flatnonzero(chrom == contig)
+        starts, ends = ivs
+        idx = np.searchsorted(starts, pos[rows], side="right") - 1
+        ok = idx >= 0
+        ok[ok] = pos[rows][ok] <= ends[idx[ok]]
+        mask[rows] = ok
+    return mask
+
+
+def _scan_in_regions(
+    parquet_file: str, region_map: dict[str, tuple[np.ndarray, np.ndarray]], flag_cols: dict[str, pl.Expr]
+) -> pl.LazyFrame:
+    """The part-file's in-region rows as (CHROM, POS, <flag columns>) -- see :func:`_write_per_class_counts`."""
+    located = (
+        pl.scan_parquet(parquet_file)
+        .select([pl.col(COL_CHROM), pl.col(COL_POS)] + [e.alias(n) for n, e in flag_cols.items()])
+        .collect()
+    )
+    keep = _in_regions_mask(
+        located[COL_CHROM].cast(pl.Utf8).to_numpy(), located[COL_POS].cast(pl.Int64).to_numpy(), region_map
+    )
+    return located.filter(pl.Series(keep)).lazy()
+
+
+def _write_per_class_counts(parquet_files: list[str], out_json: str, regions: str | None = None) -> dict:
     """Tally post-filter, PRE-downsample row counts per variant class and write them as JSON.
 
     These are the raw-after-filter counts per class (snv / hmer_indel / non_hmer_indel) used as the
     per-class error numerator for per-class SNVQ recalibration; they must be taken before downsampling
     because the training downsample is class-stratified (indel balance + duplex priority). Lazy per-file
-    scans keep this memory-bounded. Class predicate mirrors compute_variant_type_column: indel iff X_IC in
-    {ins,del}; non-hmer iff X_INDEL_CLASS=="non_hmer"; else hmer; SNV otherwise.
+    scans keep this memory-bounded. Class predicate = the shared case-insensitive :func:`is_indel_expr` /
+    :func:`is_non_hmer_indel_expr` used by :func:`cell_key_expr` and the samplers: indel iff X_IC in {ins,del};
+    non-hmer iff X_INDEL_CLASS=="non_hmer"; else hmer; SNV otherwise.
+
+    ``regions`` (interval_list or BED): count only rows whose (CHROM, POS) lies in these intervals -- the
+    recalibration's training intervals, over which it counts the per-class opportunities (bases, homopolymer
+    runs, STR loci). Without it every row of the (possibly wider, e.g. genome-wide) FeatureMap is counted.
     """
     schema = pl.scan_parquet(parquet_files[0]).collect_schema().names() if parquet_files else []
     has_ic = COL_X_IC in schema
-    has_cls = COL_X_INDEL_CLASS in schema
+    indel = is_indel_expr(schema)
+    nh = is_non_hmer_indel_expr(schema)
+    with_bins = has_ic and COL_X_HMER_RUN in schema
+    region_map = _load_count_regions(regions) if regions else None
+
+    # With regions: per part-file, materialize (CHROM, POS) + the class flags, keep the in-region rows, and tally the
+    # precomputed flag columns; without regions the lazy scans are unchanged.
+    flag_cols = {"_indel": indel, "_nh": nh} if has_ic else {}
+    if with_bins:
+        flag_cols["_cell"] = cell_key_expr(schema)
+
+    def _pred(expr, name):
+        return pl.col(name) if region_map is not None else expr
+
     total = n_indel = n_nonhmer = 0
+    per_cell: dict[str, int] = {}
     for f in parquet_files:
-        lf = pl.scan_parquet(f)
+        lf = pl.scan_parquet(f) if region_map is None else _scan_in_regions(f, region_map, flag_cols)
         total += lf.select(pl.len()).collect().item()
         if has_ic:
-            indel = pl.col(COL_X_IC).is_in(["ins", "del"]).fill_null(value=False)
-            n_indel += lf.filter(indel).select(pl.len()).collect().item()
-            if has_cls:
-                nh = indel & (pl.col(COL_X_INDEL_CLASS).cast(pl.Utf8).str.to_lowercase() == "non_hmer")
-                n_nonhmer += lf.filter(nh).select(pl.len()).collect().item()
+            n_indel += lf.filter(_pred(indel, "_indel")).select(pl.len()).collect().item()
+            n_nonhmer += lf.filter(_pred(nh, "_nh")).select(pl.len()).collect().item()
+        # Per hmer run-length bin (cell keys "hmer_indel|<bin>", from X_HMER_RUN): the per-bin error numerators.
+        if with_bins:
+            cell = _pred(cell_key_expr(schema), "_cell").alias("_cell")
+            for key, n in lf.select(cell).group_by("_cell").len().collect().iter_rows():
+                if key.startswith(CELL_HMER_INDEL + CELL_SEP):
+                    per_cell[key] = per_cell.get(key, 0) + int(n)
     counts = {
         "snv": total - n_indel,
         "hmer_indel": n_indel - n_nonhmer,
         "non_hmer_indel": n_nonhmer,
         "total": total,
     }
-    # Per hmer run-length bin (cell keys "hmer_indel|<bin>", from X_HMER_RUN): the per-bin error numerators.
-    if has_ic and COL_X_HMER_RUN in schema:
-        cell = cell_key_expr(schema).alias("_cell")
-        per_cell: dict[str, int] = {}
-        for f in parquet_files:
-            for key, n in pl.scan_parquet(f).select(cell).group_by("_cell").len().collect().iter_rows():
-                if key.startswith(CELL_HMER_INDEL + CELL_SEP):
-                    per_cell[key] = per_cell.get(key, 0) + int(n)
-        counts.update(dict(sorted(per_cell.items())))
+    counts.update(dict(sorted(per_cell.items())))
     Path(out_json).write_text(json.dumps(counts, indent=2))
-    log.info(f"Per-class pre-downsample counts -> {out_json}: {counts}")
+    where = f" (in {regions})" if regions else ""
+    log.info(f"Per-class pre-downsample counts{where} -> {out_json}: {counts}")
     return counts
 
 
@@ -1531,6 +1714,66 @@ def _attach_sample_weight(output_path: str, pre_counts: dict[str, int]) -> None:
     shutil.move(tmp, output_path)
 
 
+_ROW_INDEX_COL = "__fm2df_row_idx"
+
+
+def _sample_parquet_files_streaming(
+    parquet_files: list[str],
+    row_counts: list[int],
+    output_path: str,
+    downsample_reads: int,
+    downsample_seed: int | None,
+) -> None:
+    """
+    Uniformly sample ``downsample_reads`` rows from the vertical concatenation of ``parquet_files``.
+
+    Selects the same rows as ``pl.concat([pl.read_parquet(f) for f in parquet_files]).sample(n, seed=seed)``
+    but never materialises the full concatenation: peak memory is one part-file, the sample, and a
+    row-index buffer of 4 bytes per input row (8 bytes above 2**32 rows).
+
+    The global row indices are drawn with ``Series.sample`` on an index range of the same length,
+    which uses the same RNG path as ``DataFrame.sample`` (so the same rows are selected; the index
+    dtype does not affect the selection). A bounded-memory sampler (e.g. reservoir) is deliberately
+    not used, because it would select different rows than ``DataFrame.sample`` for the same seed.
+    Each part-file is then filtered to its selected rows. The sampled rows are written in input
+    (row-index) order, so the output does not depend on how a given polars version orders the rows
+    returned by ``sample`` (polars 1.42 returns them sorted by index, other versions in random order).
+    """
+    if downsample_reads == 0:
+        pl.scan_parquet(parquet_files[0]).head(0).collect().write_parquet(output_path)
+        return
+
+    total_rows = sum(row_counts)
+    index_dtype = pl.UInt32 if total_rows < 2**32 else pl.UInt64
+    selected_idx = (
+        pl.int_range(0, total_rows, dtype=index_dtype, eager=True)
+        .sample(n=downsample_reads, seed=downsample_seed)
+        .sort()
+        .cast(pl.UInt64)
+    )
+
+    picked: list[pl.DataFrame] = []
+    offset = 0
+    for parquet_file, n_rows in zip(parquet_files, row_counts, strict=True):
+        lo = selected_idx.search_sorted(offset, side="left")
+        hi = selected_idx.search_sorted(offset + n_rows, side="left")
+        if hi > lo:
+            # Match on the part-local row index (starts at 0) so the global offset never has to fit the
+            # polars index dtype (UInt32 in the standard build), even when the total exceeds 2**32 rows.
+            local_idx = selected_idx.slice(lo, hi - lo) - offset
+            picked.append(
+                pl.scan_parquet(parquet_file)
+                .with_row_index(_ROW_INDEX_COL)
+                .with_columns(pl.col(_ROW_INDEX_COL).cast(pl.UInt64))
+                .filter(pl.col(_ROW_INDEX_COL).is_in(local_idx.implode()))
+                .collect()
+            )
+        offset += n_rows
+
+    # part-files are visited in order and filtering preserves row order -> output is in row-index order
+    pl.concat(picked, how="vertical").drop(_ROW_INDEX_COL).write_parquet(output_path)
+
+
 def _merge_parquet_files_lazy(  # noqa: PLR0913
     parquet_files: list[str],
     output_path: str,
@@ -1541,6 +1784,7 @@ def _merge_parquet_files_lazy(  # noqa: PLR0913
     duplex_group_min_fraction: float | None = None,
     per_class_counts_json: str | None = None,
     hmer_multi_alt_min_share: float | None = None,
+    per_class_counts_regions: str | None = None,
 ) -> None:
     """Merge part-files (optionally downsampling) and record what the downsample kept.
 
@@ -1550,9 +1794,17 @@ def _merge_parquet_files_lazy(  # noqa: PLR0913
     Sampling itself is unchanged: the stratum tag is an extra column and every sampler selects
     rows by seed, independent of the column set. See :func:`_merge_parquet_files_dispatch` for the strategies.
     """
+    if downsample_reads is not None and downsample_reads < 0:
+        raise ValueError(f"downsample_reads must be >= 0, got {downsample_reads}")
     _validate_duplex_oversample_priority(duplex_oversample_priority)
+    # Before anything annotates or rewrites the part-files.
+    _validate_unit_fractions(
+        indel_snv_balance_fraction=indel_snv_balance_fraction,
+        duplex_group_min_fraction=duplex_group_min_fraction,
+        hmer_multi_alt_min_share=hmer_multi_alt_min_share,
+    )
     if per_class_counts_json and parquet_files:
-        _write_per_class_counts(parquet_files, per_class_counts_json)
+        _write_per_class_counts(parquet_files, per_class_counts_json, per_class_counts_regions)
 
     pre_counts = None
     if downsample_reads is not None and parquet_files:
@@ -1594,6 +1846,10 @@ def _merge_parquet_files_dispatch(  # noqa: PLR0912, PLR0915, C901
     """
     Merge multiple Parquet files using Polars lazy evaluation for memory efficiency (downsample dispatch).
 
+    Peak memory is a single part-file (plus the sample when downsampling). The only allocation that
+    grows with the total number of rows is the downsampling row-index buffer of 4 bytes per input row
+    (about 1 GiB per 250M rows), instead of the full rows as before.
+
     Parameters
     ----------
     parquet_files : list[str]
@@ -1610,7 +1866,19 @@ def _merge_parquet_files_dispatch(  # noqa: PLR0912, PLR0915, C901
         hmer-indel rows (X_IC in {"ins", "del"}) make up this fraction of the output,
         instead of the default uniform downsample. No-op if unset, if the X_IC column is
         absent, if there are no indel rows, or if the dataset fits within downsample_reads.
+
+    Raises
+    ------
+    ValueError
+        If ``downsample_reads`` is negative (part-files are left untouched).
     """
+    if downsample_reads is not None and downsample_reads < 0:
+        raise ValueError(f"downsample_reads must be >= 0, got {downsample_reads}")
+    _validate_unit_fractions(
+        indel_snv_balance_fraction=indel_snv_balance_fraction,
+        duplex_group_min_fraction=duplex_group_min_fraction,
+        hmer_multi_alt_min_share=hmer_multi_alt_min_share,
+    )
     # Multi-call (ppmSeq+ dual flow, MATE column): sample whole molecules so the R1 and R2 calls of one candidate
     # are kept or dropped together. Takes precedence over the duplex priority path (multi-call reads are not
     # consensus families -> no duplex oversampling). Absent MATE -> the paths below, byte-identical.
@@ -1672,7 +1940,7 @@ def _merge_parquet_files_dispatch(  # noqa: PLR0912, PLR0915, C901
         except Exception:  # noqa: BLE001 - be conservative; fall back to uniform on any schema error
             schema_names = []
         if COL_X_IC in schema_names:
-            pred = pl.col(COL_X_IC).is_in(["ins", "del"])
+            pred = _is_indel_expr(schema_names)
             n_indel = sum(pl.scan_parquet(f).filter(pred).select(pl.len()).collect().item() for f in parquet_files)
             total_rows = sum(pl.scan_parquet(f).select(pl.len()).collect().item() for f in parquet_files)
             if n_indel > 0 and total_rows > downsample_reads:
@@ -1691,23 +1959,9 @@ def _merge_parquet_files_dispatch(  # noqa: PLR0912, PLR0915, C901
         empty_df.write_parquet(output_path)
         return
 
-    if len(parquet_files) == 1:
+    if len(parquet_files) == 1 and downsample_reads is None:
         log.debug(f"Single part file, moving to output: {output_path}")
-        if downsample_reads is None:
-            shutil.move(parquet_files[0], output_path)
-        else:
-            dataframe_size = pl.scan_parquet(parquet_files[0]).select(pl.len()).collect().item()
-            if dataframe_size <= downsample_reads:
-                log.debug(
-                    f"Dataset has {dataframe_size} rows, which is <= requested {downsample_reads} - keeping all rows"
-                )
-                shutil.move(parquet_files[0], output_path)
-            else:
-                log.info(f"Sampling {downsample_reads} rows from {dataframe_size} total rows")
-                pl.read_parquet(parquet_files[0]).sample(n=downsample_reads, seed=downsample_seed).write_parquet(
-                    output_path
-                )
-            Path(parquet_files[0]).unlink(missing_ok=True)
+        shutil.move(parquet_files[0], output_path)
         return
 
     log.info(f"Merging {len(parquet_files)} Parquet part-file(s) into final output")
@@ -1718,41 +1972,28 @@ def _merge_parquet_files_dispatch(  # noqa: PLR0912, PLR0915, C901
 
     if downsample_reads is None:
         # Stream all part-files straight to disk (memory-bounded).
-        merged_lazy = pl.concat([pl.scan_parquet(f) for f in parquet_files], how="vertical")
         log.debug(f"Writing merged Parquet to: {output_path}")
-        merged_lazy.sink_parquet(output_path)
+        pl.concat([pl.scan_parquet(f) for f in parquet_files], how="vertical").sink_parquet(output_path)
     else:
-        # Memory-bounded downsampling: never materialize the full merged frame (it can be
-        # hundreds of millions of rows when filters are permissive, which OOMs a plain
-        # `concat().collect()`). Instead sample each part-file independently at the global
-        # keep-fraction (uniform across the genome since every region is sampled at the same
-        # rate), concatenate the small survivors, then exact-trim to `downsample_reads`.
-        part_lengths = [pl.scan_parquet(f).select(pl.len()).collect().item() for f in parquet_files]
-        total_rows = sum(part_lengths)
-        if log.isEnabledFor(logging.DEBUG):
-            log.debug(f"Individual Parquet file sizes (rows): {', '.join(map(str, part_lengths))}")
-
+        # Row counts come from Parquet metadata, no data is read.
+        row_counts = [pl.scan_parquet(f).select(pl.len()).collect().item() for f in parquet_files]
+        log.debug(f"Individual Parquet file sizes (rows): {', '.join(map(str, row_counts))}")
+        total_rows = sum(row_counts)
         if total_rows <= downsample_reads:
-            log.debug(f"Dataset has {total_rows} rows, which is <= requested {downsample_reads} - keeping all rows")
-            pl.concat([pl.scan_parquet(f) for f in parquet_files], how="vertical").sink_parquet(output_path)
+            log.info(f"Dataset has {total_rows} rows, which is <= requested {downsample_reads} - keeping all rows")
+            if len(parquet_files) == 1:
+                shutil.move(parquet_files[0], output_path)
+            else:
+                pl.concat([pl.scan_parquet(f) for f in parquet_files], how="vertical").sink_parquet(output_path)
         else:
-            log.info(f"Sampling {downsample_reads} rows from {total_rows} total rows (per-part-file, memory-bounded)")
-            # Oversample slightly per part-file so the concatenated survivors comfortably exceed
-            # the target despite Bernoulli variance; the final exact-trim yields exactly the target.
-            keep_frac = min(1.0, (downsample_reads / total_rows) * 1.05 + 1000.0 / total_rows)
-            sampled_parts = [
-                pl.read_parquet(f).sample(fraction=keep_frac, seed=_part_seed(downsample_seed, i))
-                for i, f in enumerate(parquet_files)
-            ]
-            merged_df = pl.concat(sampled_parts, how="vertical")
-            if merged_df.height > downsample_reads:
-                merged_df = merged_df.sample(n=downsample_reads, seed=downsample_seed)
-            merged_df.write_parquet(output_path)
+            log.info(f"Sampling {downsample_reads} rows from {total_rows} total rows")
+            _sample_parquet_files_streaming(parquet_files, row_counts, output_path, downsample_reads, downsample_seed)
 
     for f in parquet_files:
         Path(f).unlink(missing_ok=True)
 
-    log.debug(f"Successfully merged {len(parquet_files)} part-file(s)")
+    peak_rss_gib = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss / 1024**2  # ru_maxrss is KiB on Linux
+    log.debug(f"Successfully merged {len(parquet_files)} part-file(s) (peak RSS so far: {peak_rss_gib:.1f} GiB)")
 
 
 def _build_explicit_schema(cols: list[str], info_meta: dict, fmt_meta: dict) -> dict[str, pl.PolarsDataType]:
@@ -2042,6 +2283,7 @@ def vcf_to_parquet(  # noqa: PLR0915, C901, PLR0912, PLR0913, PLR0917
     duplex_group_min_fraction: float | None = None,
     per_class_counts_json: str | None = None,
     hmer_multi_alt_min_share: float | None = None,
+    per_class_counts_regions: str | None = None,
 ) -> None:
     """
     Convert VCF to Parquet using region-based parallel processing.
@@ -2094,6 +2336,11 @@ def vcf_to_parquet(  # noqa: PLR0915, C901, PLR0912, PLR0913, PLR0917
         X_IC column / no indels / the dataset fits within downsample_reads.
     """
     _validate_duplex_oversample_priority(duplex_oversample_priority)
+    _validate_unit_fractions(
+        indel_snv_balance_fraction=indel_snv_balance_fraction,
+        duplex_group_min_fraction=duplex_group_min_fraction,
+        hmer_multi_alt_min_share=hmer_multi_alt_min_share,
+    )
     log.info(f"Input: {vcf}")
     log.info(f"Output: {out}")
     log.info(f"List mode: {list_mode}")
@@ -2290,6 +2537,7 @@ def vcf_to_parquet(  # noqa: PLR0915, C901, PLR0912, PLR0913, PLR0917
                 duplex_group_min_fraction,
                 per_class_counts_json,
                 hmer_multi_alt_min_share,
+                per_class_counts_regions,
             )
 
         final_row_count = pl.scan_parquet(out).select(pl.len()).collect().item()
@@ -2411,8 +2659,10 @@ def _bcftools_awk_stdout(
     """
     bcftools_cmd = [bcftools, "query", "-s", sample_name, "-f", fmt_str, vcf_path]
     if region:
-        bcftools_cmd.insert(2, "-r")
-        bcftools_cmd.insert(3, region)
+        # --regions-overlap 0: a record belongs to the window containing its POS. The default (1, record overlap)
+        # would also emit a multi-base deletion spanning a window boundary from the NEXT window, duplicating it
+        # when the parts are concatenated. Identical for 1-bp records (SNVs), whose span is just POS.
+        bcftools_cmd[2:2] = ["-r", region, "--regions-overlap", "0"]
 
     awk_cmd = [
         "awk",
@@ -2659,8 +2909,10 @@ def main(argv: list[str] | None = None) -> None:
          --in sample.vcf.gz --out sample.parquet --jobs 4 --drop-format GT AD
     """
     parser = argparse.ArgumentParser(description="Convert feature-map VCF → Parquet", allow_abbrev=True)
-    parser.add_argument("--input", required=True, help="Input VCF/BCF (bgzipped ok)")
-    parser.add_argument("--output", required=True, help="Output Parquet file")
+    # --in / --out are explicit aliases (documented usage, called by MRDFeatureMap): relying on prefix
+    # abbreviation breaks as soon as another flag shares the prefix (e.g. --indel-snv-balance-fraction).
+    parser.add_argument("--input", "--in", dest="input", required=True, help="Input VCF/BCF (bgzipped ok)")
+    parser.add_argument("--output", "--out", dest="output", required=True, help="Output Parquet file")
     parser.add_argument("--jobs", type=int, default=DEFAULT_JOBS, help="Parallel jobs (0 = auto)")
     parser.add_argument("--drop-info", nargs="*", default=[], help="INFO tags to drop")
     parser.add_argument("--drop-format", nargs="*", default=["GT", "AD", "X_TCM"], help="FORMAT tags to drop")
@@ -2717,7 +2969,7 @@ def main(argv: list[str] | None = None) -> None:
     )
     parser.add_argument(
         "--indel-snv-balance-fraction",
-        type=float,
+        type=_unit_fraction,
         default=None,
         help=(
             "Target hmer-indel fraction of the downsampled training set. If set, the "
@@ -2740,7 +2992,7 @@ def main(argv: list[str] | None = None) -> None:
     )
     parser.add_argument(
         "--duplex-group-min-fraction",
-        type=float,
+        type=_unit_fraction,
         default=None,
         help=(
             "Per-duplex_group FLOOR (0..1) applied during the priority-preserve downsample: every present "
@@ -2752,7 +3004,7 @@ def main(argv: list[str] | None = None) -> None:
     )
     parser.add_argument(
         "--hmer-multi-alt-min-share",
-        type=float,
+        type=_unit_fraction,
         default=None,
         help=(
             "Enrich hmer-indel rows whose CS molecule has >= 2 rows carrying the same variant (several family "
@@ -2768,6 +3020,15 @@ def main(argv: list[str] | None = None) -> None:
             "Write post-filter, PRE-downsample row counts per variant class (snv/hmer_indel/non_hmer_indel) "
             "to this JSON. These raw-after-filter per-class counts are the error numerator for per-class SNVQ "
             "recalibration (must precede the class-stratified training downsample)."
+        ),
+    )
+    parser.add_argument(
+        "--per-class-counts-regions",
+        default=None,
+        help=(
+            "Interval list or BED: --per-class-counts-json counts only rows inside these intervals. Pass the "
+            "recalibration's training intervals (where it counts per-class opportunities) when the FeatureMap "
+            "covers more (e.g. genome-wide scatter, panel training intervals)."
         ),
     )
     parser.add_argument("--verbose", action="store_true", help="Enable debug logging")
@@ -2819,6 +3080,7 @@ def main(argv: list[str] | None = None) -> None:
         duplex_group_min_fraction=args.duplex_group_min_fraction,
         per_class_counts_json=args.per_class_counts_json,
         hmer_multi_alt_min_share=args.hmer_multi_alt_min_share,
+        per_class_counts_regions=args.per_class_counts_regions,
     )
 
 

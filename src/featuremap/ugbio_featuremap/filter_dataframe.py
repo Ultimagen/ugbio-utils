@@ -3,6 +3,7 @@ from __future__ import annotations
 import argparse
 import json
 import logging
+from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
@@ -363,18 +364,48 @@ def validate_filter_config(cfg: dict[str, Any]) -> None:
         _validate_downsample(cfg[KEY_DOWNSAMPLE])
 
 
-def _mask_for_rule(rule: dict[str, Any]) -> pl.Expr:
-    """Return a boolean expression for a single rule."""
+def _mask_for_any_of(
+    rule: dict[str, Any],
+    leaf_hook: Callable[[dict[str, Any], pl.Expr], pl.Expr] | None,
+) -> pl.Expr:
+    """OR-combine the sub-rule masks of an ``any_of`` rule (see :func:`_mask_for_rule` for ``leaf_hook``).
+
+    Recurses so any existing op works inside the OR. fill_null(False): a row null under every sub-rule does not
+    pass (matches AND-mask semantics). Sub-rules without their own ``type`` inherit the composite's.
+    """
+    composite_type = rule.get(KEY_TYPE)
+
+    def _sub_mask(sub: dict[str, Any]) -> pl.Expr:
+        if composite_type is not None and KEY_TYPE not in sub:
+            sub = {**sub, KEY_TYPE: composite_type}
+        sub_expr = _mask_for_rule(sub, leaf_hook)
+        if leaf_hook is not None and sub[KEY_OP] not in _COMPOSITE_OPS:
+            sub_expr = leaf_hook(sub, sub_expr)
+        return sub_expr
+
+    sub_rules = rule[KEY_FILTERS]
+    expr = _sub_mask(sub_rules[0])
+    for sub in sub_rules[1:]:
+        expr = expr | _sub_mask(sub)
+    return expr.fill_null(value=False)
+
+
+def _mask_for_rule(
+    rule: dict[str, Any],
+    leaf_hook: Callable[[dict[str, Any], pl.Expr], pl.Expr] | None = None,
+) -> pl.Expr:
+    """Return a boolean expression for a single rule.
+
+    ``leaf_hook`` (optional) is applied to the mask of every leaf rule nested inside a composite (``any_of``)
+    BEFORE the leaves are combined, as ``leaf_hook(leaf_rule, leaf_mask)``. The leaf rule passed to the hook
+    inherits the composite's ``type`` when it has none of its own. Callers use it for column-specific null
+    handling (e.g. a missing gnomAD_AF counts as rare), which cannot be patched onto the combined mask afterwards.
+    Top-level (non-composite) rules are returned unchanged; callers post-process their columns themselves.
+    """
     op = rule[KEY_OP]
 
     if op == OP_ANY_OF:
-        # OR-combine the sub-rule masks. Recurses so any existing op works inside the OR.
-        # fill_null(False): a row null under every sub-rule does not pass (matches AND-mask semantics).
-        sub_rules = rule[KEY_FILTERS]
-        expr = _mask_for_rule(sub_rules[0])
-        for sub in sub_rules[1:]:
-            expr = expr | _mask_for_rule(sub)
-        return expr.fill_null(value=False)
+        return _mask_for_any_of(rule, leaf_hook)
 
     if op == OP_ANY_NOT_NULL:
         fields = rule[KEY_FIELDS]
@@ -415,8 +446,14 @@ def _mask_for_rule(rule: dict[str, Any]) -> pl.Expr:
 def _create_filter_columns(
     featuremap_dataframe: pl.LazyFrame,
     filters: list[dict[str, Any]],
+    leaf_hook: Callable[[dict[str, Any], pl.Expr], pl.Expr] | None = None,
 ) -> tuple[pl.LazyFrame, list[str]]:
-    """Create binary columns for each filter."""
+    """Create binary columns for each filter.
+
+    Returns the frame and the mask column names, one per rule and in rule order (duplicate names get a
+    ``__<n>`` suffix), so callers must pair rules with columns positionally. ``leaf_hook`` is forwarded to
+    :func:`_mask_for_rule` (applied to leaves nested in composite rules).
+    """
     filter_cols = []
     used_cols: set[str] = set()
 
@@ -436,7 +473,7 @@ def _create_filter_columns(
         used_cols.add(col_name)
         filter_cols.append(col_name)
 
-        mask_expr = _mask_for_rule(rule)
+        mask_expr = _mask_for_rule(rule, leaf_hook)
         featuremap_dataframe = featuremap_dataframe.with_columns(mask_expr.alias(col_name))
 
         logger.debug(f"Created filter column: {col_name} (type: {rule.get(KEY_TYPE, 'unknown')})")

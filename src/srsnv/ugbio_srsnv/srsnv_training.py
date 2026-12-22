@@ -33,6 +33,7 @@ import pandas as pd
 import polars as pl
 import xgboost as xgb
 from ugbio_core.logger import logger
+from ugbio_featuremap.featuremap_to_dataframe import ALT_ALLELE_CATS, REF_ALLELE_CATS
 from ugbio_featuremap.featuremap_utils import FeatureMapFields
 from ugbio_featuremap.filter_dataframe import (
     KEY_FILTERS,
@@ -71,9 +72,13 @@ from ugbio_srsnv.srsnv_utils import (
 
 FOLD_COL = "fold_id"
 LABEL_COL = "label"
+# featuremap_to_dataframe adds a per-row importance weight when its downsample drops rows (only the
+# downsampled positive set gets it). It is consumed by the DeepSRSNV recalibration, not by this trainer.
+SAMPLE_WEIGHT_COL = "sample_weight"
 CHROM = FeatureMapFields.CHROM.value
 POS = FeatureMapFields.POS.value
 REF = FeatureMapFields.REF.value
+ALT = FeatureMapFields.ALT.value
 X_ALT = FeatureMapFields.X_ALT.value
 X_HMER_REF = FeatureMapFields.X_HMER_REF.value
 X_HMER_ALT = FeatureMapFields.X_HMER_ALT.value
@@ -129,16 +134,56 @@ def _count_bases_in_interval_list(path: str) -> int:
 
 
 def _iter_intervals(path: str):
-    """Yield ``(chrom, start, end)`` (1-based closed) for each interval in an interval_list/.bed file.
+    """Yield the disjoint union of an interval_list/.bed file as ``(chrom, start, end)`` (1-based closed).
 
-    Accepts Picard ``.interval_list`` (1-based closed, header lines start with ``@``) and BED
-    (0-based half-open); BED is normalized to 1-based closed (start+1).
+    Overlapping and adjacent intervals are merged (per contig, sorted; contigs in first-appearance order), the
+    same normalization ``featuremap_to_dataframe --per-class-counts-regions`` applies to the FP numerators, so
+    a repeated or overlapping interval cannot inflate the opportunity denominators (bases, homopolymer runs,
+    STR loci) relative to the FP counts. For an already-disjoint, non-adjacent list this yields the input
+    intervals unchanged (sorted).
+    """
+    by_chrom: dict[str, list[tuple[int, int]]] = {}
+    for chrom, start, end in _iter_raw_intervals(path):
+        if end >= start:
+            by_chrom.setdefault(chrom, []).append((start, end))
+    for chrom, ivs in by_chrom.items():
+        ivs.sort()
+        cur_start, cur_end = ivs[0]
+        for start, end in ivs[1:]:
+            if start <= cur_end + 1:
+                cur_end = max(cur_end, end)
+            else:
+                yield chrom, cur_start, cur_end
+                cur_start, cur_end = start, end
+        yield chrom, cur_start, cur_end
+
+
+def _is_interval_list_file(path: str, opener) -> bool:
+    """True for a Picard interval_list: ``.interval_list[.gz]`` name or an ``@`` header (header precedes records)."""
+    if path.endswith((".interval_list", ".interval_list.gz")):
+        return True
+    with opener(path, mode="rt", encoding="utf-8") as fh:
+        for line in fh:
+            if line.startswith("@"):
+                return True
+            if line.strip() and not line.startswith(("#", "track", "browser")):
+                return False
+    return False
+
+
+def _iter_raw_intervals(path: str):
+    """Yield ``(chrom, start, end)`` (1-based closed) for each interval line of an interval_list or BED file.
+
+    Format rule (identical to ``featuremap_to_dataframe._load_count_regions``, which counts the FP numerators over
+    the same regions): Picard interval_list (1-based closed) when the name ends in ``.interval_list`` /
+    ``.interval_list.gz`` or the file has an ``@`` header line; otherwise BED (0-based half-open), normalized to
+    1-based closed (start+1). Optional ``.gz``.
     """
     if not os.path.exists(path):
         raise FileNotFoundError(f"File not found: {path}")
     number_of_fields = 3
-    is_bed = path.endswith((".bed", ".bed.gz"))
     opener = gzip.open if path.endswith(".gz") else open
+    is_bed = not _is_interval_list_file(path, opener)
     with opener(path, mode="rt", encoding="utf-8") as fh:
         for line in fh:
             if line.startswith(("@", "#", "track", "browser")) or not line.strip():
@@ -635,6 +680,26 @@ def _parse_user_metadata(metadata_tokens: list[str] | None) -> dict[str, str]:
 
 
 # ───────────────────────── core logic ─────────────────────────────────────
+def _allele_enum(cats: list[str]) -> pl.Enum:
+    return pl.Enum(cats + ([] if "" in cats else [""]))
+
+
+def _allele_columns_as_enum(df: pl.DataFrame) -> pl.DataFrame:
+    """Cast plain-string REF / ALT back to the single-base allele Enums.
+
+    featuremap_to_dataframe writes REF/ALT as strings (multi-base indel alleles), but this XGBoost model is
+    SNV-only and needs them categorical. The categories (and order) are the ones featuremap_to_dataframe used
+    to emit, so the categorical codes -- and hence the trained model and its encoding metadata -- are unchanged.
+    A multi-base allele fails the strict cast (indels are not supported by this trainer).
+    """
+    casts = [
+        pl.col(col).fill_null("").cast(_allele_enum(cats), strict=True).alias(col)
+        for col, cats in ((REF, REF_ALLELE_CATS), (ALT, ALT_ALLELE_CATS))
+        if col in df.columns and df.schema[col] == pl.Utf8
+    ]
+    return df.with_columns(casts) if casts else df
+
+
 class SRSNVTrainer:
     def __init__(self, args: argparse.Namespace):
         logger.debug("Initializing SRSNVTrainer")
@@ -916,6 +981,9 @@ class SRSNVTrainer:
         """Read, validate and concatenate positive/negative dataframes."""
         pos_df = self._read_positive_df(pos_path)
         neg_df = self._read_negative_df(neg_path)
+        pos_df = pos_df.drop(SAMPLE_WEIGHT_COL, strict=False)
+        neg_df = neg_df.drop(SAMPLE_WEIGHT_COL, strict=False)
+        pos_df, neg_df = _allele_columns_as_enum(pos_df), _allele_columns_as_enum(neg_df)
 
         # assert that both dataframes have the same columns
         if set(pos_df.columns) != set(neg_df.columns):

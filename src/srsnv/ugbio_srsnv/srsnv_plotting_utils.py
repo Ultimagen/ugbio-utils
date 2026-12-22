@@ -1650,8 +1650,12 @@ class SRSNVReport:
             logger.info(f"Adding split column(s) for split scheme {self.scheme.mode.value} to data_df")
             adapter_version = self.params.get("adapter_version", None)
             categorical_features = [f["name"] for f in self.srsnv_metadata["features"] if f.get("type") == "c"]
+            # Use the scheme resolved above (an explicit report_mode must not be replaced by re-detection).
             self.data_df, self.scheme = resolve_scheme_and_add_columns(
-                self.data_df, adapter_version=adapter_version, categorical_features_names=categorical_features
+                self.data_df,
+                adapter_version=adapter_version,
+                categorical_features_names=categorical_features,
+                scheme=self.scheme,
             )
             self.report_mode = self.scheme.mode
         # Multi-call: metrics are per molecule -> one row per molecule (no-op if prepare_report already deduped).
@@ -1978,12 +1982,27 @@ class SRSNVReport:
         conditions); otherwise ``{"all reads": None}`` plus one condition per non-empty group.
         """
         if variant.fq_conditions_fn is not None:
-            return variant.fq_conditions_fn(self.data_df)
-        conditions = {"all reads": None}
-        for label, mask in variant.group_masks(self.data_df).items():
-            if mask.any():
-                conditions[label] = pd.Series(mask, index=self.data_df.index)
-        return conditions
+            conditions = variant.fq_conditions_fn(self.data_df)
+        else:
+            conditions = {"all reads": None}
+            for label, mask in variant.group_masks(self.data_df).items():
+                if mask.any():
+                    conditions[label] = pd.Series(mask, index=self.data_df.index)
+        return {label: cond for label, cond in conditions.items() if self._condition_has_both_labels(cond, label)}
+
+    def _condition_has_both_labels(self, condition, label) -> bool:
+        """True when ``condition`` (None = all rows) selects at least one TP and one FP row.
+
+        The threshold-based FQ-recall estimator fits a KDE per label and rejects an empty side, which would abort
+        the whole FQ-recall output; such conditions are skipped instead (the supported curves are still written).
+        """
+        labels = self.data_df[LABEL].to_numpy().astype(bool)
+        if condition is not None:
+            labels = labels[np.asarray(condition, dtype=bool)]
+        ok = bool(labels.any() and (~labels).any())
+        if not ok:
+            logger.info(f"FQ-recall: skipping condition '{label}' (needs both TP and FP rows)")
+        return ok
 
     def get_dataset_sizes(self):
         """Calculate dataset sizes for different folds and overall."""
@@ -2639,7 +2658,8 @@ class SRSNVReport:
         # any empty groups as 0 rows.
         grouped = data_df_tp.groupby(READ_GROUP, dropna=False, observed=False)[QUAL]
         median_qual = grouped.median().reindex(list(variant.groups))
-        pct_reads = (grouped.count().reindex(list(variant.groups)).fillna(0) / total_count) * 100
+        # size(), not count(): a NaN SNVQ affects the median, not the read-group abundance.
+        pct_reads = (grouped.size().reindex(list(variant.groups)).fillna(0) / total_count) * 100
         summary_df = pd.DataFrame({"Median SNVQ": median_qual, "% of reads": pct_reads})
         summary_df.index = summary_df.index.astype(str)
         summary_df.index.name = self.tag_axis
@@ -2693,8 +2713,9 @@ class SRSNVReport:
             ppmseq_category_quality_table = ppmseq_category_quality_table.drop(
                 index=PpmseqCategories.END_UNREACHED.value
             )
+        # size(), not count(): a NaN SNVQ must not reduce the read abundance (identical when SNVQ has no NaN).
         ppmseq_category_quantity_table = (
-            data_df_tp.groupby([start_tag_col, end_tag_col], dropna=False)[QUAL].count().unstack()  # noqa: PD010
+            data_df_tp.groupby([start_tag_col, end_tag_col], dropna=False)[QUAL].size().unstack()  # noqa: PD010
         )
         if PpmseqCategories.END_UNREACHED.value in ppmseq_category_quantity_table.index:
             ppmseq_category_quantity_table = ppmseq_category_quantity_table.drop(
@@ -2723,7 +2744,7 @@ class SRSNVReport:
         total_count = len(data_df_tp)
         grouped = data_df_tp.groupby(start_tag_col, dropna=False)[QUAL]
         median_qual = grouped.median()
-        counts = grouped.count()
+        counts = grouped.size()  # abundance incl. NaN-SNVQ rows (identical to count() without NaN)
         pct_reads = (counts / total_count) * 100
         if PpmseqCategories.END_UNREACHED.value in median_qual.index:
             median_qual = median_qual.drop(index=PpmseqCategories.END_UNREACHED.value)
@@ -3192,7 +3213,8 @@ class SRSNVReport:
             fig, ax = plt.subplots(figsize=(12, 7))
             axes = [ax]
 
-        plot_df = self.data_df[self.data_df[LABEL]].copy()
+        snv_df = self._snv_rows()  # "SNVQ histogram (TP SNVs)": indel rows of joint runs must not mix in
+        plot_df = snv_df[snv_df[LABEL]].copy()
         hue_col = self.tag_axis
         legacy_variant = self.scheme.legacy_variant
         display_variant = self._display_variant
@@ -3586,10 +3608,11 @@ class SRSNVReport:
         Always ``snv (baseline)``. When hmer-indel rows are present: ``all indel`` + ``ins`` / ``del``
         (the existing hmer axis, unchanged so hmer-only reports are byte-identical) and, when
         ``X_HMER_RUN`` is available, additional homopolymer run-length bins ``hmer run 1-3`` / ``4-6`` /
-        ``7-9`` / ``10-12`` / ``13+`` (the 13+ bin is open — not clipped at 12). When non-hmer-indel
-        rows are present, additionally: ``non-hmer indel`` + ``non-hmer ins`` / ``non-hmer del``. Masks are
-        plain numpy bool arrays aligned to ``self.data_df``. Returns ``None`` when there are no indel rows
-        of either class.
+        ``7-9`` / ``10-12`` / ``13+`` (the 13+ bin is open — not clipped at 12; run 0, an insertion
+        creating a new run, is counted in ``1-3`` like the run-length plot and the L1 recalibration cell).
+        When non-hmer-indel rows are present, additionally: ``non-hmer indel`` + ``non-hmer ins`` /
+        ``non-hmer del``. Masks are plain numpy bool arrays aligned to ``self.data_df``. Returns ``None``
+        when there are no indel rows of either class.
         """
         if VARIANT_TYPE not in self.data_df.columns:
             return None
@@ -3605,11 +3628,13 @@ class SRSNVReport:
             conditions["all indel"] = is_hmer
             conditions["ins"] = is_hmer & (cls == "ins")
             conditions["del"] = is_hmer & (cls == "del")
-            # Homopolymer run-length bins (X_HMER_RUN = affected reference run length; 13+ is open).
+            # Homopolymer run-length bins (X_HMER_RUN = affected reference run length; 13+ is open). Run 0 (an
+            # insertion creating a new run) belongs to the first bin, as in plot_hmer_indel_by_class (clipped to 1)
+            # and the recalibration cell key (hmer_indel|L1 = runs 0-1), so every known run is in exactly one bin.
             if X_HMER_RUN in data.columns:
                 run = pd.to_numeric(data[X_HMER_RUN], errors="coerce").to_numpy()
                 for _lbl, _lo, _hi in (
-                    ("hmer run 1-3", 1, 3),
+                    ("hmer run 1-3", -np.inf, 3),
                     ("hmer run 4-6", 4, 6),
                     ("hmer run 7-9", 7, 9),
                     ("hmer run 10-12", 10, 12),
@@ -3834,7 +3859,7 @@ class SRSNVReport:
         fig, ax = plt.subplots(figsize=(10, 6))
         for label, cond in conditions.items():
             cond_s = pd.Series(cond.to_numpy(), index=data.index)
-            if not cond_s.any():
+            if not cond_s.any() or not self._condition_has_both_labels(cond_s, label):
                 continue
             recall, fq = self._calc_threshold_based_fq_recall(pr_df["MQUAL"].to_numpy(), condition=cond_s)
             pr_df[f"recall_{label}"] = recall

@@ -1122,6 +1122,24 @@ def test_hmer_indel_class_conditions(tmp_path):
     np.testing.assert_array_equal(conds_h["hmer run 13+"], is_h & (run >= 13))
 
 
+def test_hmer_run_bins_partition_every_known_run(tmp_path):
+    """Every hmer row with a known X_HMER_RUN falls in exactly one run-length bin, incl. run 0 (an insertion that
+    creates a new run), which joins the first bin like the clipped plot and the hmer_indel|L1 cell (was: no bin)."""
+    fm = _add_indels(_base_df(600), non_hmer=False)
+    runs = np.arange(len(fm)) % 17  # 0..16: covers run 0 and the open 13+ bin
+    fm["X_HMER_RUN"] = runs.astype(float)
+    fm.loc[fm.index[5], "X_HMER_RUN"] = np.nan  # unknown run -> no bin
+    conds = _report(fm, tmp_path)._hmer_indel_class_conditions()
+    bins = [k for k in conds if k.startswith("hmer run ")]
+    assert bins == ["hmer run 1-3", "hmer run 4-6", "hmer run 7-9", "hmer run 10-12", "hmer run 13+"]
+    n_bins = np.sum([conds[k] for k in bins], axis=0)
+    is_h = fm["variant_type"].to_numpy() == "hmer_indel"
+    known = is_h & fm["X_HMER_RUN"].notna().to_numpy()
+    assert (n_bins[known] == 1).all()
+    assert (n_bins[~known] == 0).all()
+    assert conds["hmer run 1-3"][is_h & (runs == 0)].all()
+
+
 def test_hmer_indel_run_info_table_values(tmp_path):
     fm = _add_indels(_add_pe_duplex(_base_df(1500)))
     rep = _report(fm, tmp_path)
@@ -1514,3 +1532,89 @@ def test_non_hmer_indel_by_class_keeps_lengths_up_to_20(tmp_path):
     lengths = set(stats["indel_length"])
     assert {15, 20} <= lengths
     assert stats["indel_length"].max() == 20
+
+
+# ───────────────────────────── review regressions (pair-dx PR) ─────────────────────────────
+
+
+def test_explicit_report_mode_not_replaced_by_detection(tmp_path):
+    """report_mode='none' on an fs/rs dataframe (no read_group yet) must stay 'none', not become consensus."""
+    rep = _report(_add_consensus(_base_df(300)), tmp_path, mode="none")
+    assert rep.scheme.mode.value == "none"
+    assert rep.report_mode.value == "none"
+    assert set(rep.data_df["read_group"].astype(str)) == {str(g) for g in rep.scheme.display_variant.groups}
+    # auto-detection (no explicit mode) is unchanged
+    auto = _report(_add_consensus(_base_df(300)), tmp_path / "auto")
+    assert auto.scheme.mode.value == "consensus"
+
+
+def test_fq_recall_skips_group_without_fp_rows(tmp_path):
+    """A non-empty read group with only TP rows is skipped instead of aborting the FQ-recall output."""
+    rep = _report(_add_consensus(_base_df(1000)), tmp_path)
+    duplex = rep.data_df["read_group"].astype(str) == "consensus, duplex"
+    assert duplex.any()
+    rep.data_df.loc[duplex, "label"] = True
+    rep.plot_fq_recall(only_calculate=True)  # raise_exceptions=True: must not raise
+    fq = pd.read_hdf(rep.output_h5_filename, "FQ_recall_LoD_strand_support")
+    assert "FQ_all reads" in fq.columns
+    assert "FQ_consensus, duplex" not in fq.columns
+    assert "FQ_single read" in fq.columns
+
+
+def test_hmer_indel_fq_recall_skips_class_without_fp_rows(tmp_path):
+    fm = _add_indels(_add_pe_duplex(_base_df(1500)), non_hmer=False)
+    fm.loc[(fm["variant_type"] == "hmer_indel") & (fm["X_IC"] == "del"), "label"] = True  # del: TP only
+    rep = _report(fm, tmp_path)
+    rep.plot_fq_recall(only_calculate=True)
+    rep.plot_hmer_indel_fq_recall()
+    fq = pd.read_hdf(rep.output_h5_filename, "FQ_recall_LoD_hmer_indel")
+    assert "FQ_del" not in fq.columns
+    assert {"FQ_all indel", "FQ_ins"} <= set(fq.columns)
+
+
+def test_quality_per_split_group_counts_nan_snvq_rows(tmp_path):
+    """NaN SNVQ affects the median, not the read-group abundance: % of reads follows the TP row counts."""
+    rep = _report(_add_pe_duplex(_base_df(800)), tmp_path)
+    tp = rep.data_df["label"]
+    first_group = rep.data_df["read_group"] == rep.data_df.loc[tp, "read_group"].iloc[0]
+    nan_rows = rep.data_df.index[tp & first_group][::2]
+    rep.data_df.loc[nan_rows, "SNVQ"] = np.nan
+    _capture_figs(rep)
+    rep.quality_per_ppmseq_tags(output_filename="x")
+    summary = pd.read_hdf(rep.output_h5_filename, "ppmseq_category_quality_table_pe_duplex")
+    expected = rep.data_df.loc[tp, "read_group"].astype(str).value_counts(normalize=True) * 100
+    for g, pct in summary["% of reads"].items():
+        assert pct == pytest.approx(spu.signif(expected.get(g, 0.0), 2))
+
+
+def test_quality_per_ppmseq_tags_mixed_counts_nan_snvq_rows(tmp_path):
+    fm = _add_mixed(_base_df(800))
+    rep = _report(fm, tmp_path, mode="mixed")
+    _capture_figs(rep)
+    rep.quality_per_ppmseq_tags(output_filename="x")
+    before = pd.read_hdf(rep.output_h5_filename, "ppmseq_category_quantity_table")
+    tp_idx = rep.data_df.index[rep.data_df["label"]]
+    rep.data_df.loc[tp_idx[::2], "SNVQ"] = np.nan
+    rep.quality_per_ppmseq_tags(output_filename="x")
+    after = pd.read_hdf(rep.output_h5_filename, "ppmseq_category_quantity_table")
+    pd.testing.assert_series_equal(before, after)  # abundance unchanged by NaN scores
+
+
+def test_quality_histogram_uses_snv_rows_only(tmp_path):
+    fm = _add_indels(_add_pe_duplex(_base_df(1500)))
+    rep = _report(fm, tmp_path)
+    _capture_figs(rep)
+    seen = []
+    real = spu.sns.histplot
+
+    def _spy(*args, **kwargs):
+        seen.append(kwargs["data"])
+        return real(*args, **kwargs)
+
+    with patch.object(spu.sns, "histplot", _spy):
+        rep.plot_quality_histogram(output_filename="qh")
+    assert seen
+    n_snv_tp = int(((rep.data_df["variant_type"] == "snv") & rep.data_df["label"]).sum())
+    for data in seen:
+        assert set(data["variant_type"]) == {"snv"}
+        assert len(data) == n_snv_tp

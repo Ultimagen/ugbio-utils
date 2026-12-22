@@ -21,6 +21,7 @@ from ugbio_featuremap.featuremap_to_dataframe import (
     _is_multi_call_schema,
     _merge_parquet_files_lazy,
     _multi_call_molecule_key_cols,
+    _sample_parquet_files_streaming,
 )
 from ugbio_featuremap.featuremap_utils import FeatureMapFields
 
@@ -177,17 +178,16 @@ def test_multi_call_downsample_ignores_duplex_priority(tmp_path: Path):
 
 
 def test_no_mate_downsample_unchanged(tmp_path: Path):
-    """Without MATE the uniform multi-part sampler runs exactly as before (reference re-implemented here)."""
+    """Without MATE the multi-call sampler is skipped: the output is exactly the uniform multi-part sampler's."""
     files_ref = _multi_call_parts(tmp_path / "ref", with_mate=False)
     files_new = _multi_call_parts(tmp_path / "new", with_mate=False)
     n_rows, seed = 300, 11
-    total = sum(pl.read_parquet(f).height for f in files_ref)
-    keep_frac = min(1.0, (n_rows / total) * 1.05 + 1000.0 / total)
-    expected = pl.concat(
-        [pl.read_parquet(f).sample(fraction=keep_frac, seed=seed + i) for i, f in enumerate(files_ref)]
-    ).sample(n=n_rows, seed=seed)
+    row_counts = [pl.read_parquet(f).height for f in files_ref]
+    ref_out = tmp_path / "ref_out.parquet"
+    _sample_parquet_files_streaming(files_ref, row_counts, str(ref_out), n_rows, seed)
+    expected = pl.read_parquet(ref_out)
 
     out = tmp_path / "out.parquet"
     _merge_parquet_files_lazy(files_new, str(out), downsample_reads=n_rows, downsample_seed=seed)
     res = pl.read_parquet(out)
-    assert res.drop(SAMPLE_WEIGHT_COL).equals(expected)
+    assert res.drop(SAMPLE_WEIGHT_COL).equals(expected.select(res.drop(SAMPLE_WEIGHT_COL).columns))

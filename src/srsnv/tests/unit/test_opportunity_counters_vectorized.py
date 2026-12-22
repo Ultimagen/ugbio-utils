@@ -118,9 +118,12 @@ def test_interval_list_counters_match_reference(tmp_path):
         fh.write("@HD\tVN:1.6\n@SQ\tSN:chrA\tLN:20000\n@SQ\tSN:chrB\tLN:8000\n")
         for c, s, e in intervals:
             fh.write(f"{c}\t{s}\t{e}\t+\t.\n")
+    # The counters count the disjoint union of the regions (overlaps merged, as for the FP numerators), so the
+    # reference scans the merged intervals while the file keeps the overlapping / contained input intervals.
+    merged = [("chrA", 1, 19999), ("chrB", 10, 8000)]
     ref_hist: dict[int, int] = {}
     ref_str = 0
-    for c, s, e in intervals:
+    for c, s, e in merged:
         sub = chroms[c][s - 1 : e]
         for k, v in _ref_hmer_hist(sub).items():
             ref_hist[k] = ref_hist.get(k, 0) + v

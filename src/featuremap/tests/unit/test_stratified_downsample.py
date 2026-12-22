@@ -13,7 +13,9 @@ import pytest
 from ugbio_featuremap.featuremap_to_dataframe import (
     COL_X_IC,
     _merge_parquet_files_lazy,
+    _sample_pool_from_parts,
     _stratified_downsample_by_variant_type,
+    main,
 )
 
 SEED = 12345
@@ -169,6 +171,21 @@ def test_stratified_via_merge_singlepart(tmp_path: Path) -> None:
     assert frac == pytest.approx(0.4, abs=0.02)
 
 
+def test_stratified_via_merge_upper_case_x_ic(tmp_path: Path) -> None:
+    """Upper-case X_IC ("INS"/"DEL") is an indel for the balance gate and both sampling pools (was: 0 indels ->
+    uniform downsample, or the indel pool treated as SNV)."""
+    p = tmp_path / "p0.parquet"
+    _write_part(p, 3000, 3000, "p0")
+    pl.read_parquet(p).with_columns(pl.col(COL_X_IC).str.to_uppercase()).write_parquet(p)
+    out = tmp_path / "out.parquet"
+    _merge_parquet_files_lazy(
+        [str(p)], str(out), downsample_reads=2000, downsample_seed=SEED, indel_snv_balance_fraction=0.2
+    )
+    result_df = pl.read_parquet(out)
+    assert result_df.height == 2000
+    assert result_df.filter(pl.col(COL_X_IC).is_in(["INS", "DEL"])).height == 400  # exact stratified target
+
+
 def test_stratified_via_merge_multipart(tmp_path: Path) -> None:
     parts = [_write_part(tmp_path / f"p{i}.parquet", 1000, 1000, f"p{i}") for i in range(4)]
     out = tmp_path / "out.parquet"
@@ -208,8 +225,6 @@ def test_stratified_multipart_downsample_without_seed(tmp_path: Path) -> None:
 def test_indel_pool_sampled_per_part_not_collected_fully(tmp_path: Path, monkeypatch) -> None:
     """Indel-dominated input (WGS with hmer indels): indels must be Bernoulli-sampled per part like SNVs,
     never concatenated in full before trimming (that OOM'd PrepareRawFeatureMap on 171M indel rows)."""
-    import ugbio_featuremap.featuremap_to_dataframe as f2d  # noqa: PLC0415
-
     parts = [_write_part(tmp_path / f"p{i}.parquet", 20000, 2000, f"p{i}") for i in range(5)]
     out = tmp_path / "out.parquet"
     seen_heights: list[int] = []
@@ -221,9 +236,9 @@ def test_indel_pool_sampled_per_part_not_collected_fully(tmp_path: Path, monkeyp
             seen_heights.append(sum(x.height for x in items))
         return real_concat(items, *a, **k)
 
-    monkeypatch.setattr(f2d.pl, "concat", spy_concat)
-    f2d._stratified_downsample_by_variant_type(parts, str(out), 1000, SEED, 0.3)
-    monkeypatch.setattr(f2d.pl, "concat", real_concat)
+    monkeypatch.setattr(pl, "concat", spy_concat)
+    _stratified_downsample_by_variant_type(parts, str(out), 1000, SEED, 0.3)
+    monkeypatch.setattr(pl, "concat", real_concat)
 
     result_df = pl.read_parquet(out)
     assert result_df.height == 1000
@@ -231,3 +246,49 @@ def test_indel_pool_sampled_per_part_not_collected_fully(tmp_path: Path, monkeyp
     # no in-memory concat ever held anything close to the 100k-row indel pool
     assert max(seen_heights) < 5000, seen_heights
     assert result_df.select("part", "POS").n_unique() == result_df.height  # no duplicated rows
+
+
+@pytest.mark.parametrize(
+    "kwargs",
+    [
+        {"indel_snv_balance_fraction": 2.0},
+        {"indel_snv_balance_fraction": -0.1},
+        {"duplex_group_min_fraction": 1.5},
+        {"hmer_multi_alt_min_share": float("nan")},
+    ],
+)
+def test_fraction_options_out_of_range_rejected_before_touching_parts(tmp_path: Path, kwargs) -> None:
+    part = _write_part(tmp_path / "p0.parquet", 40, 40, "p0")
+    before = pl.read_parquet(part)
+    with pytest.raises(ValueError, match=r"must be in \[0, 1\]"):
+        _merge_parquet_files_lazy([part], str(tmp_path / "out.parquet"), downsample_reads=10, **kwargs)
+    assert Path(part).exists()
+    assert pl.read_parquet(part).equals(before)  # not annotated / rewritten
+
+
+@pytest.mark.parametrize(
+    "flag", ["--indel-snv-balance-fraction", "--duplex-group-min-fraction", "--hmer-multi-alt-min-share"]
+)
+def test_cli_rejects_out_of_range_fraction(flag: str) -> None:
+    with pytest.raises(SystemExit):
+        main(["--input", "x.vcf.gz", "--output", "x.parquet", flag, "2"])
+
+
+def test_pool_sample_over_many_one_row_parts_is_exact(tmp_path: Path) -> None:
+    """2000 parts x 1 pool row, target 100 -> exactly 100 rows (per-part sample(fraction=...) truncated to 0)."""
+    parts = [_write_part(tmp_path / f"p{i}.parquet", 1, 3, f"p{i}") for i in range(2000)]
+    got = _sample_pool_from_parts(parts, _indel_pred(), [1] * 2000, 100, SEED, seed_offset=0)
+    assert got.height == 100
+    assert got.select("part").n_unique() == 100
+    again = _sample_pool_from_parts(parts, _indel_pred(), [1] * 2000, 100, SEED, seed_offset=0)
+    assert again.equals(got)  # deterministic for a given seed
+
+
+def test_stratified_over_many_tiny_parts_hits_targets(tmp_path: Path) -> None:
+    parts = [_write_part(tmp_path / f"p{i}.parquet", 2, 2, f"p{i}") for i in range(1000)]
+    out = tmp_path / "out.parquet"
+    _stratified_downsample_by_variant_type(parts, str(out), 200, SEED, 0.25)
+    result_df = pl.read_parquet(out)
+    assert result_df.height == 200
+    assert result_df.filter(_indel_pred()).height == 50
+    assert result_df.select("part", "POS").n_unique() == 200

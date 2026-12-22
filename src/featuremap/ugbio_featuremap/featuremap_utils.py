@@ -109,23 +109,45 @@ def nearest_bin_cell(cell: str, available) -> str | None:
     return None
 
 
+def is_indel_expr(columns: list[str] | set[str]) -> pl.Expr:
+    """Null-safe indel predicate: ``X_IC`` in {ins, del}, case-insensitive. False for every row without ``X_IC``.
+
+    The ONE class predicate shared by data prep (raw per-class counts, indel/SNV balance, duplex strata,
+    sampling weights) and :func:`cell_key_expr` (mirrored in pandas by srsnv_report.compute_variant_type_column),
+    so a row is never counted in one class and keyed / sampled in another.
+    """
+    if "X_IC" not in set(columns):
+        return pl.lit(value=False)
+    return pl.col("X_IC").cast(pl.Utf8).str.to_lowercase().is_in(["ins", "del"]).fill_null(value=False)
+
+
+def is_non_hmer_indel_expr(columns: list[str] | set[str]) -> pl.Expr:
+    """Non-hmer indel: an indel (:func:`is_indel_expr`) with ``X_INDEL_CLASS == non_hmer`` (case-insensitive)."""
+    if "X_INDEL_CLASS" not in set(columns):
+        return pl.lit(value=False)
+    is_nh = pl.col("X_INDEL_CLASS").cast(pl.Utf8).str.to_lowercase() == "non_hmer"
+    return is_indel_expr(columns) & is_nh.fill_null(value=False)
+
+
+def is_hmer_indel_expr(columns: list[str] | set[str]) -> pl.Expr:
+    """hmer indel: any indel that is not non-hmer (a missing / null ``X_INDEL_CLASS`` counts as hmer)."""
+    return is_indel_expr(columns) & ~is_non_hmer_indel_expr(columns)
+
+
 def cell_key_expr(columns: list[str] | set[str], *, with_bins: bool = True) -> pl.Expr:
     """Polars expression giving each featuremap row its recalibration cell key.
 
-    Class predicate (mirrors srsnv_report.compute_variant_type_column): indel iff ``X_IC`` in {ins, del};
-    non-hmer iff ``X_INDEL_CLASS == non_hmer``; other indels are hmer (missing X_INDEL_CLASS -> hmer); else SNV.
+    Class predicate (:func:`is_indel_expr` / :func:`is_non_hmer_indel_expr`, mirrors
+    srsnv_report.compute_variant_type_column): indel iff ``X_IC`` in {ins, del}; non-hmer iff
+    ``X_INDEL_CLASS == non_hmer``; other indels are hmer (missing X_INDEL_CLASS -> hmer); else SNV.
+    Case-insensitive.
     With ``with_bins`` and an ``X_HMER_RUN`` column, hmer indels get ``hmer_indel|<bin>``.
     """
     columns = set(columns)
     if "X_IC" not in columns:
         return pl.lit(CELL_SNV)
-    is_indel = pl.col("X_IC").cast(pl.Utf8).str.to_lowercase().is_in(["ins", "del"]).fill_null(value=False)
-    if "X_INDEL_CLASS" in columns:
-        is_nh = is_indel & (pl.col("X_INDEL_CLASS").cast(pl.Utf8).str.to_lowercase() == "non_hmer").fill_null(
-            value=False
-        )
-    else:
-        is_nh = pl.lit(value=False)
+    is_indel = is_indel_expr(columns)
+    is_nh = is_non_hmer_indel_expr(columns)
     hmer = pl.lit(CELL_HMER_INDEL)
     if with_bins and "X_HMER_RUN" in columns:
         run = pl.col("X_HMER_RUN").cast(pl.Int64, strict=False).fill_null(0)
