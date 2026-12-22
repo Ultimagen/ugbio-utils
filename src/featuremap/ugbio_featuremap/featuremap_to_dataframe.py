@@ -944,19 +944,31 @@ def _add_duplex_group_column(frame: pl.DataFrame) -> pl.DataFrame:
 # multi-call (no consensus families -> every read is a singleton; no duplex oversample priority).
 COL_MATE = FeatureMapFields.MATE.value
 COL_RN = "RN"
+COL_CN = "cn"  # multi-call molecule id (split-read format: <prefix>/01 + <prefix>/02 share cn:Z:<prefix>)
 _MOL_KEY_COL = "_mol_key"
 
 
-def _multi_call_molecule_key_cols(columns: list[str] | set[str]) -> list[str]:
-    """Columns keying one multi-call candidate molecule: locus + read name + variant descriptors (present ones)."""
+def multi_call_molecule_id_col(columns: list[str] | set[str]) -> str | None:
+    """Molecule id column of a multi-call featuremap: ``cn`` (split-read format, the two calls have different read
+    names) when present, else ``RN`` (legacy mate-pair format), else None."""
     columns = set(columns)
-    return [c for c in (COL_CHROM, COL_POS, COL_RN, "REF", "ALT", COL_X_IC, "X_IL", "X_INDEL_SEQ") if c in columns]
+    for c in (COL_CN, COL_RN):
+        if c in columns:
+            return c
+    return None
+
+
+def _multi_call_molecule_key_cols(columns: list[str] | set[str]) -> list[str]:
+    """Columns keying one multi-call candidate molecule: locus + molecule id (cn, else RN) + variant descriptors."""
+    columns = set(columns)
+    mol = multi_call_molecule_id_col(columns)
+    return [c for c in (COL_CHROM, COL_POS, mol, "REF", "ALT", COL_X_IC, "X_IL", "X_INDEL_SEQ") if c and c in columns]
 
 
 def _is_multi_call_schema(columns: list[str] | set[str]) -> bool:
-    """True for a multi-call featuremap (MATE + RN present), whose downsample must group the two calls."""
+    """True for a multi-call featuremap (MATE + a molecule id column), whose downsample must group the two calls."""
     columns = set(columns)
-    return COL_MATE in columns and COL_RN in columns
+    return COL_MATE in columns and multi_call_molecule_id_col(columns) is not None
 
 
 def _with_molecule_key(frame: pl.DataFrame | pl.LazyFrame, key_cols: list[str]) -> pl.DataFrame | pl.LazyFrame:

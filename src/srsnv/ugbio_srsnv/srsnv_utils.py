@@ -117,12 +117,13 @@ PE_DUPLEX_GROUP_SE = "duplex SE"  # duplex (dx==1), 2 reads cross the variant (o
 PE_DUPLEX_GROUP_PE = "duplex PE"  # duplex (dx==1), 4 reads cross the variant (both PE ends)
 PE_DUPLEX_GROUPS = [PE_DUPLEX_GROUP_SIMPLEX_SE, PE_DUPLEX_GROUP_SIMPLEX_PE, PE_DUPLEX_GROUP_SE, PE_DUPLEX_GROUP_PE]
 
-# Multi-call (ppmSeq+ dual flow): every molecule is called twice, R1 in flow order 1 and R2 in flow order 2, stored as
-# a mate pair with the same qname and strand. snvfind --emit-mate tags each read row with MATE (0 unpaired, 1 R1,
-# 2 R2). A candidate molecule = rows sharing CHROM/POS/RN/variant; it is "concordant" when both calls show the alt
+# Multi-call (ppmSeq+ dual flow): every molecule is called twice, call 1 in flow order 1 and call 2 in flow order 2,
+# stored as two records <prefix>/01 and <prefix>/02 (same strand) sharing cn:Z:<prefix>, each with fo:Z:<cycle>.
+# snvfind --emit-mate tags each read row with MATE (the flow-order call: 1, 2; 0 unknown). A candidate molecule =
+# rows sharing CHROM/POS/cn (RN for legacy mate-pair CRAMs)/variant; it is "concordant" when both calls show the alt
 # (DNN per-image stat cs_n_supporting >= 2; fallback when absent: both the MATE 1 and MATE 2 rows are in the df),
 # else "non-concordant" (the other call shows REF or does not cover the site). Split = concordance x mixed-start,
-# counted per molecule (one representative row per molecule -- the R1 row when present -- carries the group; the
+# counted per molecule (one representative row per molecule -- the call-1 row when present -- carries the group; the
 # other call's row is in no group).
 MATE = "MATE"
 MATE_R1 = 1
@@ -145,7 +146,8 @@ MULTI_CALL_GROUPS = [
     MULTI_CALL_GROUP_CONC_MIXED,
 ]
 # Variant descriptors (besides locus + read name) that key one multi-call molecule; only present ones are used.
-_MULTI_CALL_MOLECULE_KEY = ("CHROM", "POS", "RN", "REF", "ALT", "X_IC", "X_IL", "X_INDEL_SEQ")
+# "MOL" = molecule id column: cn (split-read multi-call format) when present, else RN
+_MULTI_CALL_MOLECULE_KEY = ("CHROM", "POS", "MOL", "REF", "ALT", "X_IC", "X_IL", "X_INDEL_SEQ")
 
 # Mixed groups (2), reproducing the historical binary ppmSeq labels/order.
 MIXED_GROUP_NON = "Non-mixed"
@@ -263,19 +265,22 @@ def _assign_pe_duplex_group(data_df: pd.DataFrame) -> None:
 def add_multi_call_columns_to_featuremap_df(data_df: pd.DataFrame) -> pd.DataFrame:
     """Add the multi-call grouping columns (concordance, molecule representative, ``multi_call_group``).
 
-    A molecule is keyed by (CHROM, POS, RN, variant descriptors present among REF/ALT/X_IC/X_IL/X_INDEL_SEQ).
+    A molecule is keyed by (CHROM, POS, molecule id, variant descriptors present among REF/ALT/X_IC/X_IL/X_INDEL_SEQ);
+    the molecule id is ``cn`` (split-read format: the two calls have their own read names) when present, else ``RN``.
     It is *concordant* iff the alt was seen in both calls: the DNN per-image stat ``cs_n_supporting >= 2`` (calls
     carrying the alt at the site; the training featuremap is downsampled, so the sibling call's row is almost never
     present). Fallback when ``cs_n_supporting`` is absent: the molecule has both an R1 (``MATE == 1``) and an R2
     (``MATE == 2``) row. One representative row per molecule (the R1 row when present, else its first row)
     gets the ``multi_call_group`` label (concordance x ``is_mixed_start``); the other call's row gets NaN, so the
     report's per-group metrics count molecules, not reads. Requires ``is_mixed_start`` (False when absent).
-    Rows without ``RN`` are their own molecule.
+    Rows without ``cn``/``RN`` are their own molecule.
     """
     logger.info("Adding multi-call (MATE) columns to featuremap")
     mate = pd.to_numeric(data_df[MATE], errors="coerce").fillna(0).astype(int)
-    key_cols = [c for c in _MULTI_CALL_MOLECULE_KEY if c in data_df.columns]
-    if "RN" in data_df.columns:
+    mol_col = "cn" if "cn" in data_df.columns else ("RN" if "RN" in data_df.columns else None)
+    key_cols = [mol_col if c == "MOL" else c for c in _MULTI_CALL_MOLECULE_KEY]
+    key_cols = [c for c in key_cols if c is not None and c in data_df.columns]
+    if mol_col is not None:
         key_frame = data_df[key_cols].astype(str)
         mol_id = pd.Series(pd.util.hash_pandas_object(key_frame, index=False).to_numpy(), index=data_df.index)
     else:

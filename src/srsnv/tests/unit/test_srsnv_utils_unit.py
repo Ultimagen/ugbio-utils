@@ -1638,3 +1638,18 @@ class TestMultiCallColumns:
         assert out["RN"].tolist() == ["a", "b", "c", "c", "d"]
         no_rep = pd.DataFrame({"x": [1, 2]})
         assert dedupe_multi_call_molecules(no_rep) is no_rep
+
+    def test_split_format_keyed_by_cn(self):
+        """Split-read format: the two calls have their own read names (<cn>/01, <cn>/02); cn is the molecule id."""
+        from ugbio_srsnv.srsnv_utils import (  # noqa: PLC0415
+            IS_MOLECULE_REPRESENTATIVE,
+            IS_MULTI_CALL_CONCORDANT,
+            add_multi_call_columns_to_featuremap_df,
+        )
+
+        frame = self._df()
+        frame["cn"] = frame["RN"]
+        frame["RN"] = frame["RN"] + "/0" + frame["MATE"].astype(str)
+        out = add_multi_call_columns_to_featuremap_df(frame)
+        assert out[IS_MULTI_CALL_CONCORDANT].tolist() == [True, True, False, False, False, False]
+        assert out[IS_MOLECULE_REPRESENTATIVE].tolist() == [False, True, True, True, True, True]

@@ -85,7 +85,9 @@ def test_no_mate_vcf_has_no_mate_column(tmp_path: Path):
 # ──────────────────────────── downsampling ────────────────────────────
 
 
-def _multi_call_parts(tmp_path: Path, n_parts: int = 3, n_mol: int = 400, *, with_mate: bool = True) -> list[str]:
+def _multi_call_parts(
+    tmp_path: Path, n_parts: int = 3, n_mol: int = 400, *, with_mate: bool = True, split: bool = False
+) -> list[str]:
     """Part-files of multi-call rows: ~half the molecules concordant (MATE 1 + 2 rows), the rest single-call.
     Every 5th molecule is an indel. Molecules never span parts (each part = its own POS range)."""
     tmp_path.mkdir(parents=True, exist_ok=True)
@@ -110,6 +112,9 @@ def _multi_call_parts(tmp_path: Path, n_parts: int = 3, n_mol: int = 400, *, wit
                 row = dict(base)
                 if with_mate:
                     row["MATE"] = mate
+                if split:  # split-read format: <prefix>/0<call> records sharing cn:Z:<prefix>
+                    row["cn"] = base["RN"]
+                    row["RN"] = f"{base['RN']}/0{mate}"
                 rows.append(row)
         f = tmp_path / f"part{p}{'' if with_mate else '_nomate'}.parquet"
         pl.DataFrame(rows).write_parquet(f)
@@ -139,6 +144,20 @@ def test_multi_call_downsample_keeps_mates_together(tmp_path: Path):
     assert (sizes == 2).any() and (sizes == 1).any()  # noqa: PLR2004
     assert SAMPLE_WEIGHT_COL in res.columns
     assert "_mol_key" not in res.columns
+
+
+def test_multi_call_split_format_keyed_by_cn(tmp_path: Path):
+    files = _multi_call_parts(tmp_path, split=True)
+    full = pl.concat([pl.read_parquet(f) for f in files])
+    key = _multi_call_molecule_key_cols(full.columns)
+    assert "cn" in key and "RN" not in key
+    assert _is_multi_call_schema(full.columns)
+    out = tmp_path / "out.parquet"
+    _merge_parquet_files_lazy(files, str(out), downsample_reads=500, downsample_seed=7)
+    res = pl.read_parquet(out)
+    _assert_molecules_whole(full, res)
+    sizes = res.group_by("cn").len()["len"]
+    assert (sizes == 2).any() and (sizes == 1).any()  # noqa: PLR2004 - both calls of a molecule kept together
 
 
 def test_multi_call_downsample_seed_reproducible(tmp_path: Path):
