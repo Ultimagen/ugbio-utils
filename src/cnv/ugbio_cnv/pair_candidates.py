@@ -35,7 +35,7 @@ from multiprocessing import Pool
 
 import numpy as np
 import pandas as pd
-from ugbio_cnv.analyze_cnv_breakpoint_reads import MIN_PAIR_SPAN, pair_svtype
+from ugbio_cnv.analyze_cnv_breakpoint_reads import MIN_PAIR_SPAN, MIN_RF_GAP, pair_svtype
 from ugbio_cnv.breakpoint_refinement import alignment_piece
 from ugbio_cnv.cnv_candidate_utils import (
     PAIR_FIELDS,
@@ -54,7 +54,7 @@ from ugbio_core.logger import logger
 class PairParams:
     min_mapq: int = 20
     min_span: int = MIN_PAIR_SPAN  # FR pairs (deletions): TLEN floor
-    min_rf_gap: int = 50  # RF pairs (duplications): mate start - read start; overlapping short fragments are below it
+    min_rf_gap: int = MIN_RF_GAP  # RF pairs (duplications): mate start - read start; overlapping fragments are below
     min_del_gap: int = 300  # shortest deletion candidate (the gap); 500 bp is required after refinement
     cluster_tol: int = 600  # pairs in one cluster: left ends and mate starts within +-cluster_tol
     min_pairs: int = 3
