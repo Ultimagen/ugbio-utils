@@ -15,6 +15,7 @@ def print_and_execute(
     *,
     shell: bool = True,
     log_level: int = logging.INFO,
+    pipefail: bool = False,
 ):
     """
     Print and execute command through simple_pipeline or subprocess
@@ -33,6 +34,10 @@ def print_and_execute(
         whether to use shell for subprocess execution, default True, only relevant if simple_pipeline is None
     log_level: int, optional
         logging level for the command message, default logging.INFO
+    pipefail: bool, optional
+        run the command with ``bash -o pipefail`` so that a failure anywhere in a pipeline raises,
+        instead of only the exit code of the last command being checked (/bin/sh default).
+        Only relevant if simple_pipeline is None and shell is True. Default False.
 
     raises:
     - subprocess.CalledProcessError: if the command fails
@@ -40,6 +45,9 @@ def print_and_execute(
     if simple_pipeline is None:
         logger.log(log_level, command)
         cmd = command if shell else [x.strip() for x in command.strip().split(" ") if x]
+        if shell and pipefail:
+            cmd = ["bash", "-o", "pipefail", "-c", command]
+            shell = False
         if output_file is not None:
             with open(output_file, "w", encoding="utf-8") as f:
                 subprocess.check_call(cmd, stdout=f, shell=shell)
