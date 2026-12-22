@@ -22,10 +22,10 @@ RUN apt update && apt install --no-install-recommends -y \
     && rm -rf /var/lib/apt/lists/*
 
 
-# Clone T1K (using v1.0.9, closest available release to validation version)
-RUN git clone https://github.com/mourisl/T1K.git /T1K \
+# T1K v1.0.9 plus the bam-extractor single-pass extraction (repeatable -f/-o, --mateBuffer), Ultimagen/T1K PR #1
+RUN git clone https://github.com/Ultimagen/T1K.git /T1K \
     && cd /T1K \
-    && git checkout v1.0.9
+    && git checkout 4f3e50c8d6f8982025c2b61e6c384ec8a673d528
 
 # Build T1K with CRAM support
 # htslib=1 tells T1K to build bundled htslib-1.15.1 (includes CRAM support)
