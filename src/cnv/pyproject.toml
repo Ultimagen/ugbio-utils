@@ -38,6 +38,8 @@ split_read_cnv_candidates = "ugbio_cnv.split_read_candidates:main"
 pair_cnv_candidates = "ugbio_cnv.pair_candidates:main"
 filter_nested_cnv_candidates = "ugbio_cnv.collapse_cnv_calls:main_nested"
 cnmops_cnv_candidates = "ugbio_cnv.cnmops_candidates:main"
+call_cohort_cnvs = "ugbio_cnv.cohort_cnv_caller:main"
+build_cohort_counts = "ugbio_cnv.cohort_builder:main"
 refine_cnv_breakpoints = "ugbio_cnv.breakpoint_refinement:main"
 collapse_cnv_calls = "ugbio_cnv.collapse_cnv_calls:main"
 
