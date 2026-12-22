@@ -319,9 +319,10 @@ class Linker:
             self.filters[rec.id] = f
 
     def imprecise_filter(self) -> None:
-        """The imprecise filter: IMPRECISE calls, and calls without reads rematched across the break."""
+        """The imprecise filter: calls flagged IMPRECISE, and calls whose assemblies have no read that crosses the
+        break (ASSR for a breakpoint, BASSR for a single breakend: split, soft-clipped or indel reads in the
+        assemblies). Without such reads the exact position of the break is not known."""
         for rec in self.records:
-            # precise: reads were rematched across the break
             precise = (rec.info["ASSR"] if _mate(rec) is not None else rec.info["BASSR"]) > 0
             if "IMPRECISE" in rec.info or not precise:
                 self._add_filter(rec.id, "imprecise")
