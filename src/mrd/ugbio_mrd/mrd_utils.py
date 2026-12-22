@@ -24,6 +24,7 @@ from ugbio_core.vcfbed.variant_annotation import (
 )
 
 LABEL_COL = "label"
+VCF_RECORD_INDEX = "vcf_record_index"
 
 default_featuremap_info_fields = {
     "X_CIGAR": str,
@@ -396,6 +397,7 @@ def read_signature(  # noqa: C901, PLR0912, PLR0913, PLR0915 #TODO: refactor
                         ]
                         + [_validate_info(rec.info.get(c, "False")) for c in genomic_region_annotations]
                         + [(rec.info[c][0] if isinstance(rec.info[c], tuple) else rec.info[c]) for c in x_columns]
+                        + [j]
                     )
                 )
         logger.debug(f"Done reading vcf file {signature_vcf_files}Converting to dataframe")
@@ -416,7 +418,9 @@ def read_signature(  # noqa: C901, PLR0912, PLR0913, PLR0915 #TODO: refactor
                     "sor",
                 ]
                 + genomic_region_annotations
-                + [x_columns_name_dict[c] for c in x_columns],
+                + [x_columns_name_dict[c] for c in x_columns]
+                # 0-based record order in the source VCF, to map filtered rows back to the original records
+                + [VCF_RECORD_INDEX],
             )
             .reset_index(drop=True)
             .astype({"chrom": str, "pos": int})
@@ -1352,8 +1356,10 @@ def write_filtered_signature_vcf(
     Write the records of a signature VCF that are present in ``df_signature_records`` to a bgzipped, indexed VCF.
 
     The original header and records are preserved, so the output is the input signature restricted
-    to the records that passed the in-memory MRD signature filters. Records are matched on
-    (chrom, pos, ref, alt) so that a filtered-out record sharing a position with a retained one is not restored.
+    to the records that passed the in-memory MRD signature filters. Records are selected by their
+    ``vcf_record_index`` (record order in the source VCF, set by ``read_signature``), so a filtered-out
+    record is never restored, even when it shares (chrom, pos, ref, alt) with a retained one.
+    Output records are sorted by contig (header order) and position so the VCF can be tabix-indexed.
 
     Parameters
     ----------
@@ -1361,8 +1367,8 @@ def write_filtered_signature_vcf(
         Signature VCF that was given to the MRD analysis. If it was an uncompressed ``.vcf`` that
         ``read_signature`` compressed (and removed) while indexing, the ``.vcf.gz`` is used instead.
     df_signature_records : pd.DataFrame
-        Retained signature records, indexed by (chrom, pos) with ``ref`` and ``alt`` columns, as produced
-        by ``read_signature`` (pos is 1-based, alt is the first ALT allele).
+        Retained records of this signature, as produced by ``read_signature``; must contain a
+        ``vcf_record_index`` column.
     output_vcf : str
         Output path, should end with ``.vcf.gz``; a tabix index is created next to it.
     filters_description : str, optional
@@ -1373,28 +1379,26 @@ def write_filtered_signature_vcf(
     int
         Number of records written.
     """
+    if VCF_RECORD_INDEX not in df_signature_records.columns:
+        raise ValueError(f"df_signature_records has no '{VCF_RECORD_INDEX}' column (expected from read_signature)")
     if not os.path.isfile(input_vcf) and os.path.isfile(input_vcf + ".gz"):
         input_vcf = input_vcf + ".gz"
-    df_keys = df_signature_records.reset_index()
-    keep = set(
-        zip(
-            df_keys["chrom"].astype(str),
-            df_keys["pos"].astype(int),
-            df_keys["ref"].astype(str),
-            df_keys["alt"].astype(str),
-            strict=True,
-        )
-    )
+    keep = set(df_signature_records[VCF_RECORD_INDEX].astype(int))
     with pysam.VariantFile(input_vcf) as vcf_in:
+        records = [rec for j, rec in enumerate(vcf_in) if j in keep]
+        # Copy the header after reading, so contigs that htslib added for records missing from the header are kept
         header = vcf_in.header.copy()
-        if filters_description:
-            header.add_meta("ugbio_mrd_signature_filters", filters_description)
-        records = [rec for rec in vcf_in if rec.alts and (rec.chrom, rec.pos, rec.ref, rec.alts[0]) in keep]
-        # The input may be unsorted (read_signature tolerates that); sort so the output can be tabix-indexed
-        records.sort(key=lambda rec: (rec.rid, rec.pos))
-        with pysam.VariantFile(output_vcf, "wz", header=header) as vcf_out:
-            for rec in records:
-                vcf_out.write(rec)
+    if filters_description:
+        header.add_meta("ugbio_mrd_signature_filters", filters_description)
+    # Sort by contig name (header order, then first appearance for contigs absent from the header) and
+    # position. rec.rid is not used because it is unreliable for contigs that are missing from the header.
+    contig_order = {contig: i for i, contig in enumerate(header.contigs)}
+    for rec in records:
+        contig_order.setdefault(rec.chrom, len(contig_order))
+    records.sort(key=lambda rec: (contig_order[rec.chrom], rec.pos))
+    with pysam.VariantFile(output_vcf, "wz", header=header) as vcf_out:
+        for rec in records:
+            vcf_out.write(rec)
     pysam.tabix_index(output_vcf, preset="vcf", force=True)
     return len(records)
 

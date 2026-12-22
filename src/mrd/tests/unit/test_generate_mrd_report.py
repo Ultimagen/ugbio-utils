@@ -571,7 +571,7 @@ def test_read_funnel_excludes_control_only_loci(_funnel_frames_control_only_locu
 
 
 def test_write_final_matched_signature_failure_is_not_fatal(output_path):
-    """The final signature VCF is an optional output: a failure is logged and does not raise."""
+    """The final signature VCF is optional: a failure is logged, does not raise, and leaves no stale output."""
     inputs = MrdReportInputs(
         intersected_featuremaps_parquet=[],
         matched_signature_vcf=str(output_path / "missing.vcf.gz"),
@@ -583,8 +583,14 @@ def test_write_final_matched_signature_failure_is_not_fatal(output_path):
         featuremap_file=None,
         srsnv_metadata_json=None,
     )
-    df_final = pd.DataFrame({"chrom": ["chr1"], "pos": [1], "ref": ["A"], "alt": ["C"]}).set_index(["chrom", "pos"])
+    df_final = pd.DataFrame({"chrom": ["chr1"], "pos": [1], "vcf_record_index": [0]}).set_index(["chrom", "pos"])
+    # Output left over from a previous run must not survive a failed write
+    stale_vcf = output_path / "missing.matched_signature.final.vcf.gz"
+    stale_vcf.write_text("stale")
+    Path(f"{stale_vcf}.tbi").write_text("stale")
 
     result = generate_mrd_report_module._write_final_matched_signature(inputs, df_final, filters=())
 
     assert result is None
+    assert not stale_vcf.exists()
+    assert not Path(f"{stale_vcf}.tbi").exists()

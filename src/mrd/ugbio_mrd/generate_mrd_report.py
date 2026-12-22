@@ -194,11 +194,15 @@ def _write_final_matched_signature(
     Write the matched signature restricted to the records used for detection.
 
     This is an optional output: any failure is logged as a warning and None is returned,
-    so that it never aborts the MRD report.
+    so that it never aborts the MRD report. Any output from a previous run, or partial output
+    from a failed write, is removed so that a stale VCF is never mistaken for this run's signature.
     """
     final_matched_vcf = Path(mrd_report_inputs.output_dir) / (
         mrd_report_inputs.output_basename + MATCHED_FINAL_SIGNATURE_VCF
     )
+    output_files = (final_matched_vcf, Path(f"{final_matched_vcf}.tbi"))
+    for f in output_files:
+        f.unlink(missing_ok=True)
     try:
         n_final = mrd.write_filtered_signature_vcf(
             mrd_report_inputs.matched_signature_vcf,
@@ -208,6 +212,8 @@ def _write_final_matched_signature(
         )
     except Exception as e:  # noqa: BLE001
         logger.warning(f"Could not write final matched signature VCF {final_matched_vcf}: {e}")
+        for f in output_files:
+            f.unlink(missing_ok=True)
         return None
     logger.info(f"Final matched signature ({n_final} records) saved to {final_matched_vcf}")
     return final_matched_vcf

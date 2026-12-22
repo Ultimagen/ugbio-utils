@@ -73,7 +73,7 @@ The minimum-reads guard (`k ≥ 2`) prevents single-read loci from being removed
 
 ### Final Matched Signature VCF
 
-When a matched signature is given, `generate_report` writes `<basename>.matched_signature.final.vcf.gz` (+ `.tbi`): the input matched signature VCF restricted to the loci actually used for detection, i.e. after the `--signature-filter-query` (`norm_coverage`) filter and the noisy-loci and multi-read locus exclusions.  Its record count equals `signature_size` in `<basename>.detection_result.json`, and the applied filters are recorded in the `##ugbio_mrd_signature_filters` header line.  Note that `<basename>.signatures.parquet` holds all input signature loci, before these filters.
+When a matched signature is given, `generate_report` writes `<basename>.matched_signature.final.vcf.gz` (+ `.tbi`): the input matched signature VCF restricted to the loci actually used for detection, i.e. after the `--signature-filter-query` (`norm_coverage`) filter and the noisy-loci and multi-read locus exclusions.  Its record count equals `signature_size` in `<basename>.detection_result.json`, and the applied filters are recorded in the `##ugbio_mrd_signature_filters` header line.  Records are selected by their `vcf_record_index` column (record order in the source VCF, also stored in `<basename>.signatures.parquet`) and sorted by contig and position.  This output is optional: if it cannot be written, a warning is logged and the report is still produced.  Note that `<basename>.signatures.parquet` holds all input signature loci, before these filters.
 
 ## QC Checks
 
