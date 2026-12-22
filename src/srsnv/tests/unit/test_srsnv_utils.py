@@ -10,7 +10,21 @@ from ugbio_ppmseq.ppmSeq_utils import (
     STRAND_RATIO_UPPER_THRESH,
     PpmseqCategories,
 )
-from ugbio_srsnv.srsnv_utils import AE, AS, ET, ET_FILLNA, ST, ST_FILLNA, TE, TS, HandlePPMSeqTagsInFeatureMapDataFrame
+from ugbio_srsnv.srsnv_utils import (
+    AE,
+    AS,
+    ET,
+    ET_FILLNA,
+    IS_MIXED,
+    IS_MIXED_END,
+    IS_MIXED_START,
+    ST,
+    ST_FILLNA,
+    TE,
+    TS,
+    HandlePPMSeqTagsInFeatureMapDataFrame,
+    add_is_mixed_to_featuremap_df,
+)
 
 
 class TestHandlePPMSeqTagsInFeatureMapDataFrame:
@@ -491,6 +505,37 @@ class TestHandlePPMSeqTagsInFeatureMapDataFrame:
         # The fillna columns should not be created since start_tag_col and end_tag_col are None
         assert ST_FILLNA not in handler.featuremap_df.columns
         assert ET_FILLNA not in handler.featuremap_df.columns
+
+    def test_start_tag_only(self):
+        """Start-only ppmSeq libraries have no end tag; the start tag must still define mixed reads."""
+        test_data = pd.DataFrame({ST: pd.Categorical(["MIXED", "PLUS", None, "MINUS", "MIXED"]), "tm": ["A"] * 5})
+
+        result = add_is_mixed_to_featuremap_df(test_data, categorical_features_names=[ST, "tm"])
+
+        assert result[IS_MIXED_START].tolist() == [True, False, False, False, True]
+        assert not result[IS_MIXED_END].any()
+        assert not result[IS_MIXED].any()
+        assert result[ST_FILLNA].tolist() == ["MIXED", "PLUS", "UNDETERMINED", "MINUS", "MIXED"]
+        assert ET not in result.columns
+        assert ET_FILLNA not in result.columns
+
+    @pytest.mark.parametrize(
+        "tags,expected_start,expected_end",
+        [
+            ({ST: ["MIXED", "PLUS"], ET: ["MIXED", "MIXED"]}, [True, False], [True, True]),
+            # An existing st without et does not take precedence over the v5 tags
+            ({ST: ["PLUS", "PLUS"], AS: [2, 4], TS: [2, 0], AE: [0, 2], TE: [4, 2]}, [True, False], [False, True]),
+            ({"other": [1, 2]}, [False, False], [False, False]),
+        ],
+        ids=["start_and_end", "v5", "no_tags"],
+    )
+    def test_is_mixed_other_tag_layouts(self, tags, expected_start, expected_end):
+        """Layouts other than start-only keep their existing behavior."""
+        result = add_is_mixed_to_featuremap_df(pd.DataFrame(tags))
+
+        assert result[IS_MIXED_START].tolist() == expected_start
+        assert result[IS_MIXED_END].tolist() == expected_end
+        assert result[IS_MIXED].tolist() == [s and e for s, e in zip(expected_start, expected_end, strict=True)]
 
 
 class TestGetFilterRatio:
