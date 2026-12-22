@@ -862,7 +862,8 @@ def run(args: argparse.Namespace) -> None:  # noqa: PLR0915
         scan.close()
 
     annotations.sort(key=lambda a: (a.bs.local.tid, a.bs.local.nominal, a.call.order))
-    with pysam.VariantFile(args.output_vcf, "w", header=header) as out:
+    mode = "wz" if args.output_vcf.endswith(".gz") else "w"
+    with pysam.VariantFile(args.output_vcf, mode, header=header) as out:
         for ann in annotations:
             write_record(out, names, ref, ann)
     logger.info("wrote %d records to %s", len(annotations), args.output_vcf)
@@ -876,7 +877,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         "--input", required=True, action="append", help="Sample CRAM/BAM (VCF column = its read group SM). Repeatable"
     )
     p.add_argument("--reference", required=True, help="Reference FASTA (indexed)")
-    p.add_argument("--output_vcf", required=True)
+    p.add_argument("--output_vcf", required=True, help="Output VCF (.vcf.gz: bgzip-compressed, with a .tbi index)")
     p.add_argument("--blacklist", help="BED of regions to ignore evidence from")
     p.add_argument("--processes", type=int, default=1, help="annotate genome chunks in this many processes")
     return p.parse_args(argv)
@@ -975,6 +976,8 @@ def main(argv: list[str] | None = None) -> None:
         run_parallel(args)
     else:
         run(args)
+    if args.output_vcf.endswith(".gz"):
+        pysam.tabix_index(args.output_vcf, preset="vcf", force=True)
 
 
 if __name__ == "__main__":

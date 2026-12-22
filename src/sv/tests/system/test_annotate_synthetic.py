@@ -248,8 +248,8 @@ def test_annotate_synthetic_deletion(synthetic, processes):
 
 
 def _records(path):
-    with open(path) as fh:
-        return [line for line in fh if not line.startswith("#")]
+    with pysam.BGZFile(str(path)) if str(path).endswith(".gz") else open(path, "rb") as fh:
+        return [line.decode().rstrip("\n") for line in fh if not line.startswith(b"#")]
 
 
 def test_processes_give_the_single_process_records(tmp_path):
@@ -262,6 +262,19 @@ def test_processes_give_the_single_process_records(tmp_path):
     assert len(records) == 10
     assert [r.split("\t")[2] for r in records] == [f"ev{k}{side}" for k in range(5) for side in "oh"]
     assert _records(three) == records
+
+
+@pytest.mark.parametrize("processes", ["1", "3"])
+def test_vcf_gz_output_is_compressed_and_indexed(tmp_path, processes):
+    """A .vcf.gz output is bgzip-compressed with a .tbi index, with the records of a plain VCF output."""
+    s = make_synthetic(tmp_path, n_events=5)
+    plain, gz = tmp_path / "plain.vcf", tmp_path / "out.vcf.gz"
+    annotate.main(_argv(s, "--input", str(s["reads"]), "--output_vcf", str(plain)))
+    annotate.main(_argv(s, "--input", str(s["reads"]), "--processes", processes, "--output_vcf", str(gz)))
+    assert (tmp_path / "out.vcf.gz.tbi").exists()
+    with pysam.VariantFile(str(gz)) as vcf:
+        assert len(list(vcf.fetch("chr1"))) == 10
+    assert _records(gz) == _records(plain)
 
 
 def test_paired_end_reference_pairs(tmp_path):

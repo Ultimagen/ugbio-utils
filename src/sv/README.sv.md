@@ -52,13 +52,14 @@ sv_annotate \
     --reference Homo_sapiens_assembly38.fasta \
     --blacklist blacklist.bed \
     --processes 8 \
-    --output_vcf sample.ann.vcf
+    --output_vcf sample.ann.vcf.gz
 ```
 
 - `--input` is repeatable. Each input goes to the candidate VCF sample column named by its read group sample (SM); inputs of one sample share the column.
 - The BAM/CRAM files must be aligned to `--reference` (same contigs in the same order).
 - `--processes N` splits the genome into chunks and annotates them in parallel. A chunk owns the events whose lowest
   breakend starts inside it, so the output is identical to a single-process run.
+- A `.vcf.gz` output is bgzip-compressed and gets a `.tbi` index.
 
 `sv_check_read_quality` computes PCT_CHIMERAS as Picard `CollectAlignmentSummaryMetrics` (duplicates are not counted).
 `--processes N` splits the genome into chunks and counts each read once. With `--max_chimeric_rate` it exits with
