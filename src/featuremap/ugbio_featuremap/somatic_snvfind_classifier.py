@@ -164,32 +164,36 @@ def _check_tr_annotation(gz_tsv: Path, input_vcf: Path) -> None:
     n_query_loci = int(count_file.read_text().strip())
     if n_query_loci == 0:
         return
-    try:
-        # columns: chrom, pos, TR_START, ... ; bedtools reports a missing hit as TR_START == -1
-        # (TR_DISTANCE == -1 is also a valid distance to a repeat ending right before the locus)
-        tr = pl.read_csv(
-            gz_tsv,
-            separator="\t",
-            has_header=False,
-            columns=[0, 1, 2],
-            new_columns=["chrom", "pos", "tr_start"],
-            infer_schema_length=0,
-        ).with_columns(pl.col("tr_start").cast(pl.Int64))
-    except pl.exceptions.NoDataError:
-        tr = pl.DataFrame(schema={"chrom": pl.Utf8, "pos": pl.Utf8, "tr_start": pl.Int64})
-    n_annotated = tr.select(pl.struct("chrom", "pos").n_unique()).item() if len(tr) else 0
+    # columns: chrom, pos, TR_START, ... (sorted by chrom, pos). bedtools reports a missing hit as TR_START == -1;
+    # TR_DISTANCE == -1 is also a valid distance to a repeat ending right before the locus.
+    # Output: "loci <n unique chrom:pos>" and one "chrom <name> <n records> <n not found>" line per chromosome.
+    stats_file = gz_tsv.parent / "tr_annotation.stats"
+    print_and_execute(
+        f'gzip -cd {gz_tsv} | awk \'BEGIN{{FS="\\t"}} '
+        f"{{k=$1 SUBSEP $2; if (k != prev) {{u++; prev=k}} n[$1]++; if ($3 == -1) nf[$1]++}} "
+        f'END{{print "loci", u+0; for (c in n) print "chrom", c, n[c], nf[c]+0}}\'',
+        output_file=str(stats_file),
+        log_level=logging.DEBUG,
+        pipefail=True,
+    )
+    n_annotated = 0
+    bad = []
+    for line in stats_file.read_text().splitlines():
+        fields = line.split()
+        if fields[0] == "loci":
+            n_annotated = int(fields[1])
+        else:
+            chrom, n, not_found = fields[1], int(fields[2]), int(fields[3])
+            if n >= MIN_RECORDS_FOR_TR_CHECK and not_found / n > MAX_TR_NOT_FOUND_FRACTION:
+                bad.append(f"{chrom} ({not_found / n:.1%} of {n})")
     if n_annotated < n_query_loci:
         raise RuntimeError(
             f"Tandem repeat annotation incomplete: {n_annotated} of {n_query_loci} loci annotated ({gz_tsv})"
         )
-    per_chrom = tr.group_by("chrom").agg(n=pl.len(), not_found=(pl.col("tr_start") == -1).mean())
-    bad = per_chrom.filter(
-        (pl.col("n") >= MIN_RECORDS_FOR_TR_CHECK) & (pl.col("not_found") > MAX_TR_NOT_FOUND_FRACTION)
-    )
-    if len(bad):
+    if bad:
         raise RuntimeError(
             "Tandem repeat annotation found no repeat for most records on: "
-            + ", ".join(f"{r['chrom']} ({r['not_found']:.1%} of {r['n']})" for r in bad.iter_rows(named=True))
+            + ", ".join(sorted(bad))
             + ". Check that the tandem repeats BED and the genome index share contigs and order."
         )
 
