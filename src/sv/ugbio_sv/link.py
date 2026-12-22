@@ -189,6 +189,7 @@ def _links_of_size(links: list[Link], size: int) -> list[Link]:
 
 
 def _mate(rec: pysam.VariantRecord) -> str | None:
+    """The mate ID of a breakpoint, None for a single breakend."""
     return info_first(rec, "MATEID")
 
 
