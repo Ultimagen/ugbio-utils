@@ -4,7 +4,7 @@ import tempfile
 
 import pysam
 import pytest
-from ugbio_sv.breakpoints import BND_ALT, breakpoint_ranges
+from ugbio_sv.breakpoints import BND_ALT, single_breakends
 from ugbio_sv.calls import Call, CallIndex, parse_breakend
 from ugbio_sv.geometry import BWD, FWD, Breakend, Breakpoint
 
@@ -57,7 +57,7 @@ def _records(*lines: str) -> list[pysam.VariantRecord]:
     [
         (["chr2 100 a A A[chr1:200[ 50 . MATEID=b"], "a: contig 'chr2' of the candidate VCF is not in the reference"),
         (["chr1 100 a A A[chr2:200[ 50 . MATEID=b"], "a: contig 'chr2' of the candidate VCF is not in the reference"),
-        (["chr1 100 a A A. 50 . .", "chr1 300 a A A. 50 . ."], "breakpoint_ranges needs unique record IDs"),
+        (["chr1 100 a A A. 50 . .", "chr1 300 a A A. 50 . ."], "breakend records need unique IDs"),
     ],
 )
 def test_input_errors(lines, error):
@@ -66,4 +66,4 @@ def test_input_errors(lines, error):
     with pytest.raises(ValueError, match=error):
         for rec in records:
             parse_breakend(rec, {"chr1": 0})
-        breakpoint_ranges(records, unpartnered=True)
+        single_breakends(records)

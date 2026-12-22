@@ -20,7 +20,7 @@ BND_ALT = re.compile(
 
 @dataclass
 class BreakendRange:
-    """One breakend (a GRanges row). ``start``/``end`` are the confidence interval: CIPOS, else the homology."""
+    """One breakend of a VCF record. ``start``/``end`` are its confidence interval: CIPOS, else the homology."""
 
     name: str
     rec: int  # index of the VCF record
@@ -74,61 +74,68 @@ def _confidence(rec: pysam.VariantRecord) -> tuple[int, int]:
     return cipos[0], cipos[1] - cipos[0]
 
 
-def breakpoint_ranges(records: list[pysam.VariantRecord], *, unpartnered: bool = False) -> list[BreakendRange]:  # noqa: C901, PLR0912
-    """``breakpointRanges(vcf, unpartneredBreakends=unpartnered)`` (``nominalPosition=FALSE``).
-
-    With ``unpartnered`` the single breakends are returned, otherwise the breakends of paired breakpoints.
-    """
+def _structural(records: list[pysam.VariantRecord]) -> list[int]:
+    """Indices of the structural records; raises on repeated IDs and on ALTs not in breakend notation."""
     rows = [i for i, r in enumerate(records) if is_structural(r)]
     names = [records[i].id for i in rows]
     if len(set(names)) != len(names) or None in names:
-        raise ValueError("breakpoint_ranges needs unique record IDs")
-    out: list[BreakendRange] = []
+        raise ValueError("breakend records need unique IDs")
     for i in rows:
-        rec = records[i]
-        a = alt(rec)
-        bracket = "[" in a or "]" in a
-        if not bracket and not a.startswith(".") and not a.endswith("."):
-            raise NotImplementedError(f"{rec.id}: ALT {a} is not in breakend notation")
-        if bracket == unpartnered:
-            continue
-        if bracket:
-            m = BND_ALT.match(a)
-            if m is None:
-                raise NotImplementedError(f"{rec.id}: cannot parse ALT {a}")
-            pre, post = m.group("pre", "post")
-            strand = "-" if pre == "" else "+"
-            partner = info_first(rec, "MATEID")
-            ins_seq = pre[1:] + post[:-1]  # the bases between the REF base and the bracket
-        else:
-            strand = "-" if a.startswith(".") else "+"
-            partner = None
-            ins_seq = a[1:-1]
-        cistart, ciwidth = _confidence(rec)
-        start = rec.pos + cistart
-        out.append(
-            BreakendRange(
-                rec.id, i, rec.chrom, rec.pos, start, start + ciwidth, strand, partner, ins_seq, len(ins_seq), None
-            )
-        )
-    if not unpartnered:
-        present = {b.name for b in out}
-        out = [b for b in out if b.partner is not None and b.partner in present]
-        by_name = {b.name: b for b in out}
-        for b in out:
-            mate = by_name[b.partner]
-            if b.chrom != mate.chrom:
-                sv_len = None
-            else:
-                sv_len = abs(b.pos - mate.pos) - 1
-                if b.strand != mate.strand and (
-                    (b.pos < mate.pos and b.strand == "+") or (b.pos > mate.pos and b.strand == "-")
-                ):
-                    sv_len = -sv_len
-                sv_len += b.ins_len
-            b.sv_len = sv_len
-        out = [b for b in out if by_name[b.partner].partner == b.name]  # MATEIDs that point to each other
-    return out
+        a = alt(records[i])
+        if not _is_breakpoint(a) and not a.startswith(".") and not a.endswith("."):
+            raise NotImplementedError(f"{records[i].id}: ALT {a} is not in breakend notation")
+    return rows
+
+
+def _is_breakpoint(a: str) -> bool:
+    return "[" in a or "]" in a
+
+
+def _breakend(records: list[pysam.VariantRecord], i: int) -> BreakendRange:
+    """The breakend of record ``i`` (a breakpoint side or a single breakend)."""
+    rec = records[i]
+    a = alt(rec)
+    if _is_breakpoint(a):
+        m = BND_ALT.match(a)
+        if m is None:
+            raise NotImplementedError(f"{rec.id}: cannot parse ALT {a}")
+        pre, post = m.group("pre", "post")
+        strand = "-" if pre == "" else "+"
+        partner = info_first(rec, "MATEID")
+        ins_seq = pre[1:] + post[:-1]  # the bases between the REF base and the bracket
+    else:
+        strand = "-" if a.startswith(".") else "+"
+        partner = None
+        ins_seq = a[1:-1]
+    cistart, ciwidth = _confidence(rec)
+    start = rec.pos + cistart
+    return BreakendRange(
+        rec.id, i, rec.chrom, rec.pos, start, start + ciwidth, strand, partner, ins_seq, len(ins_seq), None
+    )
+
+
+def single_breakends(records: list[pysam.VariantRecord]) -> list[BreakendRange]:
+    """The single breakends (``A.`` / ``.A``) of the records."""
+    return [_breakend(records, i) for i in _structural(records) if not _is_breakpoint(alt(records[i]))]
+
+
+def breakpoint_breakends(records: list[pysam.VariantRecord]) -> list[BreakendRange]:
+    """The two breakends of each breakpoint whose MATEIDs point to each other, with ``sv_len``."""
+    out = [_breakend(records, i) for i in _structural(records) if _is_breakpoint(alt(records[i]))]
+    present = {b.name for b in out}
+    out = [b for b in out if b.partner is not None and b.partner in present]
+    by_name = {b.name: b for b in out}
+    for b in out:
+        mate = by_name[b.partner]
+        if b.chrom != mate.chrom:
+            continue  # sv_len stays None
+        sv_len = abs(b.pos - mate.pos) - 1
+        if b.strand != mate.strand and (
+            (b.pos < mate.pos and b.strand == "+") or (b.pos > mate.pos and b.strand == "-")
+        ):
+            sv_len = -sv_len
+        b.sv_len = sv_len + b.ins_len
+    return [b for b in out if by_name[b.partner].partner == b.name]
 
 
 def simple_event_length(b: BreakendRange, p: BreakendRange | None) -> int | None:

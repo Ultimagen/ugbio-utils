@@ -4,11 +4,9 @@
 - Events shorter than 30 bp are removed; of the two breakends of a DEL/INS/DUP only the left one is kept.
 - INV becomes BND (breakend notation, no END/SVLEN).
 - DEL up to 329 bp get the deleted sequence as REF; longer ones become ``<DEL>``. DUP become ``<DUP:TANDEM>``.
-- INS keep the inserted sequence, or become ``<INS>`` with LEFT_SVINSSEQ/RIGHT_SVINSSEQ when the two sides
-  were joined by the linker with ``NNNNNNNNNN``.
+- INS keep the inserted sequence, without the partner location, or become ``<INS>`` with
+  LEFT_SVINSSEQ/RIGHT_SVINSSEQ when the two sides were joined by the linker with ``NNNNNNNNNN``.
 - GT is set from AF (< 0.1: 0/0, < 0.8: 0/1, else 1/1). Single breakends are removed.
-
-Replaces GRIDSS convert_vcf_format.R. The partner location is removed from an INS ALT on every contig.
 """
 
 from __future__ import annotations
@@ -17,9 +15,10 @@ import argparse
 import logging
 import re
 import sys
+from dataclasses import dataclass
 
 import pysam
-from ugbio_sv.breakpoints import alt, breakpoint_ranges, info_first, simple_event_type, write_vcf
+from ugbio_sv.breakpoints import alt, breakpoint_breakends, info_first, simple_event_type, write_vcf
 
 logger = logging.getLogger("sv_convert")
 
@@ -37,38 +36,29 @@ NEW_INFO = (
 
 
 def _select_left_breakends(records: list[pysam.VariantRecord], svtype: list[str | None]) -> set[int]:
-    """Indices of the right breakends of DEL/INS/DUP to drop; clears MATEID of the kept left ones."""
+    """Indices of the right breakends of DEL/INS/DUP to drop: the higher position, or at the same position the later
+    record. Clears MATEID of the kept left ones."""
     rows = [i for i, rec in enumerate(records) if svtype[i] in ("DEL", "INS", "DUP") and "MATEID" in rec.info]
-    position = {records[i].id: records[i].pos for i in rows}
-    keep, drop, equal = [], [], []
+    index = {records[i].id: i for i in rows}
+    drop = set()
     for i in rows:
-        mate_pos = position.get(info_first(records[i], "MATEID"))
-        if mate_pos is None or records[i].pos < mate_pos:
-            keep.append(i)
-        elif records[i].pos > mate_pos:
-            drop.append(i)
-        else:
-            equal.append(i)
-    keep += equal[0::2]
-    drop += equal[1::2]
-    for i in keep:
-        records[i].info.pop("MATEID")  # the kept breakend is a simple SV now
-    return set(drop)
+        j = index.get(info_first(records[i], "MATEID"))
+        if j is not None and (records[j].pos, j) < (records[i].pos, i):
+            drop.add(i)
+    for i in rows:
+        if i not in drop:
+            records[i].info.pop("MATEID")  # the kept breakend is a simple SV now
+    return drop
 
 
 def _insertion(a: str) -> tuple[str, str | None, str | None]:
-    """(ALT, LEFT_SVINSSEQ, RIGHT_SVINSSEQ) of an insertion with ALT ``a``."""
-    if INS_JOIN not in a:
-        return _BRACKET_LOCATION.sub("", a), None, None
-    left = re.sub(r"NNNNNNNNNN.*", "", a, count=1)
-    left = re.sub(r"\.$", "", left, count=1)
-    left = re.sub(r"^.*\.", "", left, count=1)
-    left = re.sub(r"^.*\]", "", left, count=1)
-    right = re.sub(r".*NNNNNNNNNN", "", a, count=1)
-    right = re.sub(r"^\.", "", right, count=1)
-    right = re.sub(r"\..*.", "", right, count=1)
-    right = re.sub(r"\[.*.", "", right, count=1)
-    return "<INS>", left, right
+    """(ALT, LEFT_SVINSSEQ, RIGHT_SVINSSEQ) of an insertion with ALT ``a``: the ALT without the partner location, or
+    ``<INS>`` with the bases of each side when the linker joined two single breakends with INS_JOIN."""
+    bases = _BRACKET_LOCATION.sub("", a)
+    if INS_JOIN not in bases:
+        return bases, None, None
+    left, right = bases.split(INS_JOIN, 1)[0], bases.rsplit(INS_JOIN, 1)[1]
+    return "<INS>", left.strip("."), right.strip(".")
 
 
 def _genotype(af: tuple | None) -> tuple:
@@ -83,52 +73,59 @@ def _genotype(af: tuple | None) -> tuple:
     return (1, 1)
 
 
-def convert(records: list[pysam.VariantRecord], reference: pysam.FastaFile) -> list[pysam.VariantRecord]:  # noqa: C901
-    """Convert records in place; returns the records to write."""
-    bps = breakpoint_ranges(records)
-    event = dict(zip((b.rec for b in bps), simple_event_type(bps), strict=True))
-    sv_len = {b.rec: b.sv_len for b in bps}
-    svtype: list[str | None] = [event.get(i) for i in range(len(records))]
-    svlen: list[int | None] = [sv_len.get(i) for i in range(len(records))]
-    end: list[int | None] = [None if svlen[i] is None else rec.pos + svlen[i] for i, rec in enumerate(records)]
+@dataclass
+class _Call:
+    rec: pysam.VariantRecord
+    svtype: str | None  # simple event type; None for records that are not breakpoints (removed)
+    svlen: int | None
 
-    keep = [i for i in range(len(records)) if svlen[i] is None or abs(svlen[i]) >= MIN_EVENT_SIZE]
-    records, svtype, svlen, end = ([column[i] for i in keep] for column in (records, svtype, svlen, end))
 
-    dropped = _select_left_breakends(records, svtype)
-    keep = [i for i in range(len(records)) if i not in dropped]
-    records, svtype, svlen, end = ([column[i] for i in keep] for column in (records, svtype, svlen, end))
+def _simple_alleles(
+    rec: pysam.VariantRecord, svtype: str, svlen: int | None, reference: pysam.FastaFile
+) -> tuple[str, int | None, int | None, str | None, str | None]:
+    """Set the simple alleles of a breakpoint record; returns its SVTYPE, SVLEN, END, LEFT_SVINSSEQ and
+    RIGHT_SVINSSEQ (None: not written)."""
+    if svtype == "INV":
+        return "BND", None, None, None, None
+    if svtype == "DEL" and abs(svlen) <= MAX_SHORT_DEL:
+        deleted = reference.fetch(rec.chrom, rec.pos - 1, rec.pos - 1 + abs(svlen)).upper()
+        rec.alleles = (deleted, rec.ref)
+        return "DEL", svlen, rec.pos + len(deleted), None, None
+    if svtype == "DEL":
+        rec.alts = ("<DEL>",)
+        return "DEL", svlen, rec.pos - svlen, None, None
+    if svtype == "INS":
+        ins_alt, left, right = _insertion(alt(rec))
+        rec.alts = (ins_alt,)
+        return "INS", svlen, rec.pos + len(rec.ref) - 1, left, right  # END is the end of REF: pysam writes no END
+    if svtype == "DUP":
+        rec.alts = ("<DUP:TANDEM>",)
+        return "DUP", svlen, rec.pos + svlen, None, None
+    return svtype, svlen, None, None, None  # CTX
+
+
+def convert(records: list[pysam.VariantRecord], reference: pysam.FastaFile) -> list[pysam.VariantRecord]:
+    """Convert the records in place; returns the records to write."""
+    breakends = breakpoint_breakends(records)
+    svtype = dict(zip((b.rec for b in breakends), simple_event_type(breakends), strict=True))
+    svlen = {b.rec: b.sv_len for b in breakends}
+    calls = [_Call(rec, svtype.get(i), svlen.get(i)) for i, rec in enumerate(records)]
+    calls = [c for c in calls if c.svlen is None or abs(c.svlen) >= MIN_EVENT_SIZE]
+    right_breakends = _select_left_breakends([c.rec for c in calls], [c.svtype for c in calls])
 
     out = []
-    for i, rec in enumerate(records):
-        t = svtype[i]
-        left = right = None
-        if t == "INV":
-            t, svlen[i], end[i] = "BND", None, None
-        elif t == "DEL" and abs(svlen[i]) <= MAX_SHORT_DEL:
-            length = abs(svlen[i])
-            seq = reference.fetch(rec.chrom, rec.pos - 1, rec.pos - 1 + length).upper()
-            rec.alleles = (seq, rec.ref)
-            end[i] = rec.pos + len(seq)
-        elif t == "DEL":
-            rec.alts = ("<DEL>",)
-            end[i] = rec.pos - svlen[i]
-        elif t == "INS":
-            ins_alt, left, right = _insertion(alt(rec))
-            rec.alts = (ins_alt,)
-            end[i] = rec.pos + len(rec.ref) - 1  # the end of REF: pysam writes no END
-        elif t == "DUP":
-            rec.alts = ("<DUP:TANDEM>",)
-            end[i] = rec.pos + svlen[i]
+    for i, call in enumerate(calls):
+        if i in right_breakends or call.svtype is None:
+            continue
+        rec = call.rec
+        fields = _simple_alleles(rec, call.svtype, call.svlen, reference)
         if "GT" in rec.format or "AF" in rec.format:
             for sample in rec.samples.values():
                 sample["GT"] = _genotype(sample.get("AF"))
-        if t is None:
-            continue
-        rec.info["SVTYPE"] = t
-        if end[i] is not None:
-            rec.stop = end[i]
-        for key, value in (("SVLEN", svlen[i]), ("LEFT_SVINSSEQ", left), ("RIGHT_SVINSSEQ", right)):
+        rec.info["SVTYPE"], sv_len, end, left, right = fields
+        if end is not None:
+            rec.stop = end
+        for key, value in (("SVLEN", sv_len), ("LEFT_SVINSSEQ", left), ("RIGHT_SVINSSEQ", right)):
             if value is not None:  # values that do not apply are not written
                 rec.info[key] = value
         out.append(rec)
