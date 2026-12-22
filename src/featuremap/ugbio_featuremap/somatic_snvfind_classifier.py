@@ -129,6 +129,75 @@ def filter_and_annotate_tr(
     return output_vcf
 
 
+# Maximal fraction of records on a chromosome with no tandem repeat found (TR_START == -1) before
+# the TR annotation is considered broken. With a correctly ordered TR BED this is ~0.1-0.2% on hg38.
+MAX_TR_NOT_FOUND_FRACTION = 0.05
+MIN_RECORDS_FOR_TR_CHECK = 1000
+
+
+def _sort_bed_by_genome_index(bed: Path, genome_index_file: Path, out_bed: Path) -> Path:
+    """Sort a BED file to the contig order of a FASTA index (.fai), dropping contigs absent from the index.
+
+    ``bedtools closest -g`` requires both inputs in the genome-file order; a lexically sorted BED
+    (chr1, chr10, ..., chr2, ...) silently yields no hits on the "out of order" chromosomes and aborts
+    later on (BIOIN-3433).
+    """
+    # gzip -cdf decompresses gzip/BGZF input and passes plain text through unchanged
+    cmd = (
+        f"gzip -cdf {bed} | "
+        f"awk 'BEGIN{{FS=OFS=\"\\t\"}} NR==FNR {{o[$1]=NR; next}} ($1 in o) {{print o[$1], $0}}' "
+        f"{genome_index_file} - | sort -k1,1n -k3,3n -k4,4n | cut -f2-"
+    )
+    print_and_execute(cmd, output_file=str(out_bed), log_level=logging.DEBUG, pipefail=True)
+    return out_bed
+
+
+def _check_tr_annotation(gz_tsv: Path, input_vcf: Path) -> None:
+    """Fail if the TR annotation is missing loci or has no TR hits on whole chromosomes (BIOIN-3433)."""
+    count_file = gz_tsv.parent / "tr_query_loci.count"
+    print_and_execute(
+        f"bcftools query -f '%CHROM\\t%END\\n' {input_vcf} | uniq | wc -l",
+        output_file=str(count_file),
+        log_level=logging.DEBUG,
+        pipefail=True,
+    )
+    n_query_loci = int(count_file.read_text().strip())
+    if n_query_loci == 0:
+        return
+    # columns: chrom, pos, TR_START, ... (sorted by chrom, pos). bedtools reports a missing hit as TR_START == -1;
+    # TR_DISTANCE == -1 is also a valid distance to a repeat ending right before the locus.
+    # Output: "loci <n unique chrom:pos>" and one "chrom <name> <n records> <n not found>" line per chromosome.
+    stats_file = gz_tsv.parent / "tr_annotation.stats"
+    print_and_execute(
+        f'gzip -cd {gz_tsv} | awk \'BEGIN{{FS="\\t"}} '
+        f"{{k=$1 SUBSEP $2; if (k != prev) {{u++; prev=k}} n[$1]++; if ($3 == -1) nf[$1]++}} "
+        f'END{{print "loci", u+0; for (c in n) print "chrom", c, n[c], nf[c]+0}}\'',
+        output_file=str(stats_file),
+        log_level=logging.DEBUG,
+        pipefail=True,
+    )
+    n_annotated = 0
+    bad = []
+    for line in stats_file.read_text().splitlines():
+        fields = line.split()
+        if fields[0] == "loci":
+            n_annotated = int(fields[1])
+        else:
+            chrom, n, not_found = fields[1], int(fields[2]), int(fields[3])
+            if n >= MIN_RECORDS_FOR_TR_CHECK and not_found / n > MAX_TR_NOT_FOUND_FRACTION:
+                bad.append(f"{chrom} ({not_found / n:.1%} of {n})")
+    if n_annotated < n_query_loci:
+        raise RuntimeError(
+            f"Tandem repeat annotation incomplete: {n_annotated} of {n_query_loci} loci annotated ({gz_tsv})"
+        )
+    if bad:
+        raise RuntimeError(
+            "Tandem repeat annotation found no repeat for most records on: "
+            + ", ".join(sorted(bad))
+            + ". Check that the tandem repeats BED and the genome index share contigs and order."
+        )
+
+
 def _create_tr_annotation_file(
     input_vcf: Path, tandem_repeats_bed: Path, genome_index_file: Path, tmpdir: Path
 ) -> tuple[Path, Path]:
@@ -136,16 +205,21 @@ def _create_tr_annotation_file(
 
     Pipeline: bcftools query -> bedtools closest -> cut -> sort -> bgzip
     Then: tabix for indexing
+
+    The TR BED is first re-sorted to the .fai contig order (required by ``bedtools closest -g``),
+    the pipeline runs with ``pipefail`` and the result is sanity-checked (BIOIN-3433).
     """
+    sorted_tr_bed = _sort_bed_by_genome_index(tandem_repeats_bed, genome_index_file, tmpdir / "tr.fai_sorted.bed")
     gz_tsv = tmpdir / "tr_annotation.tsv.gz"
     cmd = (
         f"bcftools query -f '%CHROM\\t%POS0\\t%END\\n' {input_vcf} | "
-        f"bedtools closest -D ref -g {genome_index_file} -a stdin -b {tandem_repeats_bed} | "
+        f"bedtools closest -D ref -g {genome_index_file} -a stdin -b {sorted_tr_bed} | "
         f"cut -f1,3,5-10 | "
         f"sort -k1,1 -k2,2n | "
         f"bgzip -c"
     )
-    print_and_execute(cmd, output_file=str(gz_tsv), log_level=logging.DEBUG)
+    print_and_execute(cmd, output_file=str(gz_tsv), log_level=logging.DEBUG, pipefail=True)
+    _check_tr_annotation(gz_tsv, input_vcf)
 
     cmd = f"tabix -s 1 -b 2 -e 2 {gz_tsv}"
     print_and_execute(cmd, log_level=logging.DEBUG)
