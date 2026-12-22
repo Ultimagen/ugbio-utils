@@ -351,7 +351,7 @@ class Linker:
             mate = _mate(self.by_name[link.call])
             if mate is not None:
                 calls[link.label] |= {link.call, mate}
-        # links that do not join two different breakpoints
+        # drop self links: an assembly with one junction gives both sides of that breakpoint the same position
         self_links = {label for label, names in calls.items() if len(names) != 4}  # noqa: PLR2004
         links = [link for link in links if link.label not in self_links]
         passing = {link.assembly for link in links if self.passes_final_filters(self.by_name[link.call])}
