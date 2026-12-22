@@ -63,7 +63,8 @@ NEW_INFO = (
         "TAF",
         ".",
         "Float",
-        "Overall unadjusted allele fraction of tumour samples (not weighted by sample depth, nor purity adjusted)",
+        "Allele fraction of the sample: VF / (VF + REF + REFPAIR), BVF for single breakends, without REFPAIR for "
+        "DEL/DUP shorter than 1000 bp; this side and partner side for breakpoints",
     ),
     ("LOCAL_LINKED_BY", ".", "String", "Breakend linking information"),
     ("REMOTE_LINKED_BY", ".", "String", "Partner breakend linking information"),
