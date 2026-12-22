@@ -35,6 +35,7 @@ from ugbio_sv.breakpoints import (
     BND_ALT,
     BreakendRange,
     breakpoint_breakends,
+    check_breakends,
     info_first,
     single_breakends,
     write_vcf,
@@ -206,8 +207,7 @@ class Linker:
         self.header = header
         self.reference = reference
         self.min_qual = min_qual
-        if missing := [r.id for r in records if not r.alts]:
-            raise ValueError(f"records without ALT: {', '.join(map(str, missing[:5]))}")
+        check_breakends(records)
         names = {r.id for r in records}
         # hard filter unpaired breakpoints
         self.records = [r for r in records if _mate(r) is None or _mate(r) in names]

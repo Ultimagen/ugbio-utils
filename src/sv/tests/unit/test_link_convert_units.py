@@ -139,9 +139,12 @@ def test_breakpoint_breakends_insseq_and_svlen():
     assert (bps["bo"].strand, bps["bh"].strand) == ("+", "-")
 
 
-def test_record_without_alt_is_an_error():
-    _, recs = _vcf("chr1 1000 bo A . 100 PASS SVTYPE=BND")
-    with pytest.raises(ValueError, match="bo: record without ALT"):
+@pytest.mark.parametrize(
+    ("alt", "error"), [(".", "bo: record without ALT"), ("C", "bo: ALT C is not in breakend notation")]
+)
+def test_records_that_are_not_breakends_are_an_error(alt, error):
+    _, recs = _vcf(f"chr1 1000 bo A {alt} 100 PASS SVTYPE=BND")
+    with pytest.raises(ValueError, match=error):
         breakpoint_breakends(recs)
 
 
