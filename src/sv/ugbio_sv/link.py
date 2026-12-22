@@ -90,6 +90,8 @@ def edit_distance(a: str, b: str) -> int:
 
 @functools.cache
 def _edit_matrix():
+    """parasail scores for ``edit_distance``: 0 for the same letter, -1 for different ones, over the IUPAC nucleotide
+    codes."""
     return parasail.matrix_create("ACGTNMRWSYKVHDB", 0, -1)
 
 
@@ -590,6 +592,7 @@ def _shift_info(rec: pysam.VariantRecord, key: str, adjust: int | None) -> None:
 
 
 def _is_short_deldup(b: BreakendRange, p: BreakendRange) -> bool:
+    """Whether a breakpoint is a DEL or DUP (opposite strands, same contig) shorter than SHORT_EVENT_SIZE_THRESHOLD."""
     return b.strand != p.strand and b.chrom == p.chrom and abs(b.start - p.start) < SHORT_EVENT_SIZE_THRESHOLD
 
 
