@@ -23,6 +23,7 @@ sv_check_read_quality = "ugbio_sv.check_read_quality:main"
 sv_annotate = "ugbio_sv.annotate:main"
 sv_convert = "ugbio_sv.convert:main"
 sv_link = "ugbio_sv.link:main"
+sv_add_calls = "ugbio_sv.add_calls:main"
 
 [build-system]
 requires = [
