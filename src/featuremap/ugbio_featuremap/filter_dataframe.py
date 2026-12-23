@@ -694,6 +694,9 @@ def _calculate_statistics(
                 KEY_OP: rule.get(KEY_OP),
                 KEY_VALUE: rule.get(KEY_VALUE, rule.get(KEY_VALUES)),
                 KEY_VALUE_FIELD: rule.get(KEY_VALUE_FIELD),
+                # multi-field / composite rules: without these the stats cannot be replayed as read filters
+                KEY_FIELDS: rule.get(KEY_FIELDS),
+                KEY_FILTERS: rule.get(KEY_FILTERS),
             }
             # drop keys whose value is None
             entry = {k: v for k, v in entry.items() if v is not None}

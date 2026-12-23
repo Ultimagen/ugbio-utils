@@ -6,6 +6,7 @@ import sys
 import polars as pl
 import pytest
 import ugbio_featuremap.filter_dataframe as fd
+from ugbio_featuremap.featuremap_to_dataframe import _apply_read_filters
 
 
 def _q(field, op, value=None, **extra):
@@ -173,6 +174,29 @@ def test_missing_preserve_field_funnel_is_plain_min(tmp_path, snv_indel_parquet)
     out, stats = _run(tmp_path, snv_indel_parquet, {fd.KEY_SIZE: 5, fd.KEY_PRESERVE_FIELD: "NOT_A_COLUMN"})
     assert out.height == 5
     assert stats[fd.KEY_FILTERS][-1][fd.STAT_ROWS] == 5
+
+
+# ---------------------------------------------------------------- stats replay
+
+
+def test_stats_replay_multi_field_rules(tmp_path):
+    """Stats written for any_of (nested) and any_not_null rules select the same rows when used as read filters."""
+    frame = pl.DataFrame(
+        {"i": range(6), "nf": [1, 0, 0, 0, 2, 0], "nr": [0, 3, 0, 0, 0, 0], "dx": [1, 1, 1, None, None, 0]}
+    )
+    src, cfg_path = tmp_path / "in.parquet", tmp_path / "cfg.json"
+    out, stats_path = tmp_path / "out.parquet", tmp_path / "stats.json"
+    frame.write_parquet(src)
+    rules = [
+        _any_of(_q("nf", "gt", 0), _any_of(_q("nr", "gt", 0), _q("dx", "eq", 0)), name="any_support"),
+        {fd.KEY_OP: fd.OP_ANY_NOT_NULL, fd.KEY_FIELDS: ["dx"], fd.KEY_TYPE: fd.TYPE_QUALITY, fd.KEY_NAME: "has_dx"},
+    ]
+    cfg_path.write_text(json.dumps({fd.KEY_FILTERS: rules}))
+    fd.filter_parquet(str(src), str(out), None, str(cfg_path), str(stats_path))
+    expected = pl.read_parquet(out)["i"].to_list()
+    assert expected == [0, 1, 5]
+    replayed = _apply_read_filters(frame, json.loads(stats_path.read_text()))
+    assert replayed["i"].to_list() == expected
 
 
 # ---------------------------------------------------------------- CLI
