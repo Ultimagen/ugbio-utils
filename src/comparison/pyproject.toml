@@ -1,6 +1,6 @@
 [project]
 name = "ugbio_comparison"
-version = "1.36.2-0"
+version = "1.37.0"
 description = "Ultima Genomics comparison scripts"
 authors = [
     { name = "Ilya Soifer", email = "ilya.soifer@ultimagen.com" },
@@ -24,9 +24,10 @@ run_no_gt_report = "ugbio_comparison.run_no_gt_report:main"
 collect_sv_stats = "ugbio_comparison.sv_stats_collect:main"
 sequins_report = "ugbio_comparison.sequins_report:main"
 
-# The SigProfiler project (sigprofiler/) is separate, not part of this package
 [tool.setuptools.packages.find]
-include = ["ugbio_comparison*"]
+include = [
+    "ugbio_comparison*",
+]
 
 [tool.setuptools.package-data]
 "*" = [
