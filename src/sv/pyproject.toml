@@ -25,6 +25,9 @@ sv_convert = "ugbio_sv.convert:main"
 sv_link = "ugbio_sv.link:main"
 sv_add_calls = "ugbio_sv.add_calls:main"
 
+[tool.setuptools.package-data]
+ugbio_sv = ["models/*.json"]
+
 [build-system]
 requires = [
     "setuptools>=61.0",

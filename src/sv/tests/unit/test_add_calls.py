@@ -43,9 +43,22 @@ def test_adds_only_passing_far_calls_of_allowed_types(tmp_path):
 
     def added(*extra):
         out = str(tmp_path / "out.vcf.gz")
-        add_calls.run(add_calls.parse_args(["--input_vcf", main, "--calls", calls, "--output_vcf", out, *extra]))
+        args = ["--input_vcf", main, "--calls", calls, "--output_vcf", out, "--model", "none", "--min_qual", "1500"]
+        add_calls.run(add_calls.parse_args([*args, *extra]))
         with pysam.VariantFile(out) as vcf:
             return [(r.id, "ADDED_CALL" in r.info) for r in vcf]
 
     assert added() == [("m1", False), ("m2", False), ("c2", True), ("c3", True)]
     assert added("--any_filter") == [("m1", False), ("m2", False), ("c3", True)]
+
+
+def test_default_selector_model_scores_calls(tmp_path):
+    calls = _write(
+        tmp_path / "calls.vcf",
+        "chr1 40000 c1 A <DEL> 3000 PASS SVTYPE=DEL;END=40100;SVLEN=-100 GT 0/1",
+    )
+    with pysam.VariantFile(calls) as vcf:
+        rec = next(iter(vcf))
+    selector = add_calls.Selector(add_calls.DEFAULT_MODEL)
+    assert len(add_calls.features(rec)) == len(selector.features)
+    assert 0 < selector.probability(rec) < 1

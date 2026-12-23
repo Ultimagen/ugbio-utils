@@ -1,7 +1,9 @@
 """Add the calls of a second converted SV VCF (e.g. the assembly-free svassembly --sv-direct calls, linked and converted
 like the main calls) where the main VCF has no call.
 
-A call of ``--calls`` is added when it passes (FILTER PASS), has QUAL >= ``--min_qual``, its SVTYPE is one of
+A call of ``--calls`` is added when it passes (FILTER PASS), has QUAL >= ``--min_qual``, a selector-model probability
+>= ``--min_prob`` (``--model``; the default model is fitted on svassembly --sv-direct-calls of HG002 40x paired-end
+whole-genome data against the T2T-Q100 truth; ``--model none``: QUAL only), its SVTYPE is one of
 ``--types`` and no passing call of ``--input_vcf`` (any call with ``--any_filter``) lies within ``--distance`` bp
 of it: a filtered main call at the site does not prevent the addition (the added call then stands for it). Added
 calls get the INFO flag ADDED_CALL. INFO and FORMAT fields of the added calls missing from the main header are added
@@ -12,9 +14,12 @@ from __future__ import annotations
 
 import argparse
 import bisect
+import json
 import logging
+import math
 import sys
 from collections import defaultdict
+from importlib import resources
 
 import pysam
 from ugbio_sv.breakpoints import write_vcf
@@ -22,6 +27,75 @@ from ugbio_sv.breakpoints import write_vcf
 logger = logging.getLogger("sv_add_calls")
 
 ADDED_FLAG = ("ADDED_CALL", "0", "Flag", "Call added from a second call set (no main call within the distance)")
+
+
+DEFAULT_MODEL = "default"
+
+
+class Selector:
+    """Gradient-boosted trees (JSON: baseline, trees of [feature, threshold, left, right, value] nodes, features) giving
+    the probability that an added call is a true SV."""
+
+    def __init__(self, path: str):
+        if path == DEFAULT_MODEL:
+            text = resources.files("ugbio_sv").joinpath("models/add_calls_model.json").read_text()
+        else:
+            with open(path) as f:
+                text = f.read()
+        model = json.loads(text)
+        self.features: list[str] = model["features"]
+        self.baseline: float = model["baseline"]
+        self.trees: list[list[list[float]]] = model["trees"]
+
+    def probability(self, rec: pysam.VariantRecord) -> float:
+        x = features(rec)
+        z = self.baseline
+        for tree in self.trees:
+            i = 0
+            while tree[i][0] >= 0:
+                i = int(tree[i][2]) if x[int(tree[i][0])] <= tree[i][1] else int(tree[i][3])
+            z += tree[i][4]
+        return 1 / (1 + math.exp(-z))
+
+
+def _number(rec: pysam.VariantRecord, key: str, default: float = 0.0) -> float:
+    if key not in rec.header.info or key not in rec.info:
+        return default
+    v = rec.info[key]
+    if isinstance(v, tuple):
+        v = v[0] if v else default
+    return default if v is None else float(v)
+
+
+def features(rec: pysam.VariantRecord) -> list[float]:
+    """Selector features of a converted read-evidence call (the order of the model's ``features``)."""
+    svtype = rec.info.get("SVTYPE")
+    svlen = abs(_number(rec, "SVLEN"))
+    vf = _number(rec, "VF")
+    taf = rec.info.get("TAF") if "TAF" in rec.header.info else None
+    taf = list(taf) if isinstance(taf, tuple) else ([taf] if taf is not None else [0.0])
+    taf = [float(v) for v in taf] + [0.0]
+    depth = _number(rec, "PDP")
+    depth_good = _number(rec, "PDPQ")
+    return [
+        math.log1p(rec.qual or 0.0),
+        math.log1p(svlen),
+        float(svtype == "DEL"),
+        float(svtype == "INS"),
+        float(svtype == "DUP"),
+        float("SGLINS" in rec.header.info and "SGLINS" in rec.info),
+        math.log1p(vf),
+        math.log1p(_number(rec, "REF")),
+        taf[0],
+        taf[1],
+        _number(rec, "MQ"),
+        _number(rec, "MQN"),
+        math.log1p(depth),
+        1 - depth_good / max(depth, 1.0),
+        abs(_number(rec, "SB", 0.5) - 0.5),
+        _number(rec, "IC") / max(vf, 1.0),
+        _number(rec, "RP") / max(vf, 1.0),
+    ]
 
 
 def span(rec: pysam.VariantRecord) -> tuple[int, int]:
@@ -58,6 +132,8 @@ def select(
     types: set[str],
     *,
     any_filter: bool = False,
+    selector: Selector | None = None,
+    min_prob: float = 0.0,
 ) -> list[pysam.VariantRecord]:
     """The records of ``calls`` to add to ``main``."""
     positions = Positions([r for r in main if any_filter or _passes(r)])
@@ -69,6 +145,8 @@ def select(
             continue
         start, end = span(rec)
         if positions.near(rec.chrom, start, end, distance):
+            continue
+        if selector is not None and selector.probability(rec) < min_prob:
             continue
         out.append(rec)
     return out
@@ -102,7 +180,17 @@ def run(args: argparse.Namespace) -> str:
     with pysam.VariantFile(args.calls) as vcf:
         calls_header, calls = vcf.header, list(vcf)
     header = merged_header(main_header, calls_header)
-    added = select(main, calls, args.min_qual, args.distance, set(args.types.split(",")), any_filter=args.any_filter)
+    selector = None if args.model == "none" else Selector(args.model)
+    added = select(
+        main,
+        calls,
+        args.min_qual,
+        args.distance,
+        set(args.types.split(",")),
+        any_filter=args.any_filter,
+        selector=selector,
+        min_prob=args.min_prob,
+    )
     out = []
     for rec in main:
         rec.translate(header)
@@ -121,7 +209,13 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     p.add_argument("--input_vcf", required=True, help="Main converted SV VCF (sv_convert output)")
     p.add_argument("--calls", required=True, help="Converted SV VCF whose calls are added where the main VCF has none")
     p.add_argument("--output_vcf", required=True, help="Output VCF (.vcf.gz: bgzip-compressed, with a .tbi index)")
-    p.add_argument("--min_qual", type=float, default=1500, help="Minimum QUAL of an added call (default 1500)")
+    p.add_argument("--min_qual", type=float, default=300, help="Minimum QUAL of an added call (default 300)")
+    p.add_argument(
+        "--model",
+        default=DEFAULT_MODEL,
+        help="Selector model JSON ('default': the packaged model; 'none': no model, QUAL only)",
+    )
+    p.add_argument("--min_prob", type=float, default=0.2, help="Minimum selector probability (default 0.2)")
     p.add_argument("--distance", type=int, default=500, help="No main call within this many bp (default 500)")
     p.add_argument("--types", default="DEL,INS,DUP", help="SVTYPEs that may be added (default DEL,INS,DUP)")
     p.add_argument("--any_filter", action="store_true", help="Filtered main calls also prevent an addition nearby")
