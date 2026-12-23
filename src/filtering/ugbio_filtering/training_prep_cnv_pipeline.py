@@ -18,8 +18,11 @@
 Prepare training data for the depth CNV filtering model.
 
 Every call of at least min_len inside the benchmark BED is labelled with truvari bench against the truth: matched -> 1,
-unmatched -> 0 (pctovl 0.5, pctsize 0.5, pctseq 0, duplications matched to insertions). Writes
-<prefix>.train.h5 and <prefix>.test.h5, split by chromosome, with the INFO columns the filter reads and "label".
+unmatched -> 0 (pctseq 0, duplications matched to insertions). There is no overlap check (pctovl 0): a call matches a
+truth event of its type near it (truvari refdist, 500 bp) of size within 10x (pctsize 0.1). This matches tandem repeat
+expansions, which the truth writes as an insertion somewhere in the repeat, often longer than the call.
+
+Writes <prefix>.train.h5 and <prefix>.test.h5, split by chromosome, with the INFO columns the filter reads and "label".
 Samples with known events (e.g. cell lines) are prepared the same way from their pieces (split_cnv_into_pieces writes
 the pieces, their truth and benchmark BED). All tables are the input of
 
@@ -44,12 +47,12 @@ from ugbio_core.vcfbed import vcftools
 from ugbio_filtering import transformers
 from ugbio_filtering.tprep_constants import VcfType
 
-# a call matches a truth event of its type with 50% reciprocal overlap and size within 2x
+# a call matches a truth event of its type near it (truvari refdist, 500 bp) of 0.1x - 10x its size
 TRUVARI_OPTIONS = {
     "pctseq": 0.0,
     "maxsize": -1,
-    "pctovl": 0.5,
-    "pctsize": 0.5,
+    "pctovl": 0.0,  # tandem repeat expansions: the truth insertion is anywhere in the repeat
+    "pctsize": 0.1,
     "dup_to_ins": True,  # T2T-Q100 writes duplications as insertions
 }
 KEY_COLUMNS = ["chrom", "pos", "id"]  # calls may share a start (e.g. two pair DUP candidates); IDs are unique
