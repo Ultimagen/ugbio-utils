@@ -20,11 +20,12 @@ import argparse
 import os
 import sys
 import tempfile
+from collections.abc import Iterator
 from dataclasses import dataclass, field
-from multiprocessing import Pool
 from statistics import median
 
 import pysam
+from ugbio_cnv.worker_pool import map_in_processes
 from ugbio_core.dna_sequence_utils import CIGAR_OPS, get_reference_alignment_end, parse_cigar_string
 from ugbio_core.logger import logger
 
@@ -39,6 +40,8 @@ MIN_RF_GAP = 50
 MIN_PAIR_MAPPING_QUALITY = 20
 # Evidence BAM read group for discordant pair mates
 PAIR_READ_GROUP = "PAIR"
+# Longest reference span of one aligned piece of a read
+MAX_PIECE_SPAN = 10_000
 
 
 @dataclass
@@ -809,24 +812,51 @@ def _summarize_fragments(
     )
 
 
-def _fetch_breakpoint_windows(
-    alignment_file: pysam.AlignmentFile, chrom: str, regions: tuple[int, int, int, int]
-) -> list[tuple[bool, list[pysam.AlignedSegment]]]:
+def _other_piece_may_be_in_windows(
+    supplementary: pysam.AlignedSegment, chrom: str, windows: list[tuple[int, int]]
+) -> bool:
     """
-    (from_start_region, alignments) of the start and end breakpoint windows.
+    Whether another piece of the read (SA tag), so possibly its primary alignment, may overlap one of the windows.
 
+    True without an SA tag. In a centromeric pileup almost half of the reads can be supplementary alignments, most of
+    them of primary alignments elsewhere.
+    """
+    if not supplementary.has_tag("SA"):
+        return True
+    for piece in str(supplementary.get_tag("SA")).rstrip(";").split(";"):
+        piece_chrom, pos, _ = piece.split(",", 2)
+        if piece_chrom == chrom and any(start - MAX_PIECE_SPAN <= int(pos) - 1 < end for start, end in windows):
+            return True
+    return False
+
+
+def _fetch_breakpoint_windows(
+    alignment_file: pysam.AlignmentFile,
+    chrom: str,
+    regions: tuple[int, int, int, int],
+    supplementary: list[pysam.AlignedSegment],
+) -> Iterator[tuple[bool, pysam.AlignedSegment]]:
+    """
+    (from_start_region, alignment) of each primary alignment in the start, then in the end breakpoint window.
+
+    The supplementary alignments whose primary may be in the windows are appended to `supplementary`; the others that
+    _should_skip_read are dropped.
+    The alignments are streamed, not listed: a window in a centromeric pileup holds hundreds of thousands of reads.
     Each window is read to the end before the next is fetched, so both come from the one open handle:
     fetch(multiple_iterators=True) would reopen the file (and reload a CRAM's index) for every window.
     """
     start_region_start, start_region_end, end_region_start, end_region_end = regions
-    return [
-        (True, list(alignment_file.fetch(chrom, start_region_start, start_region_end))),
-        (False, list(alignment_file.fetch(chrom, end_region_start, end_region_end))),
-    ]
+    windows = [(start_region_start, start_region_end), (end_region_start, end_region_end)]
+    for from_start_region, (window_start, window_end) in zip((True, False), windows, strict=True):
+        for read in alignment_file.fetch(chrom, window_start, window_end):
+            if read.is_supplementary and _other_piece_may_be_in_windows(read, chrom, windows):
+                supplementary.append(read)
+            if not _should_skip_read(read):
+                yield from_start_region, read
 
 
 def _supplementary_alignments_of_supporting_reads(
-    window_reads: list[pysam.AlignedSegment],
+    window_supplementary: list[pysam.AlignedSegment],
     supporting_reads: list[tuple[pysam.AlignedSegment, str]],
 ) -> dict[tuple[str, bool], list[pysam.AlignedSegment]]:
     """
@@ -837,8 +867,8 @@ def _supplementary_alignments_of_supporting_reads(
 
     Parameters
     ----------
-    window_reads : list[pysam.AlignedSegment]
-        The alignments of the start window, then of the end window
+    window_supplementary : list[pysam.AlignedSegment]
+        The supplementary alignments kept from the start window, then from the end window
     supporting_reads : list[tuple[pysam.AlignedSegment, str]]
         (read, read group) of the supporting reads
 
@@ -852,11 +882,10 @@ def _supplementary_alignments_of_supporting_reads(
     supplementary_reads: dict[tuple[str, bool], list[pysam.AlignedSegment]] = {}
     if not supporting_keys:
         return supplementary_reads
-    for read in window_reads:
-        if read.is_supplementary:
-            key = _mate_aware_key(read)
-            if key in supporting_keys:
-                supplementary_reads.setdefault(key, []).append(read)
+    for read in window_supplementary:
+        key = _mate_aware_key(read)
+        if key in supporting_keys:
+            supplementary_reads.setdefault(key, []).append(read)
     return supplementary_reads
 
 
@@ -879,14 +908,10 @@ def _collect_fragments_from_region(
     # Non-voting fragments are stored as None, to bound memory on pileups
     fragments: dict[str, _FragmentEvidence | None] = {}
     processed_alignments: set[tuple[str, int]] = set()
-    fetches: list[tuple[bool, list[pysam.AlignedSegment]]] = []
+    window_supplementary: list[pysam.AlignedSegment] = []
 
     try:
-        fetches = _fetch_breakpoint_windows(alignment_file, chrom, regions)
-        for from_start_region, read in ((flag, read) for flag, reads in fetches for read in reads):
-            if _should_skip_read(read):
-                continue
-
+        for from_start_region, read in _fetch_breakpoint_windows(alignment_file, chrom, regions, window_supplementary):
             # Deduplicate per alignment, not per fragment: the breakpoint windows overlap
             # for intervals shorter than 2*cushion, so the same alignment can be fetched
             # twice, but the two mates of a fragment must both be evaluated.
@@ -915,7 +940,7 @@ def _collect_fragments_from_region(
     evidence = _summarize_fragments(fragments, (chrom, start, end))
     # The supplementary alignments of the supporting reads, from the same windows (for the evidence BAM)
     evidence.supplementary_reads = _supplementary_alignments_of_supporting_reads(
-        [read for _, reads in fetches for read in reads], evidence.supporting_reads
+        window_supplementary, evidence.supporting_reads
     )
     return evidence
 
@@ -1254,8 +1279,7 @@ def _analyze_cnv_breakpoints_in_chunks(
             )
             for p in prefixes
         ]
-        with Pool(min(threads, len(jobs))) as pool:
-            pool.map(_analyze_chunk, jobs, chunksize=1)
+        map_in_processes(_analyze_chunk, jobs, threads)
         _merge_chunk_outputs(prefixes, output_file, output_bam)
     logger.info(f"Processed {len(record_chunks)} variants in {len(prefixes)} chunks with {threads} processes")
 

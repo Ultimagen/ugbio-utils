@@ -2,9 +2,9 @@
 Split-read CNV candidates for the depth CNV caller.
 
 split_read_cnv_candidates:
-  1. Per contig, in parallel: the supplementary records give each split read's other pieces (in place of the SA tag,
-     so that no tags are decoded), then the primary records (MAPQ >= 20) of those reads are streamed; each read's two
-     pieces on the same chromosome and strand give a deletion or tandem-duplication junction
+  1. Per 25 Mb window, in parallel: the supplementary records give each split read's other pieces (in place of the
+     SA tag, so that no tags are decoded), then the primary records (MAPQ >= 20) of those reads are streamed; each
+     read's two pieces on the same chromosome and strand give a deletion or tandem-duplication junction
      (breakpoint_refinement.split_read_junctions).
   2. Junctions are clustered (position +-100 bp, size +-10%); clusters with >= 2 reads and 500 bp - 1 Mb are kept,
      and clusters with >= 50% reciprocal overlap are collapsed to the one with most reads.
@@ -18,10 +18,11 @@ split_read_cnv_candidates:
 import argparse
 import sys
 import tempfile
-from multiprocessing import Pool
 
 import numpy as np
 import pandas as pd
+import pysam
+from ugbio_cnv.analyze_cnv_breakpoint_reads import MAX_PIECE_SPAN
 from ugbio_cnv.breakpoint_refinement import split_read_junctions
 from ugbio_cnv.cnv_candidate_utils import (
     SPLIT_READ_FIELDS,
@@ -32,31 +33,43 @@ from ugbio_cnv.cnv_candidate_utils import (
     score_with_depth,
 )
 from ugbio_cnv.depth_cnv_caller import read_sex_chromosomes
+from ugbio_cnv.worker_pool import map_in_processes
 from ugbio_core.logger import logger
 
+# A process holds the supplementary alignments of one window. Whole contigs do not fit in memory in samples with many
+# chimeric reads.
+WINDOW_SIZE = 25_000_000
 
-def _contig_junctions(args: tuple) -> list[tuple]:
-    """
-    Junctions of one contig without decoding tags: the supplementary records stand in for the SA tag.
 
-    Pass 1 collects the supplementary alignments (not secondary / duplicate) per read name and mate; pass 2 streams
-    the primary records (MAPQ >= min_mapq, not secondary / supplementary / duplicate) of those read names and pairs
-    each with its supplementary pieces on the contig. Pieces on other contigs never give a junction.
+def _window_junctions(args: tuple) -> list[tuple]:
     """
-    alignment, reference, contig, p = args
+    Junctions, within [min_len, max_len], of the supplementary alignments starting in one window of a contig.
+
+    No tags are decoded: the supplementary records stand in for the SA tag. Pass 1 collects the supplementary
+    alignments (MAPQ >= min_sa_mapq, not secondary / duplicate) per read name and mate; pass 2 streams the primary
+    records (MAPQ >= min_mapq, not secondary / supplementary / duplicate) of those read names, in the window extended
+    by the longest junction, and pairs each with its supplementary pieces. Pieces on other contigs never give a
+    junction.
+    """
+    alignment, reference, contig, start, end, p = args
     pieces: dict[tuple[str, int], list[str]] = {}
-    for line in samtools_lines(alignment, reference, contig, ["-f", "0x800", "-F", "0x504"], SPLIT_READ_FIELDS):
+    view = ["-q", str(p.min_sa_mapq), "-f", "SUPPLEMENTARY", "-F", "UNMAP,SECONDARY,DUP"]
+    for line in samtools_lines(alignment, reference, f"{contig}:{start + 1}-{end}", view, SPLIT_READ_FIELDS):
         f = line.split("\t", 6)
+        if int(f[3]) <= start:  # overlaps the window but starts in the previous one
+            continue
         strand = "-" if int(f[1]) & 16 else "+"
         pieces.setdefault((f[0], int(f[1]) & 0xC0), []).append(f"{f[2]},{f[3]},{strand},{f[5]},{f[4]},0")
     if not pieces:
         return []
+    reach = p.max_len + MAX_PIECE_SPAN  # the pieces of a junction start at most this far apart
+    primary_region = f"{contig}:{max(0, start - reach) + 1}-{end + reach}"
     out = []
     with tempfile.NamedTemporaryFile("w", suffix=".names.txt") as names:
         names.write("\n".join(sorted({q for q, _ in pieces})) + "\n")
         names.flush()
-        args = ["-q", str(p.min_mapq), "-F", "0xD04", "-N", names.name]
-        for line in samtools_lines(alignment, reference, contig, args, SPLIT_READ_FIELDS):
+        view = ["-q", str(p.min_mapq), "-F", "UNMAP,SECONDARY,DUP,SUPPLEMENTARY", "-N", names.name]
+        for line in samtools_lines(alignment, reference, primary_region, view, SPLIT_READ_FIELDS):
             f = line.split("\t", 6)
             flag = int(f[1])
             sa = pieces.get((f[0], flag & 0xC0))
@@ -67,6 +80,7 @@ def _contig_junctions(args: tuple) -> list[tuple]:
                 for j in split_read_junctions(
                     contig, int(f[3]) - 1, f[5], ";".join(sa), is_reverse=bool(flag & 16), min_sa_mapq=p.min_sa_mapq
                 )
+                if p.min_len <= j[1] - j[0] <= p.max_len
             )
     return out
 
@@ -80,13 +94,19 @@ def stream_junctions(
 ) -> pd.DataFrame:
     """Junctions (chrom, start, end, svtype, len) from all primary split reads, within [min_len, max_len].
 
-    One process per contig (threads in parallel).
+    One job per WINDOW_SIZE window of each contig (threads in parallel).
     """
-    with Pool(max(1, threads)) as pool:
-        parts = pool.map(_contig_junctions, [(alignment, reference, c, p) for c in contigs])
+    with pysam.AlignmentFile(alignment, reference_filename=reference) as aln:
+        lengths = {c: aln.get_reference_length(c) for c in contigs}
+    jobs = [
+        (alignment, reference, c, start, min(start + WINDOW_SIZE, length), p)
+        for c, length in lengths.items()
+        for start in range(0, length, WINDOW_SIZE)
+    ]
+    parts = map_in_processes(_window_junctions, jobs, threads)
     j = pd.DataFrame([r for part in parts for r in part], columns=["chrom", "start", "end", "svtype"])
     j["len"] = j["end"] - j["start"]
-    return j[(j["len"] >= p.min_len) & (j["len"] <= p.max_len)].reset_index(drop=True)
+    return j
 
 
 def cluster_junctions(j: pd.DataFrame, p: CandidateParams) -> pd.DataFrame:
@@ -157,7 +177,7 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
     parser.add_argument("--annotation", required=True, help="Reference annotation parquet")
     parser.add_argument("--output-vcf", required=True, help="Output .vcf.gz")
     parser.add_argument("--contigs", nargs="+", default=None, help="Contigs (default: the contigs of the annotation)")
-    parser.add_argument("--threads", type=int, default=8, help="Contigs processed in parallel")
+    parser.add_argument("--threads", type=int, default=8, help="Windows processed in parallel")
     return parser.parse_args(argv)
 
 
