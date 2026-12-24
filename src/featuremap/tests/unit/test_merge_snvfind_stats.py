@@ -411,3 +411,44 @@ def test_merge_many_unified_shards_sums_exactly(tmp_path):
         assert list(section["combinations"]) == [format(k, f"0{n_filters}b") for k in range(2**n_filters)]
         assert section["combinations"]["000101"] == 5 * n_shards + seeds
         assert section["combinations_total"] == sum(section["combinations"].values())
+
+
+def _sparse(shard: dict, n_filters: int) -> dict:
+    """snvfind --sparse-stats layout of a dense unified shard: zero patterns dropped + combinations_n_filters."""
+    out = json.loads(json.dumps(shard))
+    for section in out.values():
+        section["combinations"] = {k: v for k, v in section["combinations"].items() if v}
+        section["combinations_n_filters"] = n_filters
+    return out
+
+
+@pytest.mark.parametrize("mode", ["sparse", "mixed"])
+def test_merge_sparse_shards_equals_dense(tmp_path, mode):
+    n_shards, n_filters = 5, 6
+    dense_paths, other_paths = [], []
+    for i in range(n_shards):
+        shard = _unified_shard(i, n_filters)
+        for section in shard.values():  # some all-zero patterns so the sparse layout really drops keys
+            for k in list(section["combinations"])[::3]:
+                section["combinations_total"] -= section["combinations"][k]
+                section["combinations"][k] = 0
+        dense = tmp_path / f"dense{i}.json"
+        dense.write_text(json.dumps(shard))
+        dense_paths.append(dense)
+        other = tmp_path / f"other{i}.json"
+        other.write_text(json.dumps(shard if (mode == "mixed" and i % 2) else _sparse(shard, n_filters)))
+        other_paths.append(other)
+
+    merge_snvfind_stats(dense_paths, tmp_path / "dense.json")
+    merge_snvfind_stats(other_paths, tmp_path / "other.json")
+    assert (tmp_path / "other.json").read_bytes() == (tmp_path / "dense.json").read_bytes()
+
+
+def test_merge_sparse_width_mismatch_raises(tmp_path):
+    paths = []
+    for i, n in enumerate((6, 5)):
+        path = tmp_path / f"s{i}.json"
+        path.write_text(json.dumps(_sparse(_unified_shard(i, 6), n)))
+        paths.append(path)
+    with pytest.raises(ValueError, match="width mismatch"):
+        merge_snvfind_stats(paths, tmp_path / "out.json")
