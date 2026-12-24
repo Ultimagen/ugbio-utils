@@ -3004,13 +3004,14 @@ def merge_filtered_shards(  # noqa: PLR0913, C901, PLR0912, PLR0915
         # One part-file per non-empty region, in region order, rows in shard (= concatenation) order.
         part_files: list[str] = []
         for ridx in sorted(fragments):
-            frames = [pl.read_parquet(f) for f in fragments[ridx]]
-            part = frames[0] if len(frames) == 1 else pl.concat(frames, how="vertical")
             part_path = str(Path(tmpdir) / f"part_{ridx:06d}.parquet")
-            part.write_parquet(part_path)
+            if len(fragments[ridx]) == 1:  # region inside one shard chunk (the common case): already its part
+                Path(fragments[ridx][0]).rename(part_path)
+            else:
+                pl.concat([pl.read_parquet(f) for f in fragments[ridx]], how="vertical").write_parquet(part_path)
+                for f in fragments[ridx]:
+                    Path(f).unlink(missing_ok=True)
             part_files.append(part_path)
-            for f in fragments[ridx]:
-                Path(f).unlink(missing_ok=True)
         log.info(f"Successfully processed {len(part_files)} region(s) with data")
         if not part_files:
             raise RuntimeError(
