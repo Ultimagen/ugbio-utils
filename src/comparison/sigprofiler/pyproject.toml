@@ -1,6 +1,6 @@
 [project]
 name = "ugbio_sigprofiler"
-version = "1.38.0"
+version = "1.39.0-0"
 description = "Ultima Genomics COSMIC mutational-signature analysis (SigProfiler), isolated from the ugbio workspace"
 authors = [
     { name = "Ilya Soifer", email = "ilya.soifer@ultimagen.com" },
