@@ -159,6 +159,13 @@ CNV_INFO_TAGS: dict[str, tuple[str, int | str, str, str, str]] = {
     ),
     "DEPTH_START": ("DEPTH_START", 1, "Integer", "Start of the call from depth, before breakpoint refinement", "INFO"),
     "DEPTH_END": ("DEPTH_END", 1, "Integer", "End of the call from depth, before breakpoint refinement", "INFO"),
+    "REF_REPEAT_FRAC": (
+        "REF_REPEAT_FRAC",
+        1,
+        "Float",
+        "Share of the reference 12-mers in the depth interval that occur more than once in it",
+        "INFO",
+    ),
 }
 # CNV_SOURCE values of the depth CNV caller
 CNV_SOURCE_DEPTH = "depth"

@@ -1504,7 +1504,8 @@ class HandlePPMSeqTagsInFeatureMapDataFrame:
         - Otherwise, infer and potentially create them using the following logic:
           - If ST/ET columns exist in featuremap, use them directly
           - If AS/AE/TS/TE columns exist but ST/ET don't, calculate and add ST/ET columns
-          - If neither set exists, set tag columns to None
+          - If only ST exists (start-only ppmSeq libraries), use it and leave the end tag as None
+          - If none of these exist, set tag columns to None
         - Use categorical features dict and ppmseq_adapter_version for disambiguation
         - Raise warnings if any values are inconsistent
 
@@ -1530,7 +1531,8 @@ class HandlePPMSeqTagsInFeatureMapDataFrame:
         This method:
         1. Checks if ST/ET columns already exist in featuremap (CRAM tags)
         2. If not, checks if AS/AE/TS/TE exist (v5 tags) and calculates ST/ET
-        3. Sets start_tag_col and end_tag_col accordingly, or None if no data available
+        3. If not, checks if ST exists without ET (start-only ppmSeq libraries, no end tag)
+        4. Sets start_tag_col and end_tag_col accordingly, or None if no data available
         """
         if self.start_tag_col is None and self.end_tag_col is None:
             if self._cram_tags_in_featuremap():
@@ -1541,11 +1543,9 @@ class HandlePPMSeqTagsInFeatureMapDataFrame:
                 self._add_ppmseq_tags_to_featuremap()
                 self._set_cram_tags()
             elif ST in self.featuremap_df:
-                # Start-only ppmSeq (st, no et; BIOIN-3125): the end tag is missing on every read. Add an all-NaN
-                # ET so is_mixed_start keeps the start split and is_mixed_end / et_fillna follow the NaN rules.
-                self.log("Start-only ppmSeq tags (st, no et): treating the end tag as missing on all reads")
-                self.featuremap_df[ET] = np.nan
-                self._set_cram_tags()
+                # Start-only ppmSeq libraries (e.g. ppmSeq+) have no end tag
+                self.start_tag_col = ST
+                self.end_tag_col = None
             else:
                 self.start_tag_col = None
                 self.end_tag_col = None
@@ -1709,6 +1709,7 @@ class HandlePPMSeqTagsInFeatureMapDataFrame:
             - If TM column exists and contains 'A', replace NaN with UNDETERMINED
             - If TM column exists and doesn't contain 'A', replace NaN with END_UNREACHED
             - If TM column doesn't exist, log warning and replace all NaN with UNDETERMINED
+        If only one of the tags is available, only its filled column is created.
 
         NOTE: The categorical values of the ST and ET columns cannot be changed because they are
         used in inference and must keep the same categories. Their values are duplicated in the
@@ -1722,12 +1723,12 @@ class HandlePPMSeqTagsInFeatureMapDataFrame:
             Name of the column to fill NaN values in end tag, by default 'et_fillna'
         """
         # Ensure we have tag columns set up
-        if self.start_tag_col is None or self.end_tag_col is None:
+        if self.start_tag_col is None and self.end_tag_col is None:
             self.log("Tag columns not set up, cannot fill NaN values", level="warning")
             return
 
-        self.start_tag_fillna_col = st_fillna
-        self.end_tag_fillna_col = et_fillna
+        self.start_tag_fillna_col = st_fillna if self.start_tag_col is not None else None
+        self.end_tag_fillna_col = et_fillna if self.end_tag_col is not None else None
 
         # Convert to string first, then to categorical with PpmseqCategories
         ppmseq_categories = [category.value for category in PpmseqCategories]

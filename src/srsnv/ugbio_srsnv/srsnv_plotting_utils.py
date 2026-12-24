@@ -2670,20 +2670,13 @@ class SRSNVReport:
             return
 
         data_df_tp = self.data_df[self.data_df[LABEL]].copy()
-        # Determine start and end tag columns
-        ppmseq_fillna_tags_in_data = ST_FILLNA in data_df_tp.columns and ET_FILLNA in data_df_tp.columns
-        if ppmseq_fillna_tags_in_data:
-            start_tag_col, end_tag_col = (ST_FILLNA, ET_FILLNA)
-        else:
-            if self.start_tag_col is None or self.end_tag_col is None:
-                logger.warning("ppmSeq tag columns not specified.")
-                start_tag_col, end_tag_col = (ST, ET)
-            else:
-                start_tag_col, end_tag_col = (self.start_tag_col, self.end_tag_col)
-            ppmseq_tags_in_data = start_tag_col in data_df_tp.columns and end_tag_col in data_df_tp.columns
-            if not ppmseq_tags_in_data:
-                data_df_tp[start_tag_col] = np.nan
-                data_df_tp[end_tag_col] = np.nan
+        # Determine start and end tag columns independently, start-only ppmSeq libraries have no end tag
+        start_tag_col = ST_FILLNA if ST_FILLNA in data_df_tp.columns else (self.start_tag_col or ST)
+        end_tag_col = ET_FILLNA if ET_FILLNA in data_df_tp.columns else (self.end_tag_col or ET)
+        for tag_col in (start_tag_col, end_tag_col):
+            if tag_col not in data_df_tp.columns:
+                logger.warning(f"ppmSeq tag column {tag_col} not in data")
+                data_df_tp[tag_col] = np.nan
         # If there are NaNs in the tags, convert to string to avoid issues with groupby
         if data_df_tp[start_tag_col].isna().any() or data_df_tp[end_tag_col].isna().any():
             data_df_tp = data_df_tp.astype({start_tag_col: str, end_tag_col: str})

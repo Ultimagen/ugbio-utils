@@ -169,3 +169,47 @@ class TestPairBounds:
         assert not (tmp_path / "plain.vcf.gz").exists() and not (tmp_path / "plain.vcf.gz.tbi").exists()
         with pysam.VariantFile(out) as v:
             assert [r.info["BREAKPOINT_SOURCE"] for r in v] == ["pair"]
+
+
+class TestReferenceRepeatFrac:
+    """REF_REPEAT_FRAC: share of the reference 12-mers in the depth interval that occur more than once in it."""
+
+    @staticmethod
+    def _fasta(tmp_path, seq):
+        path = tmp_path / "ref.fa"
+        path.write_text(">chr1\n" + "\n".join(seq[i : i + 60] for i in range(0, len(seq), 60)) + "\n")
+        pysam.faidx(str(path))
+        return str(path)
+
+    def test_tandem_repeat_is_high_unique_sequence_is_zero(self, tmp_path):
+        unique = "ACGTTGCAAGGCTTACCGATGCATCGGATCCTAGGCTAACGTTAGCCATGCAGTCGATCGAATTCGGCTAGCATCGACTGA"
+        fa = self._fasta(tmp_path, unique + "CAGTA" * 40 + unique)
+        with pysam.FastaFile(fa) as f:
+            assert bs.reference_repeat_frac(f, "chr1", 0, len(unique)) == 0.0
+            assert bs.reference_repeat_frac(f, "chr1", len(unique), len(unique) + 200) > 0.9  # noqa: PLR2004
+
+    def test_kmers_with_n_are_skipped(self, tmp_path):
+        fa = self._fasta(tmp_path, "N" * 100)
+        with pysam.FastaFile(fa) as f:
+            assert bs.reference_repeat_frac(f, "chr1", 0, 100) == 0.0
+
+    def test_long_intervals_use_both_ends(self, tmp_path, monkeypatch):
+        # with a 100 bp cap, only the first and last 50 bases are read: the repeat in the middle is not seen
+        monkeypatch.setattr(bs, "REPEAT_MAX_LEN", 100)
+        left = "ACGTTGCAAGGCTTACCGATGCATCGGATCCTAGGCTAACGTTAGCCATG"
+        right = "TTGACCAGTGGATCACGTAAGCTCTGAGTCCATAGGTCAACGAGCTTGCA"
+        fa = self._fasta(tmp_path, left + "CAGTA" * 40 + right)
+        with pysam.FastaFile(fa) as f:
+            assert bs.reference_repeat_frac(f, "chr1", 0, 300) == 0.0
+
+    def test_refinement_writes_it_when_the_reference_is_given(self, tmp_path):
+        fa = self._fasta(tmp_path, "CAGTA" * 4000)
+        bam = _write_pairs_bam(str(tmp_path / "p.bam"), [(900, 2000)])
+        vcf = _write_calls_vcf(str(tmp_path / "calls.vcf.gz"), [(500, 2500, "DUP")])
+        out = str(tmp_path / "refined.vcf.gz")
+        bs.refine_cnv_breakpoints(vcf, bam, fa, out, threads=1)
+        with pysam.VariantFile(out) as v:
+            assert next(iter(v)).info["REF_REPEAT_FRAC"] == 1.0
+        bs.refine_cnv_breakpoints(vcf, bam, None, out, threads=1)  # no reference: not written
+        with pysam.VariantFile(out) as v:
+            assert "REF_REPEAT_FRAC" not in next(iter(v)).info
