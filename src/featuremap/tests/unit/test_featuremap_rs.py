@@ -430,6 +430,21 @@ def test_downsample_and_per_class_counts_match_python(tmp_path: Path, merge_kwar
     _assert_frames_identical(expected, actual)
 
 
+def test_recut_with_small_read_chunks(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Shard read chunks that split regions (several fragments per region, across chunks and shards)."""
+    monkeypatch.setattr(f2d, "_SHARD_READ_CHUNK_ROWS", 7)
+    records = _many_records(120)
+    expected, actual = _both_paths(
+        tmp_path,
+        records,
+        REGION_RULES,
+        cuts=[30, 31, 77],
+        chunk_bp=25,
+        merge_kwargs={"downsample_reads": 100, "downsample_seed": 4},
+    )
+    _assert_frames_identical(expected, actual)
+
+
 # ─────────────────────────── merge argument checks ───────────────────────────
 def test_merge_rejects_mismatched_arguments(tmp_path: Path) -> None:
     vcf = _write_vcf(tmp_path / "w.vcf", RECORDS)
