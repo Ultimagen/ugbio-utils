@@ -25,12 +25,12 @@ import sys
 import tempfile
 from collections import Counter
 from dataclasses import dataclass
-from multiprocessing import Pool
 
 import numpy as np
 import pysam
 from ugbio_cnv.analyze_cnv_breakpoint_reads import junction_svtype
 from ugbio_cnv.cnv_vcf_consts import CNV_INFO_TAGS, CNV_SOURCE_DEPTH, CNV_SOURCE_PAIR, CNV_SOURCE_SPLIT_READ
+from ugbio_cnv.worker_pool import map_in_processes
 from ugbio_core.logger import logger
 
 CIGAR_PATTERN = re.compile(r"(\d+)([MIDNSHP=X])")
@@ -294,9 +294,8 @@ def refine_cnv_breakpoints(
     with pysam.VariantFile(input_vcf) as v:
         contigs = list(dict.fromkeys(r.chrom for r in v))
     refined = {}
-    with Pool(threads) as pool:
-        for r in pool.imap_unordered(_refine_contig, [(input_vcf, alignment, reference, c, p) for c in contigs]):
-            refined.update(r)
+    for r in map_in_processes(_refine_contig, [(input_vcf, alignment, reference, c, p) for c in contigs], threads):
+        refined.update(r)
     with pysam.VariantFile(input_vcf) as vin:
         header = vin.header.copy()
         for tag in ("BREAKPOINT_SOURCE", "BREAKPOINT_SUPPORT", "DEPTH_START", "DEPTH_END", "CIEND", "REF_REPEAT_FRAC"):

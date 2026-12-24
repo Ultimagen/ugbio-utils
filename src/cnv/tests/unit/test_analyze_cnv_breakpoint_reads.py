@@ -1495,6 +1495,54 @@ def test_breakpoint_windows_are_read_from_one_handle(temp_bam_file):
     assert evidence.supplementary_reads  # taken from the same two windows
 
 
+def test_window_reads_are_not_held_in_memory():
+    """Reads are streamed: a pileup of non-supporting reads is never all alive at once."""
+    alive, peak = 0, 0
+
+    class CountedRead:
+        is_unmapped = is_secondary = is_supplementary = is_duplicate = is_paired = is_read1 = False
+        flag, reference_start, reference_end = 0, 950, 1050
+
+        def __init__(self, k):
+            nonlocal alive, peak
+            self.query_name = f"r{k}"
+            alive += 1
+            peak = max(peak, alive)
+
+        def __del__(self):
+            nonlocal alive
+            alive -= 1
+
+        def has_tag(self, tag):  # noqa: ARG002
+            return False
+
+    class PileupFile:
+        def fetch(self, chrom, start, end):  # noqa: ARG002
+            return (CountedRead(k) for k in range(1000))
+
+    evidence = analyze_interval_breakpoints(PileupFile(), "chr1", 1000, 5000, 100)
+    assert evidence.total_reads == 1000
+    assert peak < 10
+
+
+@pytest.mark.parametrize(
+    ("sa_tag", "expected"),
+    [
+        ("chr1,951,+,50M50S,60,0;", True),
+        ("chr1,801,+,150M50S,60,0;", True),  # starts before the window and reaches into it
+        ("chr2,951,+,50M50S,60,0;", False),
+        ("chr1,50001,+,50M50S,60,0;", False),
+        ("chr2,951,+,50M50S,60,0;chr1,1951,+,50M50S,60,0;", True),  # any piece may be the primary
+        (None, True),
+    ],
+)
+def test_supplementary_is_kept_only_if_its_primary_may_be_in_the_windows(sa_tag, expected):
+    read = pysam.AlignedSegment()
+    read.set_tag("SA", sa_tag)
+    windows = [(900, 1100), (1900, 2100)]
+    assert analyze_cnv_breakpoint_reads._other_piece_may_be_in_windows(read, "chr1", windows) is expected
+
+
 def test_create_bam_header_declares_the_evidence_read_groups():
     """DUP / DEL (split reads) and PAIR (discordant pairs) are added once; the input's read groups are kept."""
     reads_header = pysam.AlignmentHeader.from_dict(
