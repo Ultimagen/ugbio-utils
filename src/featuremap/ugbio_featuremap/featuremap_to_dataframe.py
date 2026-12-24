@@ -41,6 +41,10 @@
 # The whole conversion runs inside a `pl.StringCache()` context so any
 # categorical columns created later share the same global dictionary.
 
+# `--filtered-shards` / `--filtered-shards-list` replace steps 1-3 with per-shard outputs of the Rust
+# `featuremap-rs filter` (src/featuremap/featuremap-rs). They are re-cut into the same region grid and go through
+# the same merge / downsample code, so the result equals `--input` on the concatenated shards (merge_filtered_shards).
+
 from __future__ import annotations
 
 import argparse
@@ -599,6 +603,15 @@ def header_meta(vcf: str, bcftools_path: str, threads: int = 0) -> tuple[dict, d
     cmd.append(vcf)
 
     txt = subprocess.check_output(cmd, text=True)
+    info, fmt = _header_meta_from_text(txt)
+    log.info(f"Parsed header: {len(info)} INFO fields, {len(fmt)} FORMAT fields")
+    log.debug(f"INFO fields: {list(info.keys())}")
+    log.debug(f"FORMAT fields: {list(fmt.keys())}")
+    return info, fmt
+
+
+def _header_meta_from_text(txt: str) -> tuple[dict, dict]:
+    """The ``header_meta`` dictionaries from header text (as printed by ``bcftools view -h``)."""
     info, fmt = {}, {}
     for m in INFO_RE.finditer(txt):
         k, n, t, d = m.groups()
@@ -606,9 +619,6 @@ def header_meta(vcf: str, bcftools_path: str, threads: int = 0) -> tuple[dict, d
     for m in FORMAT_RE.finditer(txt):
         k, n, t, d = m.groups()
         fmt[k] = {"num": n, "type": t, "cat": _enum(d)}
-    log.info(f"Parsed header: {len(info)} INFO fields, {len(fmt)} FORMAT fields")
-    log.debug(f"INFO fields: {list(info.keys())}")
-    log.debug(f"FORMAT fields: {list(fmt.keys())}")
     return info, fmt
 
 
@@ -674,8 +684,13 @@ def _parse_vcf_contigs(vcf_path: str, bcftools_path: str) -> list[tuple[str, int
     RuntimeError
         If no suitable ``##contig`` lines are found.
     """
-    contig_re = re.compile(r"##contig=<ID=([^,>]+),length=(\d+)")
     header = subprocess.check_output([bcftools_path, "view", "-h", vcf_path], text=True)
+    return _contigs_from_header_text(header)
+
+
+def _contigs_from_header_text(header: str) -> list[tuple[str, int]]:
+    """The alphanumeric ``##contig`` (ID, length) pairs of header text; see :func:`_parse_vcf_contigs`."""
+    contig_re = re.compile(r"##contig=<ID=([^,>]+),length=(\d+)")
     contigs: list[tuple[str, int]] = [
         (cid, int(length))
         for cid, length in (m.groups() for m in contig_re.finditer(header))
@@ -754,7 +769,11 @@ def _generate_genomic_regions(
     log.debug("Extracting contig information from VCF header")
     contigs = _parse_vcf_contigs(vcf_path, bcftools_path)
     log.debug(f"Found {len(contigs)} contigs: {contigs[:5]}{'...' if len(contigs) > 5 else ''}")  # noqa PLR2004
+    return _regions_from_contigs(contigs, bedtools_path, window_size)
 
+
+def _regions_from_contigs(contigs: list[tuple[str, int]], bedtools_path: str, window_size: int) -> list[str]:
+    """Fixed-size ``bedtools makewindows`` windows over ``contigs`` as 1-based ``chr:start-end`` strings."""
     # Write genome.sizes tmp file
     with tempfile.NamedTemporaryFile("w", delete=False) as fh:
         for chrom, length in contigs:
@@ -2763,6 +2782,261 @@ def _cast_column_data_types(featuremap_dataframe: pl.DataFrame, job_cfg: VCFJobC
     return featuremap_dataframe.with_columns(exprs)
 
 
+# ─────────────────── filtered-shard merge (featuremap-rs) ───────────────────
+# ``featuremap-rs filter`` (src/featuremap/featuremap-rs) runs the per-region stage of this module -- bcftools query |
+# awk explode | polars cast | read filters -- on one snvfind shard VCF and writes the kept rows (file order) to
+# Parquet; Enum columns are stored as strings. Its key-value metadata (prefix FEATUREMAP_RS_META_PREFIX) carries the
+# shard's header text, record count, column schema and the resolved read filters. merge_filtered_shards re-cuts those
+# rows into the region grid vcf_to_parquet would use on the concatenated VCF (same window size, same non-empty
+# regions in the same order, same rows per region in the same order) and then runs the unchanged merge / downsample
+# / per-class-count code on the per-region part files, so the output equals vcf_to_parquet's.
+FEATUREMAP_RS_META_PREFIX = "featuremap_rs:"
+DEFAULT_DROP_FORMAT = ("GT", "AD", "X_TCM")  # CLI default, same as `featuremap-rs filter`
+_REGION_IDX_COL = "__fm2df_region_idx"
+_SHARD_READ_CHUNK_ROWS = 2_000_000
+
+
+def _explode_part_schema(header_text: str, drop_info: set[str] | None, drop_format: set[str] | None) -> pl.Schema:
+    """Schema (column order + dtypes) of vcf_to_parquet's explode-mode per-region part files for this header.
+
+    Built by running the Python path's own header parsing and cast expressions on an empty frame, so it cannot drift
+    from what :func:`_cast_column_data_types` produces.
+    """
+    info_meta, fmt_meta = _header_meta_from_text(header_text)
+    info_meta, fmt_meta = _drop_fields(info_meta, fmt_meta, drop_info, drop_format)
+    format_ids = list(fmt_meta.keys())
+    _sanity_check_format_numbers(format_ids, fmt_meta)
+    scalar_fmt_ids, list_fmt_ids = _split_format_ids(format_ids, fmt_meta)
+    info_ids = list(info_meta.keys())
+    cols = [CHROM, POS, ID, QUAL, REF, ALT] + info_ids + format_ids
+    schema = _build_explicit_schema(cols, info_meta, fmt_meta)
+    job_cfg = VCFJobConfig(
+        bcftools_path="",
+        awk_script="",
+        columns=cols,
+        schema=schema,
+        column_config=ColumnConfig(
+            info_meta=info_meta,
+            fmt_meta=fmt_meta,
+            info_ids=info_ids,
+            fmt_ids=format_ids,
+            scalar_fmt_ids=scalar_fmt_ids,
+            list_fmt_ids=list_fmt_ids,
+        ),
+        sample_list=[],
+        log_level=logging.INFO,
+    )
+    return _cast_column_data_types(pl.DataFrame(schema=schema), job_cfg).schema
+
+
+def _dtype_meta_name(dtype: pl.DataType) -> tuple[str, list[str] | None]:
+    """(dtype name, Enum categories) in the form featuremap-rs writes into its schema metadata."""
+    if isinstance(dtype, pl.Enum):
+        return "Enum", list(dtype.categories)
+    if dtype == pl.Int64:
+        return "Int64", None
+    if dtype == pl.Float64:
+        return "Float64", None
+    if dtype == pl.String:
+        return "String", None
+    return str(dtype), None
+
+
+@dataclass
+class _ShardInfo:
+    path: str
+    meta: dict[str, str]
+    n_records: int
+
+
+def _read_shard_info(path: str) -> _ShardInfo:
+    kv = pl.read_parquet_metadata(path)
+    meta = {k[len(FEATUREMAP_RS_META_PREFIX) :]: v for k, v in kv.items() if k.startswith(FEATUREMAP_RS_META_PREFIX)}
+    required = ("header", "schema", "n_records", "read_filters", "drop_format", "drop_info")
+    missing = [k for k in required if k not in meta]
+    if missing:
+        raise ValueError(f"{path} is not a featuremap-rs filtered shard (missing metadata {missing})")
+    return _ShardInfo(path=path, meta=meta, n_records=int(meta["n_records"]))
+
+
+def _check_shards_consistent(
+    shards: list[_ShardInfo],
+    read_filters_json: str | None,
+    read_filter_json_key: str | None,
+    drop_info: set[str] | None,
+    drop_format: set[str] | None,
+) -> pl.Schema:
+    """Validate the shards (same schema / filters / dropped tags, matching the Python path) and return the part
+    schema. ``read_filters_json`` / ``drop_*`` given to the merge must match what the shards were filtered with."""
+    first = shards[0].meta
+    for s in shards[1:]:
+        for key in ("schema", "read_filters", "drop_format", "drop_info"):
+            if s.meta[key] != first[key]:
+                raise ValueError(f"filtered shard {s.path} differs from {shards[0].path} in {key!r}")
+    shard_drop_format = set(json.loads(first["drop_format"]))
+    shard_drop_info = set(json.loads(first["drop_info"]))
+    if drop_format is not None and set(drop_format) != shard_drop_format:
+        raise ValueError(f"--drop-format {sorted(drop_format)} != shards' {sorted(shard_drop_format)}")
+    if drop_info is not None and set(drop_info) != shard_drop_info:
+        raise ValueError(f"--drop-info {sorted(drop_info)} != shards' {sorted(shard_drop_info)}")
+    if read_filters_json:
+        loaded = _load_read_filters(read_filters_json, read_filter_json_key)
+        expected = _prepare_filter_config(loaded) if loaded else []
+        got = json.loads(first["read_filters"]) or []
+        if json.loads(json.dumps(expected)) != got:
+            raise ValueError("the shards were filtered with different read filters than --read-filters-json/-key")
+
+    schema = _explode_part_schema(first["header"], shard_drop_info, shard_drop_format)
+    rs_schema = json.loads(first["schema"])
+    want = []
+    for name, dt in schema.items():
+        dtype_name, categories = _dtype_meta_name(dt)
+        want.append({"name": name, "dtype": dtype_name, "categories": categories})
+    got = [{"name": c["name"], "dtype": c["dtype"], "categories": c.get("categories")} for c in rs_schema]
+    if want != got:
+        diff = [(w, g) for w, g in zip(want, got, strict=False) if w != g][:5]
+        raise ValueError(
+            f"featuremap-rs schema does not match the Python part schema ({len(got)} vs {len(want)} columns; "
+            f"first differences: {diff})"
+        )
+    return schema
+
+
+def merge_filtered_shards(  # noqa: PLR0913, C901, PLR0912, PLR0915
+    shard_parquets: list[str],
+    out: str,
+    *,
+    chunk_bp: int | None = None,
+    read_filters_json: str | None = None,
+    read_filter_json_key: str | None = None,
+    drop_info: set[str] | None = None,
+    drop_format: set[str] | None = None,
+    downsample_reads: int | None = None,
+    downsample_seed: int | None = None,
+    indel_snv_balance_fraction: float | None = None,
+    duplex_oversample_priority: list[str] | None = None,
+    duplex_group_min_fraction: float | None = None,
+    per_class_counts_json: str | None = None,
+    hmer_multi_alt_min_share: float | None = None,
+    per_class_counts_regions: str | None = None,
+) -> None:
+    """Merge featuremap-rs per-shard filtered Parquets into the output :func:`vcf_to_parquet` would write.
+
+    ``shard_parquets`` must be in the order the shard VCFs are concatenated (``bcftools concat -n``) into the
+    featuremap this replaces. The window size is chosen from the summed shard record counts (= the concatenated
+    VCF's ``bcftools index -n``) unless ``chunk_bp`` is given, exactly as :func:`vcf_to_parquet` chooses it.
+    """
+    _validate_duplex_oversample_priority(duplex_oversample_priority)
+    _validate_unit_fractions(
+        indel_snv_balance_fraction=indel_snv_balance_fraction,
+        duplex_group_min_fraction=duplex_group_min_fraction,
+        hmer_multi_alt_min_share=hmer_multi_alt_min_share,
+    )
+    if not shard_parquets:
+        raise ValueError("no filtered shard Parquets given")
+    shards = [_read_shard_info(p) for p in shard_parquets]
+    schema = _check_shards_consistent(shards, read_filters_json, read_filter_json_key, drop_info, drop_format)
+    region_restricted = [s.path for s in shards if s.meta.get("region")]
+    if region_restricted and chunk_bp is None:
+        raise ValueError(
+            f"shards {region_restricted[:3]} were filtered with --region: their record counts do not cover the "
+            "featuremap, so pass --chunk-bp explicitly"
+        )
+    contigs = _contigs_from_header_text(shards[0].meta["header"])
+    if chunk_bp is None:
+        total_records = sum(s.n_records for s in shards)
+        genome_bp = sum(length for _, length in contigs)
+        window_bp = _choose_window_bp(total_records, genome_bp)
+        log.info(
+            f"Adaptive window sizing: total_records={total_records:,}, genome_bp={genome_bp:,}, "
+            f"chosen window={window_bp:,} bp"
+        )
+    else:
+        window_bp = chunk_bp
+        log.info(f"Using explicit window size {window_bp:,} bp (adaptive sizing disabled)")
+    regions = _regions_from_contigs(contigs, _resolve_bedtools_command(), window_bp)
+    log.info(f"Re-cutting {len(shards)} filtered shard(s) into {len(regions)} regions")
+
+    # Region index of (CHROM, POS): a record belongs to the window holding its POS (bcftools -r --regions-overlap 0).
+    # makewindows windows are [k*W, (k+1)*W) per contig, so idx = first_window[CHROM] + (POS - 1) // W; rows on
+    # contigs outside the grid (non-alphanumeric names) or past the contig end are never queried by the Python path.
+    first_idx: dict[str, int] = {}
+    n_windows: dict[str, int] = {}
+    for i, region in enumerate(regions):
+        chrom, span = region.rsplit(":", 1)
+        start = int(span.split("-", 1)[0])
+        if chrom not in first_idx:
+            first_idx[chrom] = i
+            n_windows[chrom] = 0
+        if start != n_windows[chrom] * window_bp + 1:
+            raise RuntimeError(f"unexpected makewindows region {region} (window {window_bp})")
+        n_windows[chrom] += 1
+    contig_len = {c: n for c, n in contigs if c in first_idx}
+    chrom = pl.col(CHROM)
+    first_expr = chrom.replace_strict(first_idx, default=None, return_dtype=pl.Int64)
+    len_expr = chrom.replace_strict(contig_len, default=None, return_dtype=pl.Int64)
+    region_idx_expr = (
+        pl.when((pl.col(POS) >= 1) & (pl.col(POS) <= len_expr))
+        .then(first_expr + (pl.col(POS) - 1) // window_bp)
+        .otherwise(None)
+        .alias(_REGION_IDX_COL)
+    )
+
+    with pl.StringCache(), tempfile.TemporaryDirectory() as tmpdir:
+        fragments: dict[int, list[str]] = {}
+        n_in = n_dropped = 0
+        for si, shard in enumerate(shards):
+            n_rows = pl.scan_parquet(shard.path).select(pl.len()).collect().item()
+            for ci, offset in enumerate(range(0, n_rows, _SHARD_READ_CHUNK_ROWS)):
+                chunk = pl.scan_parquet(shard.path).slice(offset, _SHARD_READ_CHUNK_ROWS).collect()
+                chunk = chunk.select([pl.col(c).cast(dt, strict=True) for c, dt in schema.items()])
+                located = chunk.with_columns(region_idx_expr)
+                n_in += located.height
+                kept = located.filter(pl.col(_REGION_IDX_COL).is_not_null())
+                n_dropped += located.height - kept.height
+                for (ridx,), frag in kept.partition_by(_REGION_IDX_COL, maintain_order=True, as_dict=True).items():
+                    path = str(Path(tmpdir) / f"frag_{ridx:06d}_{si:05d}_{ci:04d}.parquet")
+                    frag.drop(_REGION_IDX_COL).write_parquet(path)
+                    fragments.setdefault(int(ridx), []).append(path)
+        if n_dropped:
+            log.warning(f"{n_dropped:,}/{n_in:,} filtered rows lie outside the region grid and are dropped")
+
+        # One part-file per non-empty region, in region order, rows in shard (= concatenation) order.
+        part_files: list[str] = []
+        for ridx in sorted(fragments):
+            frames = [pl.read_parquet(f) for f in fragments[ridx]]
+            part = frames[0] if len(frames) == 1 else pl.concat(frames, how="vertical")
+            part_path = str(Path(tmpdir) / f"part_{ridx:06d}.parquet")
+            part.write_parquet(part_path)
+            part_files.append(part_path)
+            for f in fragments[ridx]:
+                Path(f).unlink(missing_ok=True)
+        log.info(f"Successfully processed {len(part_files)} region(s) with data")
+        if not part_files:
+            raise RuntimeError(
+                "No Parquet part-files were produced – all regions empty or failed. "
+                "Check log for details. If using read filters, they may be filtering out all data."
+            )
+        _merge_parquet_files_lazy(
+            part_files,
+            out,
+            downsample_reads,
+            downsample_seed,
+            indel_snv_balance_fraction,
+            duplex_oversample_priority,
+            duplex_group_min_fraction,
+            per_class_counts_json,
+            hmer_multi_alt_min_share,
+            per_class_counts_regions,
+        )
+    final_row_count = pl.scan_parquet(out).select(pl.len()).collect().item()
+    log.info(f"Merge completed: {out} ({final_row_count:,} rows)")
+
+
+def _read_lines_file(path: str) -> list[str]:
+    return [line.strip() for line in Path(path).read_text().splitlines() if line.strip()]
+
+
 # ────────────────────────────── CLI entry point ─────────────────────────────
 def main(argv: list[str] | None = None) -> None:
     """
@@ -2774,11 +3048,30 @@ def main(argv: list[str] | None = None) -> None:
     parser = argparse.ArgumentParser(description="Convert feature-map VCF → Parquet", allow_abbrev=True)
     # --in / --out are explicit aliases (documented usage, called by MRDFeatureMap): relying on prefix
     # abbreviation breaks as soon as another flag shares the prefix (e.g. --indel-snv-balance-fraction).
-    parser.add_argument("--input", "--in", dest="input", required=True, help="Input VCF/BCF (bgzipped ok)")
+    source = parser.add_mutually_exclusive_group(required=True)
+    source.add_argument("--input", "--in", dest="input", help="Input VCF/BCF (bgzipped ok)")
+    source.add_argument(
+        "--filtered-shards",
+        nargs="+",
+        default=None,
+        help=(
+            "Instead of --input: per-shard Parquets written by `featuremap-rs filter` from the shard VCFs that are "
+            "concatenated (bcftools concat -n, in this order) into the featuremap. They are re-cut into the region "
+            "grid --input would use and merged / downsampled exactly like --input (explode mode only)."
+        ),
+    )
+    source.add_argument(
+        "--filtered-shards-list", default=None, help="File with one --filtered-shards Parquet path per line, in order"
+    )
     parser.add_argument("--output", "--out", dest="output", required=True, help="Output Parquet file")
     parser.add_argument("--jobs", type=int, default=DEFAULT_JOBS, help="Parallel jobs (0 = auto)")
-    parser.add_argument("--drop-info", nargs="*", default=[], help="INFO tags to drop")
-    parser.add_argument("--drop-format", nargs="*", default=["GT", "AD", "X_TCM"], help="FORMAT tags to drop")
+    parser.add_argument("--drop-info", nargs="*", default=None, help="INFO tags to drop (default: none)")
+    parser.add_argument(
+        "--drop-format",
+        nargs="*",
+        default=None,
+        help=f"FORMAT tags to drop (default: {' '.join(DEFAULT_DROP_FORMAT)})",
+    )
     parser.add_argument(
         "--chunk-bp",
         type=int,
@@ -2924,11 +3217,35 @@ def main(argv: list[str] | None = None) -> None:
     log_level = logging.DEBUG if args.verbose else logging.INFO
     _configure_logging(log_level, check_worker_cache=False)
 
+    if args.input is None:
+        if args.list_mode != "explode" or expand_columns:
+            parser.error("--filtered-shards/--filtered-shards-list support --list-mode explode only")
+        shards = args.filtered_shards or _read_lines_file(args.filtered_shards_list)
+        merge_filtered_shards(
+            shards,
+            args.output,
+            chunk_bp=args.chunk_bp,
+            read_filters_json=args.read_filters_json,
+            read_filter_json_key=args.read_filter_json_key,
+            # given -> must match what the shards were filtered with; omitted -> taken from the shards
+            drop_info=None if args.drop_info is None else set(args.drop_info),
+            drop_format=None if args.drop_format is None else set(args.drop_format),
+            downsample_reads=args.downsample_reads,
+            downsample_seed=args.downsample_seed,
+            indel_snv_balance_fraction=args.indel_snv_balance_fraction,
+            duplex_oversample_priority=duplex_oversample_priority,
+            duplex_group_min_fraction=args.duplex_group_min_fraction,
+            per_class_counts_json=args.per_class_counts_json,
+            hmer_multi_alt_min_share=args.hmer_multi_alt_min_share,
+            per_class_counts_regions=args.per_class_counts_regions,
+        )
+        return
+
     vcf_to_parquet(
         vcf=args.input,
         out=args.output,
-        drop_info=set(args.drop_info),
-        drop_format=set(args.drop_format),
+        drop_info=set(args.drop_info or []),
+        drop_format=set(DEFAULT_DROP_FORMAT if args.drop_format is None else args.drop_format),
         chunk_bp=args.chunk_bp,
         jobs=args.jobs,
         list_mode=args.list_mode,
