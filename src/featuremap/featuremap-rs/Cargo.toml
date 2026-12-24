@@ -1,0 +1,28 @@
+[package]
+name = "featuremap-rs"
+version = "0.1.0"
+edition = "2021"
+description = "Per-shard FeatureMap VCF reader + read-filter engine (Rust port of the featuremap_to_dataframe filter stage)"
+license = "Apache-2.0"
+publish = false
+
+[[bin]]
+name = "featuremap-rs"
+path = "src/main.rs"
+
+[dependencies]
+anyhow = "1"
+clap = { version = "4", features = ["derive"] }
+crossbeam-channel = "0.5"
+regex = "1"
+serde_json = { version = "1", features = ["preserve_order", "arbitrary_precision"] }  # arbitrary_precision: tell integer from float literals like Python json
+arrow-array = "57"
+arrow-schema = "57"
+parquet = { version = "57", default-features = false, features = ["arrow", "zstd", "snap"] }
+hts-sys = { version = "2.3", default-features = false, features = ["bzip2", "lzma", "libdeflate"] }
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 4
+strip = true
