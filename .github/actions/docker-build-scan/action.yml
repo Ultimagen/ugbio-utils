@@ -145,6 +145,19 @@ runs:
         build-args: ${{ inputs.build-args }}
         labels: ${{ inputs.labels }}
 
+    # Trivy, Syft and the token check each used to export the image from the Docker daemon (docker save
+    # is the dominant cost for a multi-GB image). Export once; all three read this archive.
+    # A shell redirect, not 'docker save -o', which is 2-3x slower.
+    - name: Export the image once for the scans
+      id: archive
+      if: steps.build.outcome == 'success'
+      shell: bash
+      env:
+        SCAN_REF: ${{ inputs.scan-ref }}
+      run: |
+        docker save "${SCAN_REF}" > "${RUNNER_TEMP}/image.tar"
+        ls -l "${RUNNER_TEMP}/image.tar"
+
     - name: Run Trivy to scan built image
       id: trivy-image
       if: steps.build.outcome == 'success'
@@ -155,7 +168,7 @@ runs:
         TRIVY_SECRET_CONFIG: ${{ github.action_path }}/trivy-secret.yaml
       with:
         scan-type: 'image'
-        image-ref: ${{ inputs.scan-ref }}
+        input: ${{ runner.temp }}/image.tar
         vuln-type: 'os,library'
         severity: 'CRITICAL,HIGH'
         scanners: 'vuln,secret'
@@ -175,8 +188,8 @@ runs:
         SCAN_REF: ${{ inputs.scan-ref }}
         SYFT_IMAGE: ${{ inputs.syft-image }}
       run: |
-        docker run --rm -v /var/run/docker.sock:/var/run/docker.sock -v "${PWD}:/out" \
-          "${SYFT_IMAGE}" "docker:${SCAN_REF}" -q -o syft-json=/out/sbom.json
+        docker run --rm -v "${RUNNER_TEMP}/image.tar:/image.tar:ro" -v "${PWD}:/out" \
+          "${SYFT_IMAGE}" "docker-archive:/image.tar" -q -o syft-json=/out/sbom.json
 
     - name: Date for the Grype database cache key
       id: grype-db-date
@@ -230,18 +243,26 @@ runs:
         SCAN_REF: ${{ inputs.scan-ref }}
       run: |
         [ -n "${TOKEN}" ] || exit 0
+        archive="${RUNNER_TEMP}/image.tar"
+        # Fail closed: a missing archive must not read as "token not found"
+        if [ ! -s "${archive}" ] || [ "$(tar -tf "${archive}" | wc -l)" -lt 2 ]; then
+          echo "::error::Image archive missing or unreadable; cannot check for the build token"
+          { echo ""; echo "### Build token check"; echo "> [!CAUTION]"; echo "> **The image archive is missing; push blocked.**"; } >> "${GITHUB_STEP_SUMMARY}"
+          exit 1
+        fi
         encoded=$(printf 'x-access-token:%s' "${TOKEN}" | base64 -w0)
-        dir=$(mktemp -d -p "${RUNNER_TEMP}")
-        docker save "${SCAN_REF}" | tar -xf - -C "${dir}"
+        patterns=$(mktemp -p "${RUNNER_TEMP}")
+        { printf '%s\n' "${TOKEN}"; printf '%s\n' "${encoded}"; } > "${patterns}"
         found=0
-        for layer in $(find "${dir}" -type f); do
-          if zcat -f "${layer}" | grep -aF -e "${TOKEN}" -e "${encoded}" > /dev/null; then
-            echo "::error::Build token found in image layer ${layer#"${dir}"/}"
-            found_layers+="- \`${layer#"${dir}"/}\`"$'\n'
+        while IFS= read -r member; do
+          # No -q and no pipefail: grep reads the whole stream, so an early match cannot turn into a SIGPIPE status
+          if tar -xOf "${archive}" -- "${member}" | zcat -f | grep -aF -f "${patterns}" > /dev/null; then
+            echo "::error::Build token found in image layer ${member}"
+            found_layers+="- \`${member}\`"$'\n'
             found=1
           fi
-        done
-        rm -rf "${dir}"
+        done < <(tar -tf "${archive}" | grep -v '/$')
+        rm -f "${patterns}"
         {
           echo ""
           echo "### Build token check"
@@ -293,3 +314,8 @@ runs:
           --image "${SCAN_REF}" \
           --policy "${{ inputs.policy }}" \
           --github-step-summary "$GITHUB_STEP_SUMMARY"
+
+    - name: Remove the image archive
+      if: always()
+      shell: bash
+      run: rm -f "${RUNNER_TEMP}/image.tar"
