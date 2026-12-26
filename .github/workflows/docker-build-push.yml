@@ -339,3 +339,7 @@ jobs:
         if: always() && runner.environment == 'github-hosted' && inputs.free-disk-threshold-gb > 0
         continue-on-error: true
         run: df -h / "${{ runner.temp }}"
+
+      - name: Remove the OCI directory
+        if: always() && inputs.direct-oci
+        run: rm -rf "${RUNNER_TEMP}/image-oci"

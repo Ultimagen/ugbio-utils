@@ -342,4 +342,5 @@ runs:
     - name: Remove the image archive
       if: always()
       shell: bash
-      run: rm -rf "${RUNNER_TEMP}/image.tar" "${RUNNER_TEMP}/image-oci"
+      # image-oci (direct-oci) is pushed by the caller afterwards, which removes it
+      run: rm -f "${RUNNER_TEMP}/image.tar"
