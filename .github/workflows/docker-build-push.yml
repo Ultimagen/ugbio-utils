@@ -66,7 +66,7 @@ on:
         type: boolean
         default: false
       free-disk-threshold-gb:
-        description: "Free preinstalled toolchains before the build only when less than this many GB are available on / (default: 100). Large runners already have far more, and the cleanup takes 1-4 minutes. 0 skips it, a very large value always runs it"
+        description: "Free preinstalled toolchains before the build only when less than this many GiB are available on / (default: 100). Large runners already have far more, and the cleanup takes 1-4 minutes. 0 skips it, a very large value always runs it"
         required: false
         type: number
         default: 100
@@ -122,9 +122,13 @@ jobs:
           THRESHOLD_GB: ${{ inputs.free-disk-threshold-gb }}
         run: |
           df -h /
-          avail_gb=$(df --output=avail -BG / | tail -1 | tr -dc '0-9')
-          if [ "${avail_gb}" -ge "${THRESHOLD_GB%.*}" ]; then
-            echo "${avail_gb} GB available (threshold ${THRESHOLD_GB} GB): skipping the cleanup"
+          # Exact bytes (df -BG rounds up), compared as numbers so fractional and exponent forms
+          # (99.5, 1.5E+15) work. Anything unparseable runs the cleanup: it is the safe default.
+          avail_bytes=$(df --output=avail -B1 / | tail -1 | tr -dc '0-9')
+          number='^[0-9]+([.][0-9]+)?([eE][+-]?[0-9]+)?$'
+          if [[ "${avail_bytes}" =~ ^[0-9]+$ && "${THRESHOLD_GB}" =~ ${number} ]] \
+            && awk -v avail="${avail_bytes}" -v gb="${THRESHOLD_GB}" 'BEGIN { exit !(avail >= gb * 1073741824) }'; then
+            echo "$((avail_bytes / 1073741824)) GiB available (threshold ${THRESHOLD_GB} GiB): skipping the cleanup"
             exit 0
           fi
           sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /usr/local/.ghcup \
