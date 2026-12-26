@@ -18,6 +18,7 @@ from ugbio_mrd.mrd_report_renderer import render_analysis_report, render_qc_repo
 
 RESULTS_HTML_REPORT = ".mrd_analysis_report.html"
 QC_HTML_REPORT = ".mrd_qc_report.html"
+MATCHED_FINAL_SIGNATURE_VCF = ".matched_signature.final.vcf.gz"
 BASE_PATH = Path(__file__).parent  # should be: src/mrd/ugbio_mrd
 
 # Default thresholds for optional locus filters.
@@ -182,6 +183,40 @@ def _matched_subset(df: pd.DataFrame) -> pd.DataFrame:
     if "signature_type" in df.columns:
         return df[df["signature_type"] == "matched"]
     return df
+
+
+def _write_final_matched_signature(
+    mrd_report_inputs: "MrdReportInputs",
+    df_final_matched: pd.DataFrame,
+    filters: tuple[tuple[str, str], ...],
+) -> Path | None:
+    """
+    Write the matched signature restricted to the records used for detection.
+
+    This is an optional output: any failure is logged as a warning and None is returned,
+    so that it never aborts the MRD report. Any output from a previous run, or partial output
+    from a failed write, is removed so that a stale VCF is never mistaken for this run's signature.
+    """
+    final_matched_vcf = Path(mrd_report_inputs.output_dir) / (
+        mrd_report_inputs.output_basename + MATCHED_FINAL_SIGNATURE_VCF
+    )
+    output_files = (final_matched_vcf, Path(f"{final_matched_vcf}.tbi"))
+    for f in output_files:
+        f.unlink(missing_ok=True)
+    try:
+        n_final = mrd.write_filtered_signature_vcf(
+            mrd_report_inputs.matched_signature_vcf,
+            df_final_matched,
+            str(final_matched_vcf),
+            filters_description="; ".join(f"{name}: {desc}" for name, desc in filters if desc),
+        )
+    except Exception as e:  # noqa: BLE001
+        logger.warning(f"Could not write final matched signature VCF {final_matched_vcf}: {e}")
+        for f in output_files:
+            f.unlink(missing_ok=True)
+        return None
+    logger.info(f"Final matched signature ({n_final} records) saved to {final_matched_vcf}")
+    return final_matched_vcf
 
 
 def _n_loci(df: pd.DataFrame) -> int:
@@ -865,6 +900,18 @@ def generate_mrd_report(mrd_report_inputs: MrdReportInputs) -> tuple[Path, Path]
         "alpha": detection.alpha,
     }
     pd.DataFrame([detection_record]).to_hdf(output_h5_file, key="detection_result", mode="a")
+
+    # Optional output, written after the core detection outputs so a failure here cannot prevent them.
+    if matched_exists:
+        _write_final_matched_signature(
+            mrd_report_inputs,
+            df_final_matched=_matched_subset(mrd.get_active_signatures(df_signatures_filt, excluded_per_sig)),
+            filters=(
+                ("signature_filter_query", signature_filter_query),
+                ("noisy_loci", low_quality_read_filter_desc),
+                ("multi_read_locus", multi_read_locus_filter_desc),
+            ),
+        )
 
     # ── QC report: compute secondary analyses, render via Jinja2 ──
     logger.info(f"Generating MRD QC report (Jinja2). {qc_html_path=}")
