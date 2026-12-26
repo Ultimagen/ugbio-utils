@@ -260,6 +260,9 @@ runs:
         IMAGE_PATH: ${{ steps.archive.outputs.path }}
       run: |
         [ -n "${TOKEN}" ] || exit 0
+        # shell: bash runs with -e and pipefail. This script reads every exit status itself (grep exits 1 for
+        # "no match", and PIPESTATUS must be read after the pipeline), so neither may abort it half way.
+        set +e +o pipefail
         archive="${IMAGE_PATH}"
         summary_caution() { { echo ""; echo "### Build token check"; echo "> [!CAUTION]"; echo "> **$1; push blocked.**"; } >> "${GITHUB_STEP_SUMMARY}"; }
 
