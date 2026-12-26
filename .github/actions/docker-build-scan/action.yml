@@ -50,6 +50,10 @@ inputs:
     description: "BuildKit cache export (docker/build-push-action cache-to). Use 'none' to disable; exporting a large image to the GitHub Actions cache can dominate the build time"
     required: false
     default: "type=gha,mode=max"
+  direct-oci:
+    description: "'true': do not load the image into the runner's Docker. BuildKit writes an OCI layout directory (RUNNER_TEMP/image-oci), the scans read it, and the caller pushes that exact directory (e.g. with skopeo). Saves the load into the Docker daemon and the docker save"
+    required: false
+    default: "false"
   ignore-unfixed:
     description: "Ignore unfixed vulnerabilities (default: false)"
     required: false
@@ -135,9 +139,10 @@ runs:
         file: ${{ inputs.docker-file }}
         target: ${{ inputs.docker-target }}
         provenance: false
-        load: true
+        load: ${{ inputs.direct-oci != 'true' }}
         push: false
-        tags: ${{ inputs.tags }}
+        outputs: ${{ inputs.direct-oci == 'true' && format('type=oci,tar=false,dest={0}/image-oci', runner.temp) || '' }}
+        tags: ${{ inputs.direct-oci == 'true' && inputs.scan-ref || inputs.tags }}
         cache-from: ${{ inputs.cache-from != 'none' && inputs.cache-from || '' }}
         cache-to: ${{ inputs.cache-to != 'none' && inputs.cache-to || '' }}
         secrets: |
@@ -154,9 +159,18 @@ runs:
       shell: bash
       env:
         SCAN_REF: ${{ inputs.scan-ref }}
+        DIRECT_OCI: ${{ inputs.direct-oci }}
       run: |
-        docker save "${SCAN_REF}" > "${RUNNER_TEMP}/image.tar"
-        ls -l "${RUNNER_TEMP}/image.tar"
+        if [ "${DIRECT_OCI}" = true ]; then
+          # BuildKit already wrote the image; nothing to export
+          path="${RUNNER_TEMP}/image-oci"
+          du -sh "${path}"
+        else
+          path="${RUNNER_TEMP}/image.tar"
+          docker save "${SCAN_REF}" > "${path}"
+          ls -l "${path}"
+        fi
+        echo "path=${path}" >> "${GITHUB_OUTPUT}"
 
     - name: Run Trivy to scan built image
       id: trivy-image
@@ -168,7 +182,7 @@ runs:
         TRIVY_SECRET_CONFIG: ${{ github.action_path }}/trivy-secret.yaml
       with:
         scan-type: 'image'
-        input: ${{ runner.temp }}/image.tar
+        input: ${{ steps.archive.outputs.path }}
         vuln-type: 'os,library'
         severity: 'CRITICAL,HIGH'
         scanners: 'vuln,secret'
@@ -187,9 +201,11 @@ runs:
       env:
         SCAN_REF: ${{ inputs.scan-ref }}
         SYFT_IMAGE: ${{ inputs.syft-image }}
+        IMAGE_PATH: ${{ steps.archive.outputs.path }}
+        SYFT_SCHEME: ${{ inputs.direct-oci == 'true' && 'oci-dir' || 'docker-archive' }}
       run: |
-        docker run --rm -v "${RUNNER_TEMP}/image.tar:/image.tar:ro" -v "${PWD}:/out" \
-          "${SYFT_IMAGE}" "docker-archive:/image.tar" -q -o syft-json=/out/sbom.json
+        docker run --rm -v "${IMAGE_PATH}:/image:ro" -v "${PWD}:/out" \
+          "${SYFT_IMAGE}" "${SYFT_SCHEME}:/image" -q -o syft-json=/out/sbom.json
 
     - name: Date for the Grype database cache key
       id: grype-db-date
@@ -241,11 +257,19 @@ runs:
       env:
         TOKEN: ${{ inputs.github-token }}
         SCAN_REF: ${{ inputs.scan-ref }}
+        IMAGE_PATH: ${{ steps.archive.outputs.path }}
       run: |
         [ -n "${TOKEN}" ] || exit 0
-        archive="${RUNNER_TEMP}/image.tar"
+        archive="${IMAGE_PATH}"
+        if [ -d "${archive}" ]; then
+          list() { (cd "${archive}" && find . -type f | sed 's#^\./##'); }
+          member_stream() { cat "${archive}/$1"; }
+        else
+          list() { tar -tf "${archive}" | grep -v '/$'; }
+          member_stream() { tar -xOf "${archive}" -- "$1"; }
+        fi
         # Fail closed: a missing archive must not read as "token not found"
-        if [ ! -s "${archive}" ] || [ "$(tar -tf "${archive}" | wc -l)" -lt 2 ]; then
+        if [ -z "${archive}" ] || [ ! -e "${archive}" ] || [ "$(list | wc -l)" -lt 2 ]; then
           echo "::error::Image archive missing or unreadable; cannot check for the build token"
           { echo ""; echo "### Build token check"; echo "> [!CAUTION]"; echo "> **The image archive is missing; push blocked.**"; } >> "${GITHUB_STEP_SUMMARY}"
           exit 1
@@ -256,12 +280,12 @@ runs:
         found=0
         while IFS= read -r member; do
           # No -q and no pipefail: grep reads the whole stream, so an early match cannot turn into a SIGPIPE status
-          if tar -xOf "${archive}" -- "${member}" | zcat -f | grep -aF -f "${patterns}" > /dev/null; then
+          if member_stream "${member}" | zcat -f | grep -aF -f "${patterns}" > /dev/null; then
             echo "::error::Build token found in image layer ${member}"
             found_layers+="- \`${member}\`"$'\n'
             found=1
           fi
-        done < <(tar -tf "${archive}" | grep -v '/$')
+        done < <(list)
         rm -f "${patterns}"
         {
           echo ""
@@ -318,4 +342,4 @@ runs:
     - name: Remove the image archive
       if: always()
       shell: bash
-      run: rm -f "${RUNNER_TEMP}/image.tar"
+      run: rm -rf "${RUNNER_TEMP}/image.tar" "${RUNNER_TEMP}/image-oci"

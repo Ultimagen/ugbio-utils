@@ -80,6 +80,11 @@ on:
         required: false
         type: string
         default: "type=gha,mode=max"
+      direct-oci:
+        description: "Opt-in: do not load the image into the runner's Docker. BuildKit writes an OCI layout, the scans read it, and exactly that directory is pushed with skopeo (as a Docker v2s2 manifest, layers unchanged). Saves the load and the docker save (about 2.5 min for ncv)"
+        required: false
+        type: boolean
+        default: false
       cve-policy:
         description: "CVE policy for the image scan: 'warn' flags findings only, 'block' does not publish the image on CRITICAL with a fix (default: warn)"
         required: false
@@ -279,17 +284,33 @@ jobs:
           policy: ${{ inputs.cve-policy }}
           cache-from: ${{ inputs.cache-from }}
           cache-to: ${{ inputs.cache-to }}
+          direct-oci: ${{ inputs.direct-oci }}
           artifact-retention-days: "30"
 
       - name: Push image tags
         id: push
+        env:
+          DIRECT_OCI: ${{ inputs.direct-oci }}
         run: |
           set -e
-          for dest in $(echo "${{ env.DOCKER_DESTINATIONS }}" | sed 's/,/ /g'); do
-            docker push "${dest}"
-          done
-          # The pushed image's digest: the exact artifact, whatever happens to its tags later
-          echo "image_digest=$(docker inspect --format '{{ index .RepoDigests 0 }}' "${SCAN_REF}" | sed 's/.*@//')" >> "${GITHUB_OUTPUT}"
+          if [ "${DIRECT_OCI}" = true ]; then
+            # Push exactly the directory that was scanned. Layers keep their digests, so existing ones are skipped.
+            command -v skopeo > /dev/null || { sudo apt-get update -qq && sudo apt-get install -y -qq skopeo; }
+            digest_file="${RUNNER_TEMP}/image-digest"
+            for dest in $(echo "${{ env.DOCKER_DESTINATIONS }}" | sed 's/,/ /g'); do
+              skopeo copy --format v2s2 --digestfile "${digest_file}" "oci:${RUNNER_TEMP}/image-oci" "docker://${dest}"
+              # All destinations must carry the same manifest
+              [ -z "${first_digest}" ] && first_digest=$(cat "${digest_file}")
+              [ "$(cat "${digest_file}")" = "${first_digest}" ] || { echo "::error::${dest} got digest $(cat "${digest_file}"), expected ${first_digest}"; exit 1; }
+            done
+            echo "image_digest=${first_digest}" >> "${GITHUB_OUTPUT}"
+          else
+            for dest in $(echo "${{ env.DOCKER_DESTINATIONS }}" | sed 's/,/ /g'); do
+              docker push "${dest}"
+            done
+            # The pushed image's digest: the exact artifact, whatever happens to its tags later
+            echo "image_digest=$(docker inspect --format '{{ index .RepoDigests 0 }}' "${SCAN_REF}" | sed 's/.*@//')" >> "${GITHUB_OUTPUT}"
+          fi
 
       - name: Update action summary with built tags
         # Values reach the script as environment variables, never as shell source (a branch name may hold $(...))
