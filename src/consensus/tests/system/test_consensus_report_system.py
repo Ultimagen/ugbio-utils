@@ -69,7 +69,7 @@ def test_consensus_report_on_chr1_region(region_inputs, tmp_path):
     assert manifest_csv.exists()
 
     html = output.read_text()
-    assert "Both-strands duplex" in html
+    assert "Duplex" in html and "Run summary" in html
     assert "Consensus tool performance" in html
 
     # --- One sample, expected duplex/consensus values for this fixed region ---
@@ -83,10 +83,10 @@ def test_consensus_report_on_chr1_region(region_inputs, tmp_path):
     # BAM passes through as singletons). This matches the whole-run dup_sets_merged
     # total from the consensus log (533) below.
     assert row["duplex_n_reads"] == 215
-    assert row["single_strand_n_reads"] == 318
-    assert row["duplex_n_reads"] + row["single_strand_n_reads"] == row["consensus_dup_sets_merged"]
+    assert row["simplex_n_reads"] == 318
+    assert row["duplex_n_reads"] + row["simplex_n_reads"] == row["consensus_dup_sets_merged"]
     assert row["duplex_avg_family_size"] == pytest.approx(2.1441860, rel=1e-4)
-    assert row["single_strand_avg_family_size"] == pytest.approx(2.1069182, rel=1e-4)
+    assert row["simplex_avg_family_size"] == pytest.approx(2.1069182, rel=1e-4)
 
     # Consensus stdout log parsed into the table: whole-run dup-set totals.
     assert row["consensus_dup_sets_merged"] == 533
@@ -154,6 +154,6 @@ def test_three_way_input_singletons_consensus_report(region_inputs, tmp_path):
 
     # Duplex metrics only for the consensus row; the two CRAM-less rows are null.
     assert by_name.loc["Z0236.consensus", "duplex_n_reads"] == 215
-    assert by_name.loc["Z0236.consensus", "single_strand_n_reads"] == 318
+    assert by_name.loc["Z0236.consensus", "simplex_n_reads"] == 318
     assert pd.isna(by_name.loc["Z0236.input", "duplex_n_reads"])
     assert pd.isna(by_name.loc["Z0236.singletons", "duplex_n_reads"])
