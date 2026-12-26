@@ -261,32 +261,70 @@ runs:
       run: |
         [ -n "${TOKEN}" ] || exit 0
         archive="${IMAGE_PATH}"
-        if [ -d "${archive}" ]; then
-          list() { (cd "${archive}" && find . -type f | sed 's#^\./##'); }
-          member_stream() { cat "${archive}/$1"; }
-        else
-          list() { tar -tf "${archive}" | grep -v '/$'; }
-          member_stream() { tar -xOf "${archive}" -- "$1"; }
-        fi
-        # Fail closed: a missing archive must not read as "token not found"
-        if [ -z "${archive}" ] || [ ! -e "${archive}" ] || [ "$(list | wc -l)" -lt 2 ]; then
-          echo "::error::Image archive missing or unreadable; cannot check for the build token"
-          { echo ""; echo "### Build token check"; echo "> [!CAUTION]"; echo "> **The image archive is missing; push blocked.**"; } >> "${GITHUB_STEP_SUMMARY}"
+        summary_caution() { { echo ""; echo "### Build token check"; echo "> [!CAUTION]"; echo "> **$1; push blocked.**"; } >> "${GITHUB_STEP_SUMMARY}"; }
+
+        # Fail closed. Only "every member was read and searched, and grep found nothing" counts as clean:
+        # a missing, truncated or damaged archive, a failed extraction, a corrupt layer or a grep error must
+        # never read as "token not found".
+        members=$(mktemp -p "${RUNNER_TEMP}")
+        patterns=$(mktemp -p "${RUNNER_TEMP}")
+        trap 'rm -f "${members}" "${patterns}"' EXIT
+        if [ -z "${archive}" ] || [ ! -e "${archive}" ]; then
+          echo "::error::Image archive missing; cannot check for the build token"
+          summary_caution "The image archive is missing"
           exit 1
         fi
+        if [ -d "${archive}" ]; then
+          # %P: path relative to the start directory; the subshell's status is find's own
+          (cd "${archive}" && find . -type f -printf '%P\n') > "${members}"
+          list_rc=$?
+          member_stream() { cat "${archive}/$1"; }
+        else
+          tar -tf "${archive}" > "${members}.all" && grep -v '/$' "${members}.all" > "${members}"
+          list_rc=$?
+          rm -f "${members}.all"
+          member_stream() { tar -xOf "${archive}" -- "$1"; }
+        fi
+        if [ "${list_rc}" != 0 ] || [ "$(wc -l < "${members}")" -lt 2 ]; then
+          echo "::error::Could not list the image archive (status ${list_rc}, $(wc -l < "${members}") members); cannot check for the build token"
+          summary_caution "The image archive could not be read"
+          exit 1
+        fi
+
         encoded=$(printf 'x-access-token:%s' "${TOKEN}" | base64 -w0)
-        patterns=$(mktemp -p "${RUNNER_TEMP}")
         { printf '%s\n' "${TOKEN}"; printf '%s\n' "${encoded}"; } > "${patterns}"
+        if [ -z "${encoded}" ] || [ ! -s "${patterns}" ]; then
+          echo "::error::Could not prepare the token patterns"
+          summary_caution "The token check could not be prepared"
+          exit 1
+        fi
+
         found=0
+        errors=0
+        searched=0
         while IFS= read -r member; do
-          # No -q and no pipefail: grep reads the whole stream, so an early match cannot turn into a SIGPIPE status
-          if member_stream "${member}" | zcat -f | grep -aF -f "${patterns}" > /dev/null; then
+          # No -q and no pipefail: grep reads the whole stream, so an early match cannot turn into a SIGPIPE status.
+          # The three statuses are read explicitly instead.
+          member_stream "${member}" | zcat -f | grep -aF -f "${patterns}" > /dev/null
+          status=("${PIPESTATUS[@]}")
+          searched=$((searched + 1))
+          if [ "${status[2]}" = 0 ]; then
             echo "::error::Build token found in image layer ${member}"
             found_layers+="- \`${member}\`"$'\n'
             found=1
+          elif [ "${status[2]}" = 1 ] && [ "${status[0]}" = 0 ] && [ "${status[1]}" = 0 ]; then
+            : # read, decompressed and searched; no match
+          else
+            echo "::error::Could not search ${member} (read ${status[0]}, decompress ${status[1]}, search ${status[2]})"
+            errors=$((errors + 1))
           fi
-        done < <(list)
-        rm -f "${patterns}"
+        done < "${members}"
+        echo "Searched ${searched} archive file(s); ${errors} could not be searched"
+
+        if [ "${errors}" != 0 ]; then
+          summary_caution "${errors} image file(s) could not be searched for the build token"
+          exit 1
+        fi
         {
           echo ""
           echo "### Build token check"
