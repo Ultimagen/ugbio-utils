@@ -299,7 +299,7 @@ input → singletons → consensus reading order above is preserved in the table
 Outputs (alongside `--output`):
 
 - `<output>.html` — the self-contained HTML report.
-- `<output>.json` — `{"samples": [per-sample metrics], "histograms": {sample: {"family_size", "depth"}},
+- `<output>_summary.json` — `{"samples": [per-sample metrics], "histograms": {sample: {"family_size", "depth"}},
   "qc": QC summary or null}`.
 - `<output>_per_sample.csv` — full per-sample metrics table (provenance).
 - `<output>_manifest.csv` — resolved input paths (provenance).
@@ -327,7 +327,10 @@ with a truth set (e.g. HG002), the calibration counts only hmers inside `--hcr` 
 and more than `--truth-pad` bases from a `--truth-vcf` variant, and every indel there is
 an error. Inputs (alignments and BEDs, optionally gzipped) may be local paths or `s3://` URIs (streamed with
 presigned URLs). The pair orientation is read from `--pair-orientation-tag` (default `po`), else from the
-read1/reverse flags. Molecules are duplex when both orientations are present, a read has `nf` and `nr` > 0,
+read1/reverse flags; raw mates without mate fields are paired by name (unknown if the mate is outside the
+analysed window). The `rn` entries may be raw read names with or without the strand digit of
+`unpair_rename_by_strand`. A contig missing from `--known-sites` is not masked, and one missing from
+`--truth-vcf` is left out of the calibration (both with a warning). Molecules are duplex when both orientations are present, a read has `nf` and `nr` > 0,
 or it is marked `dx`. The JSON is strict (NaN/inf written as `null`).
 If kaleido is installed the figures also get static SVG copies.
 
@@ -338,8 +341,8 @@ consensus_qc --consensus x.consensus.dx.cram --raw x.dups.umi.bam --reference re
     --out x.consensus_qc.html
 ```
 
-`--regions` takes `chr:start-end` strings and / or BED files (overlapping intervals are
-merged); `--contigs` restricts the BED intervals to some contigs.
+`--regions` takes `chr:start-end` strings and / or BED files (anything that is not `chr:start-end`;
+overlapping intervals are merged); `--contigs` restricts the BED intervals to some contigs.
 
 ## Modules
 

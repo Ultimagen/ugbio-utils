@@ -373,12 +373,18 @@ def _resolve_scan_intervals(
 
 def pair_orientation(read: pysam.AlignedSegment, tag: str = "po") -> str:
     """F1R2 / F2R1 (FF / RR for same-strand pairs) from the pair orientation tag, else from the read and mate
-    reverse flags of a paired read, as ``unpair_rename_by_strand`` derives it; ``?`` for an unpaired read."""
+    reverse flags of a paired read, as ``unpair_rename_by_strand`` derives it; ``?`` for an unpaired read, or a
+    paired read without mate fields (no RNEXT, no 0x20), whose mate strand is unknown."""
     if read.has_tag(tag):
         return read.get_tag(tag)
-    if not read.is_paired:
+    if not read.is_paired or (read.next_reference_id < 0 and not read.mate_is_reverse):
         return "?"
     rev1, rev2 = (read.is_reverse, read.mate_is_reverse) if read.is_read1 else (read.mate_is_reverse, read.is_reverse)
+    return orientation_from_strands(rev1=rev1, rev2=rev2)
+
+
+def orientation_from_strands(*, rev1: bool, rev2: bool) -> str:
+    """Pair orientation from the reverse flags of R1 and R2."""
     if rev1 == rev2:
         return "RR" if rev1 else "FF"
     return "F2R1" if rev1 else "F1R2"

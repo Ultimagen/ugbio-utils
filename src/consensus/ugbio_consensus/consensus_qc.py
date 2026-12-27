@@ -41,6 +41,7 @@ import datetime
 import gzip
 import html
 import json
+import re
 import sys
 import zlib
 
@@ -54,12 +55,13 @@ import plotly.offline
 import pysam
 from plotly.subplots import make_subplots
 
-from ugbio_consensus.duplex_metrics import pair_orientation
+from ugbio_consensus.duplex_metrics import orientation_from_strands, pair_orientation
 
 SLOTS = ["F1R2-F", "F1R2-R", "F2R1-F", "F2R1-R"]
 POS_BIN = 10
 N_POS_BINS = 60
 N = ord("N")
+REGION_PATTERN = re.compile(r".+:[\d,]+-[\d,]+")
 
 
 # ---------------------------------------------------------------- input
@@ -100,20 +102,27 @@ def open_alignments(path, index, reference):
 
 
 def read_bytes(path):
-    """Content of a local file or an s3:// object, gunzipped when the name ends in .gz."""
+    """Content of a local file or an s3:// object, gunzipped when the name ends in .gz (any case)."""
     if path.startswith("s3://"):
         bucket, key = _s3_split(path)
         data = boto3.client("s3").get_object(Bucket=bucket, Key=key)["Body"].read()
     else:
         with open(path, "rb") as f:
             data = f.read()
-    return gzip.decompress(data) if path.endswith(".gz") else data
+    return gzip.decompress(data) if path.lower().endswith(".gz") else data
 
 
 def parse_region(text):
-    contig, rng = text.split(":")
+    # contig names may contain colons (hg38 HLA contigs)
+    contig, rng = text.rsplit(":", 1)
     start, end = (int(x.replace(",", "")) for x in rng.split("-"))
     return contig, start - 1, end
+
+
+def lacks_contig(vcf, contig):
+    """True if fetch would reject [contig]: the VCF is indexed and neither its header nor its index has it.
+    (An unindexed VCF is left to fail in fetch.)"""
+    return vcf.index is not None and contig not in vcf.header.contigs and contig not in vcf.index
 
 
 def known_positions(path, contig, start, end):
@@ -122,6 +131,9 @@ def known_positions(path, contig, start, end):
     if not path:
         return out
     with pysam.VariantFile(path) as vcf:
+        if lacks_contig(vcf, contig):
+            print(f"warning: no contig {contig} in {path}; no known sites are masked on it", file=sys.stderr)
+            return out
         for rec in vcf.fetch(contig, max(0, start), end):
             for p in range(rec.start - 1, rec.start + len(rec.ref) + 1):
                 out.add(p)
@@ -149,11 +161,11 @@ def read_bed(path):
 
 
 def expand_regions(regions, contigs=None):
-    """chr:start-end strings, with BED files expanded into their merged intervals (1-based, inclusive).
-    BED intervals are restricted to [contigs] if given."""
+    """chr:start-end strings, with BED files (anything else) expanded into their merged intervals (1-based,
+    inclusive). BED intervals are restricted to [contigs] if given."""
     out = []
     for r in regions:
-        if r.endswith((".bed", ".bed.gz")):
+        if not REGION_PATTERN.fullmatch(r):
             for c, ivs in read_bed(r).items():
                 if contigs is None or c in contigs:
                     out.extend(f"{c}:{s + 1}-{e}" for s, e in ivs)
@@ -184,6 +196,12 @@ def clean_mask(args, contig, ref0, length):
             m &= keep
     if args.truth_vcf:
         with pysam.VariantFile(args.truth_vcf) as vcf:
+            if lacks_contig(vcf, contig):
+                print(
+                    f"warning: no contig {contig} in {args.truth_vcf}; it is left out of the calibration",
+                    file=sys.stderr,
+                )
+                return np.zeros(length, bool)
             for rec in vcf.fetch(contig, ref0, ref0 + length):
                 m[max(rec.start - args.truth_pad - ref0, 0) : max(rec.stop + args.truth_pad - ref0, 0)] = False
     return m
@@ -272,6 +290,33 @@ def mate_stem(name):
     return name[:-2] if name.endswith(("/1", "/2")) else name
 
 
+def find_sources(cons_read, raw_by_key):
+    """Raw reads listed in the rn tag of a consensus read, from {(name stem, is_reverse): read}. An entry is
+    either a raw read name (either mate) or, after unpair_rename_by_strand, the name plus a strand digit
+    (0 forward, 1 reverse). The full name is tried first, so a name without the digit is not cut short, and a
+    source must belong to the molecule of the consensus read (unless that read has no CS)."""
+
+    def in_molecule(rd):
+        return rd is not None and (cons_read.cs.startswith("read:") or rd.cs == cons_read.cs)
+
+    found = []
+    for name in cons_read.rn:
+        stem = mate_stem(name)
+        hits = [rd for rev in (False, True) if in_molecule(rd := raw_by_key.get((stem, rev)))]
+        if not hits and name.endswith(("0", "1")):
+            hits = [rd for rd in [raw_by_key.get((name[:-1], name.endswith("1")))] if in_molecule(rd)]
+        found.extend(hits)
+    return list(dict.fromkeys(found))
+
+
+def source_keys(name):
+    """The (name stem, is_reverse) keys of raw reads that an rn entry can stand for (see find_sources)."""
+    keys = [(mate_stem(name), False), (mate_stem(name), True)]
+    if name.endswith(("0", "1")):
+        keys.append((name[:-1], name.endswith("1")))
+    return keys
+
+
 def parse_read(aln, ref0, ref, po_tag="po"):
     if aln.query_sequence is None or aln.cigartuples is None:
         return None
@@ -349,15 +394,15 @@ def molecule_class(cons_reads):
 
 def fam_bin(n):
     """Family-size bin of a molecule: n = raw reads of the molecule (sum of nf + nr over its consensus reads)."""
-    for hi, label in ((2, "2"), (4, "3-4"), (9, "5-9"), (19, "10-19")):
+    for hi, label in ((1, "1"), (2, "2"), (4, "3-4"), (9, "5-9"), (19, "10-19")):
         if n <= hi:
             return label
     return "20+"
 
 
-FAM_BINS = ["2", "3-4", "5-9", "10-19", "20+"]
+FAM_BINS = ["1", "2", "3-4", "5-9", "10-19", "20+"]
 CALIB_FAM_BINS = FAM_BINS
-CALIB_FAM_COLORS = ["#fee08b", "#fdae61", "#f46d43", "#d73027", "#a50026"]
+CALIB_FAM_COLORS = ["#969696", "#fee08b", "#fdae61", "#f46d43", "#d73027", "#a50026"]
 CALIB_Q_EDGES = [0, 10, 20, 25, 30, 35, 38, 40, 45, 55, 61, 100]
 
 
@@ -608,12 +653,15 @@ class Analysis:
             cons_kept.append(kept)
             if kept:
                 for n in rd.rn:
-                    need.add((n[:-1], n.endswith("1")))
+                    need.update(source_keys(n))
 
         # raw reads
         mols = collections.defaultdict(lambda: {"slots": collections.Counter(), "overlap": False})
         raw_by_key = {}
         raw_sample = []
+        # reads of pairs without the orientation tag or mate fields, oriented by their names after the scan
+        by_name = collections.defaultdict(dict)  # stem -> {is_read1: (cs, is_reverse)}
+        unoriented = []  # parsed reads of those pairs
         thr = int(a.raw_sample * 1000)
         for aln in raw_file.fetch(contig, w0, w1):
             if aln.is_secondary or aln.is_supplementary or aln.is_unmapped:
@@ -622,10 +670,14 @@ class Analysis:
                 continue
             cs, po = aln.get_tag("CS"), pair_orientation(aln, a.pair_orientation_tag)
             m = mols[cs]
-            m["slots"][f"{po}-{'R' if aln.is_reverse else 'F'}"] += 1
+            stem = mate_stem(aln.query_name)
+            pair_by_name = po == "?" and aln.is_paired
+            if pair_by_name:
+                by_name[stem][aln.is_read1] = (cs, aln.is_reverse)
+            else:
+                m["slots"][f"{po}-{'R' if aln.is_reverse else 'F'}"] += 1
             if not m["overlap"]:
                 m["overlap"] = any(s < end and e > start for s, e in aln.get_blocks())
-            stem = mate_stem(aln.query_name)
             key = (stem, aln.is_reverse)
             sampled = zlib.crc32(stem.encode()) % 1000 < thr
             if key in need or sampled:
@@ -637,9 +689,19 @@ class Analysis:
                     raw_by_key[key] = rd
                 if sampled:
                     raw_sample.append(rd)
+                if pair_by_name:
+                    unoriented.append(rd)
+        orientations = {}
+        for stem, mates in by_name.items():
+            po = orientation_from_strands(rev1=mates[True][1], rev2=mates[False][1]) if len(mates) == 2 else "?"
+            orientations[stem] = po
+            for cs, rev in mates.values():
+                mols[cs]["slots"][f"{po}-{'R' if rev else 'F'}"] += 1
+        for rd in unoriented:
+            rd.po = orientations[rd.name]
         print(
             f"[{region}] {len(mols)} molecules, {len(raw_sample)} sampled raw reads, "
-            f"{len(raw_by_key)}/{len(need)} raw reads of families with events",
+            f"{len(raw_by_key)} raw reads of families with events",
             file=sys.stderr,
         )
 
@@ -774,8 +836,7 @@ class Analysis:
         for cs in core:
             for rd, kept in cons_by_mol.get(cs, []):
                 for ev, p, q in kept:
-                    srcs = [raw_by_key.get((n[:-1], n.endswith("1"))) for n in rd.rn]
-                    found = [s for s in srcs if s is not None]
+                    found = find_sources(rd, raw_by_key)
                     cover = support = 0
                     for s in found:
                         c, sup = raw_support(ev, s)
@@ -957,7 +1018,7 @@ def fig_html(fig):
         svg = svg[svg.find("<svg") :]
     except Exception as e:
         _STATIC_FIGURES["enabled"] = False
-        msg = str(e).strip().splitlines()[0]
+        msg = (str(e).strip().splitlines() or [type(e).__name__])[0]
         print(f"warning: static figure export failed ({msg}); figures are interactive-only", file=sys.stderr)
         return interactive
     return f'<div class="fig-static">{svg}</div><div class="fig-js">{interactive}</div>'
@@ -1174,6 +1235,7 @@ def qc_sections(an, args, numbers=QC_NUMBERS):  # noqa: C901, PLR0915
         "<b>Family size</b> = raw reads of the molecule: the sum of nf + nr over all its consensus reads (+1 per "
         "passed-through read), used for every by-family breakdown, for raw and consensus reads alike. Bins: "
         + ", ".join(FAM_BINS)
+        + " (1 = only one raw read of a molecule without consensus reads was seen, e.g. its mate is unmapped)"
         + ". A molecule is analysed when any of its consensus reads (or, without consensus reads, any raw read) "
         "overlaps a region; it is counted once.</div>",
         '<div class="kpis">',
@@ -1189,8 +1251,13 @@ def qc_sections(an, args, numbers=QC_NUMBERS):  # noqa: C901, PLR0915
         "</div>",
     ]
     tab = pd.crosstab(withc["consensus class"], withc["cons_slots"]).reindex(index=["duplex", "simplex"], fill_value=0)
-    tab = tab.reindex(columns=[1, 2, 3, 4], fill_value=0)
-    tab.columns = [f"{c} representation{'s' if c > 1 else ''}" for c in tab.columns]
+    # 0 representations: consensus reads without an F1R2 / F2R1 orientation
+    tab = tab.reindex(columns=[0, 1, 2, 3, 4], fill_value=0)
+    if not tab[0].any():
+        tab = tab.drop(columns=0)
+    tab.columns = [
+        "0 (unknown orientation)" if c == 0 else f"{c} representation{'s' if c > 1 else ''}" for c in tab.columns
+    ]
     pct = tab.div(tab.sum(axis=1).replace(0, 1), axis=0) * 100
     fig = go.Figure()
     for c in pct.columns:

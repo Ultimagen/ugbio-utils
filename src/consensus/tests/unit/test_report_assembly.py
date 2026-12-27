@@ -228,6 +228,16 @@ def test_run_creates_output_parent_with_external_work_dir(metrics_df, tmp_path, 
     assert (tmp_path / "new" / "reports" / "run_manifest.csv").exists()
 
 
+def test_run_json_does_not_overwrite_an_input_of_the_same_stem(metrics_df, tmp_path, monkeypatch):
+    monkeypatch.setattr(consensus_report, "build_metrics_table", lambda *a, **k: metrics_df)
+    stats = tmp_path / "Z0315.json"
+    stats.write_text("{}")
+    argv = ["consensus_report", "--reference", "/dev/null", "--cram", "s.cram", "--sorter-stats-csv", "s.csv"]
+    consensus_report.run([*argv, "--sorter-stats-json", str(stats), "--output", str(tmp_path / "Z0315.html")])
+    assert stats.read_text() == "{}"
+    assert (tmp_path / "Z0315_summary.json").exists()
+
+
 def test_default_qc_regions_follow_the_duplex_scan(tmp_path):
     """QC regions default to the targets the duplex scan uses: on --duplex-chrom, or all of them when no target
     is on it or the scan is 'all'; explicit --qc-regions win."""

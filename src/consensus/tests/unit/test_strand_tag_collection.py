@@ -385,6 +385,14 @@ def test_pair_orientation_from_flags(read1, reverse, mate_reverse, expected):
     assert duplex_metrics.pair_orientation(read, "xo") == "F2R1"
 
 
+@pytest.mark.parametrize("read1", [True, False])
+def test_pair_orientation_is_unknown_without_mate_fields(read1):
+    hdr = pysam.AlignmentHeader.from_dict({"HD": {"VN": "1.6"}, "SQ": [{"SN": CHROM, "LN": CHROM_LEN}]})
+    read = _paired(hdr, "r", 100, read1=read1, reverse=not read1, mate_reverse=False, mi=1)
+    read.next_reference_id, read.next_reference_start = -1, -1
+    assert duplex_metrics.pair_orientation(read) == "?"
+
+
 def test_consensus_reads_of_both_orientations_are_duplex(tmp_path):
     """One-strand nf/nr and no dx, but the CS family has F1R2 and F2R1 consensus reads: duplex, as in QC."""
 

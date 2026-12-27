@@ -113,7 +113,57 @@ def test_clean_mask_intersects_beds_and_pads_truth_variants(tmp_path):
     np.testing.assert_array_equal(m, expected)
 
 
-def _molecule_fixture(tmp_path):
+def test_regions_accept_colon_contigs_and_any_bed_name(tmp_path):
+    hla = "HLA-A*01:01:01:01"
+    assert cqc.parse_region(f"{hla}:1,001-2000") == (hla, 1000, 2000)
+    plain = write_bed(tmp_path / "targets.txt", ["chr1\t0\t10"])
+    upper = write_bed(tmp_path / "PANEL.BED.GZ", [f"{hla}\t0\t10"], gz=True)
+    assert cqc.expand_regions([plain, upper, f"{hla}:1-5"]) == ["chr1:1-10", f"{hla}:1-10", f"{hla}:1-5"]
+
+
+def test_contig_missing_from_a_vcf(tmp_path):
+    header = pysam.VariantHeader()
+    header.contigs.add("chr20", length=1000)
+    vcf = str(tmp_path / "chr20.vcf.gz")
+    with pysam.VariantFile(vcf, "wz", header=header) as out:
+        out.write(out.new_record(contig="chr20", start=99, alleles=("A", "G")))
+    pysam.tabix_index(vcf, preset="vcf", force=True)
+    assert cqc.known_positions(vcf, "chr21", 0, 200) == set()
+    args = SimpleNamespace(hcr=None, targets=None, truth_vcf=vcf, truth_pad=10)
+    assert not cqc.clean_mask(args, "chr21", 0, 200).any()
+
+
+class _Source:
+    def __init__(self, cs, key):
+        self.cs, self.key = cs, key
+
+
+@pytest.mark.parametrize(
+    ("rn", "expected"),
+    [
+        (["a0", "a1"], [("a", False), ("a", True)]),  # names with the strand digit
+        (["1230"], [("1230", False), ("1230", True)]),  # without it: either mate, the name is not cut to 123
+        (["b/1", "b/2"], [("b", False), ("b", True)]),
+        (["other0"], []),  # a read of that name in another molecule is not a source
+    ],
+)
+def test_sources_of_a_consensus_read(rn, expected):
+    molecules = {"a": "m1", "1230": "m1", "123": "m1", "b": "m1", "other": "m2"}
+    raw = {(n, rev): _Source(cs, (n, rev)) for n, cs in molecules.items() for rev in (False, True)}
+    assert set(expected) <= {k for n in rn for k in cqc.source_keys(n)}
+    assert [r.key for r in cqc.find_sources(SimpleNamespace(rn=rn, cs="m1"), raw)] == expected
+
+
+def test_static_figure_failure_without_a_message(monkeypatch):
+    def fail(*args, **kwargs):
+        raise TimeoutError
+
+    monkeypatch.setitem(cqc._STATIC_FIGURES, "enabled", value=True)
+    monkeypatch.setattr(cqc.go.Figure, "to_image", fail)
+    assert "fig-static" not in cqc.fig_html(cqc.go.Figure())
+
+
+def _molecule_fixture(tmp_path, *, raw_without_mate_fields=False, cons_po=True):
     """Consensus + raw BAMs of 4 molecules around chr1:[1000, 2000), each read a perfect copy of the reference:
     m1 duplex (family 3+3+2+2 = 10), m2 simplex (4+4), m3 simplex with only its forward read in the region (3+3),
     m4 outside the region, m5 simplex (2+2) outside the region but with a passed-through raw read (no rn) in it,
@@ -151,10 +201,16 @@ def _molecule_fixture(tmp_path):
         names = [f"{cs}{po}_{i}" for i in range(n)]
         for rev, pos in ((False, fpos), (True, rpos)):
             rn = ",".join(f"{q}{int(rev)}" for q in names)
-            tags = [("CS", cs), ("po", po), ("rn", rn), ("nf", 0 if rev else n), ("nr", n if rev else 0)]
+            tags = [("CS", cs), ("rn", rn), ("nf", 0 if rev else n), ("nr", n if rev else 0)]
+            tags += [("po", po)] if cons_po else []
             cons.append(read(f"{cs}{po}", pos, rev, tags + ([("dx", 1)] if dx else [])))
             mate = ("/2" if rev else "/1") if cs == "m2" else ""
-            raw.extend(read(q + mate, pos, rev, [("CS", cs), ("po", po)]) for q in names)
+            for q in names:
+                a = read(q + mate, pos, rev, [("CS", cs), ("po", po)])
+                if raw_without_mate_fields:
+                    a.set_tag("po", None)
+                    a.flag |= 1 | (64 if rev == (po == "F2R1") else 128)
+                raw.append(a)
     passed = read("m5F2R1_0", 1200, rev=False, tags=[("CS", "m5"), ("po", "F2R1")])
     cons.append(passed)
     raw.append(passed)
@@ -214,6 +270,27 @@ def test_qc_of_a_region_with_one_class_or_no_consensus(tmp_path, region):
     assert len(parts) == len(cqc.QC_SECTIONS)
     assert summary["duplex_molecules"] == 0
     assert summary["simplex_molecules"] == (1 if region == "chr1:1551-1560" else 0)
+
+
+def _qc_args(fasta, cons, raw):
+    return SimpleNamespace(
+        consensus=cons, consensus_index=None, raw=raw, raw_index=None, reference=fasta, regions=["chr1:1001-2000"],
+        contigs=None, known_sites=None, truth_vcf=None, hcr=None, targets=None, truth_pad=10, min_molecules=2,
+        min_vaf=0.2, raw_sample=1.0, margin=2000, max_examples=5, sample="s", pair_orientation_tag="po",
+    )  # fmt: skip
+
+
+def test_raw_mates_without_mate_fields_are_oriented_by_name(tmp_path):
+    args = _qc_args(*_molecule_fixture(tmp_path, raw_without_mate_fields=True))
+    an = cqc.run_analysis(args)
+    duplex = next(row for row in an.mol_rows if row["class"] == "duplex")
+    assert (duplex["raw_reads_F1R2"], duplex["raw_reads_F2R1"], duplex["raw_slots"]) == (3, 2, 4)
+
+
+def test_molecules_of_unknown_orientation_stay_in_the_representations_table(tmp_path):
+    args = _qc_args(*_molecule_fixture(tmp_path, cons_po=False))
+    parts, _ = cqc.qc_sections(cqc.run_analysis(args), args)
+    assert "0 (unknown orientation)" in parts[0]
 
 
 def test_json_summary_has_no_nan(tmp_path):

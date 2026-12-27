@@ -26,7 +26,7 @@ Per sample the report covers:
 
 The report is target-agnostic: the Quotient exome case is just the run where a
 targets BED happens to be provided. Besides the HTML it writes
-``<output>_per_sample.csv`` and ``<output>.json`` (per-sample metrics and the QC
+``<output>_per_sample.csv`` and ``<output>_summary.json`` (per-sample metrics and the QC
 summary).
 
 CLI
@@ -1058,7 +1058,8 @@ def run(argv: list[str]) -> pd.DataFrame:
             "histograms": metrics.attrs.get(_HISTOGRAMS_KEY, {}),
             "qc": qc_summary,
         },
-        os.path.splitext(args.output)[0] + ".json",
+        # not "<stem>.json", which can be an input (e.g. --sorter-stats-json)
+        os.path.splitext(args.output)[0] + "_summary.json",
     )
 
     generate_report(
