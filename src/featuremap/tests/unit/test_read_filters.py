@@ -285,3 +285,54 @@ def test_integration_filtering_works(tmp_path: Path):
 
 if __name__ == "__main__":
     pytest.main([__file__])
+
+
+def test_apply_read_filters_duplicate_named_gnomad_rules_keep_null_as_rare():
+    """Two region rules both named 'rare' on gnomAD_AF: the second gets the suffixed mask column
+    (__filter_rare__1); both must still treat a missing gnomAD_AF as rare (pass)."""
+    frame = pl.DataFrame({"gnomAD_AF": [None, 0.0001, 0.5], "POS": [1, 2, 3]})
+    rule = {"name": "rare", "type": "region", "field": "gnomAD_AF", "op": "lt", "value": 0.001}
+    result = _apply_read_filters(frame, {"filters": [dict(rule), dict(rule)]})
+    assert result["POS"].to_list() == [1, 2]
+
+
+def test_apply_read_filters_unnamed_gnomad_rule_keeps_null_as_rare():
+    """An unnamed region rule's mask column is named by filter_dataframe (field_op); null handling must find it."""
+    frame = pl.DataFrame({"gnomAD_AF": [None, 0.0001, 0.5], "POS": [1, 2, 3]})
+    rule = {"type": "region", "field": "gnomAD_AF", "op": "lt", "value": 0.001}
+    result = _apply_read_filters(frame, {"filters": [rule]})
+    assert result["POS"].to_list() == [1, 2]
+
+
+def test_apply_read_filters_any_of_applies_region_null_handling_per_leaf():
+    """Region null handling applies to leaves inside any_of (they inherit the composite's region type):
+    any_of(ID == '.', DP >= 20) keeps a row with parsed ID=None (VCF '.') and DP=10, like a standalone rule."""
+    frame = pl.DataFrame(
+        {
+            "ID": [None, "rs1", "rs2", None],
+            "DP": [10, 10, 30, 30],
+            "gnomAD_AF": [0.5, 0.5, 0.5, None],
+            "POS": [1, 2, 3, 4],
+        }
+    )
+    any_of = {
+        "name": "novel_or_deep",
+        "type": "region",
+        "op": "any_of",
+        "filters": [
+            {"field": "ID", "op": "eq", "value": "."},
+            {"field": "DP", "op": "ge", "value": 20},
+        ],
+    }
+    assert _apply_read_filters(frame, {"filters": [any_of]})["POS"].to_list() == [1, 3, 4]
+    # missing gnomAD_AF inside a composite is also rare
+    any_rare = {
+        "name": "rare_or_deep",
+        "type": "region",
+        "op": "any_of",
+        "filters": [
+            {"field": "gnomAD_AF", "op": "lt", "value": 0.001},
+            {"field": "DP", "op": "ge", "value": 100},
+        ],
+    }
+    assert _apply_read_filters(frame, {"filters": [any_rare]})["POS"].to_list() == [4]
