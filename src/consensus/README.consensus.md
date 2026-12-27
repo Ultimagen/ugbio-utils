@@ -330,7 +330,9 @@ presigned URLs). The pair orientation is read from `--pair-orientation-tag` (def
 read1/reverse flags; raw mates without mate fields are paired by name (unknown if the mate is outside the
 analysed window). The `rn` entries may be raw read names with or without the strand digit of
 `unpair_rename_by_strand`. A contig missing from `--known-sites` is not masked, and one missing from
-`--truth-vcf` is left out of the calibration (both with a warning). Molecules are duplex when both orientations are present, a read has `nf` and `nr` > 0,
+`--truth-vcf` is left out of the calibration (both with a warning). A molecule's reads are collected within
+`--margin` bp (default 2000; fixed at 2000 in the duplex scan) of the region where it is first seen, so reads
+of a molecule wider than that can be left out of its family size. Molecules are duplex when both orientations are present, a read has `nf` and `nr` > 0,
 or it is marked `dx`. The JSON is strict (NaN/inf written as `null`).
 If kaleido is installed the figures also get static SVG copies.
 

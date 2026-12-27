@@ -141,6 +141,8 @@ def _empty_calibration():
 class _Source:
     def __init__(self, cs, key):
         self.cs, self.key = cs, key
+        self.rev = key[1]
+        self.mate = "2" if self.rev else "1"
 
 
 @pytest.mark.parametrize(
@@ -151,12 +153,15 @@ class _Source:
         (["1230"], 1, 0, [("1230", False)]),
         (["1230"], 0, 1, [("1230", True)]),
         (["b/1", "b/2"], 1, 1, [("b", False), ("b", True)]),
+        (["b/2"], 1, 1, [("b", True)]),  # the suffix names the mate
         (["other0"], 1, 0, []),  # a read of that name in another molecule is not a source
+        (["4560"], 1, 0, []),  # 4560 exists (other mate only), so it is not read as 456 + strand digit
     ],
 )
 def test_sources_of_a_consensus_read(rn, nf, nr, expected):
     molecules = {"a": "m1", "1230": "m1", "123": "m1", "b": "m1", "other": "m2"}
     raw = {(n, rev): _Source(cs, (n, rev)) for n, cs in molecules.items() for rev in (False, True)}
+    raw |= {key: _Source("m1", key) for key in (("4560", True), ("456", False))}
     assert set(expected) <= {k for n in rn for k in cqc.source_keys(n)}
     cons = SimpleNamespace(rn=rn, cs="m1", nf=nf, nr=nr)
     assert [r.key for r in cqc.find_sources(cons, raw)] == expected

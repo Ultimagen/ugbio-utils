@@ -235,6 +235,7 @@ class Read:
         "rn",
         "dup",
         "read1",
+        "mate",
         "dx",
         "has_qual",
     )
@@ -293,22 +294,37 @@ def mate_stem(name):
 def find_sources(cons_read, raw_by_key):
     """Raw reads listed in the rn tag of a consensus read, from {(name stem, is_reverse): read}. An entry is
     either a raw read name or, after unpair_rename_by_strand, the name plus a strand digit (0 forward,
-    1 reverse). The full name is tried first, so a name without the digit is not cut short; its mates are told
-    apart by the strands the consensus read fused (nf forward, nr reverse). A source must belong to the
-    molecule of the consensus read (unless that read has no CS)."""
+    1 reverse). The full name is tried first, so a name without the digit is not cut short: a /1 or /2 suffix
+    picks that mate, else the mates are told apart by the strands the consensus read fused (nf forward, nr
+    reverse). A source must belong to the molecule of the consensus read (unless that read has no CS)."""
 
     def in_molecule(rd):
         return rd is not None and (cons_read.cs.startswith("read:") or rd.cs == cons_read.cs)
 
-    revs = [rev for rev, n in ((False, cons_read.nf), (True, cons_read.nr)) if n] or [False, True]
+    fused = [rev for rev, n in ((False, cons_read.nf), (True, cons_read.nr)) if n] or [False, True]
     found = []
     for name in cons_read.rn:
         stem = mate_stem(name)
-        hits = [rd for rev in revs if in_molecule(rd := raw_by_key.get((stem, rev)))]
-        if not hits and name.endswith(("0", "1")):
-            hits = [rd for rd in [raw_by_key.get((name[:-1], name.endswith("1")))] if in_molecule(rd)]
-        found.extend(hits)
+        mates = [rd for rev in (False, True) if in_molecule(rd := raw_by_key.get((stem, rev)))]
+        if mates:
+            if stem != name:
+                found.extend(rd for rd in mates if rd.mate in (None, name[-1]))
+            else:
+                found.extend(rd for rd in mates if rd.rev in fused)
+        elif name.endswith(("0", "1")):
+            rd = raw_by_key.get((name[:-1], name.endswith("1")))
+            if in_molecule(rd):
+                found.append(rd)
     return list(dict.fromkeys(found))
+
+
+def mate_number(aln):
+    """Mate number (1 or 2) from the QNAME suffix or the pair flags; None for an unpaired read without a suffix."""
+    if aln.query_name.endswith(("/1", "/2")):
+        return aln.query_name[-1]
+    if aln.is_paired:
+        return "1" if aln.is_read1 else "2"
+    return None
 
 
 def source_keys(name):
@@ -328,6 +344,7 @@ def parse_read(aln, ref0, ref, po_tag="po"):
     rd.name = aln.query_name
     rd.rev = aln.is_reverse
     rd.read1 = aln.is_read1
+    rd.mate = mate_number(aln)
     rd.dup = aln.is_duplicate
     rd.start, rd.end = aln.reference_start, aln.reference_end
     seq = np.frombuffer(aln.query_sequence.encode(), np.uint8)
