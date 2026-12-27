@@ -26,7 +26,7 @@ Per sample the report covers:
 
 The report is target-agnostic: the Quotient exome case is just the run where a
 targets BED happens to be provided. Besides the HTML it writes
-``<output>_per_sample.csv`` and ``<output>_summary.json`` (per-sample metrics and the QC
+``<output>_per_sample.csv`` and ``<output>.json`` (per-sample metrics and the QC
 summary).
 
 CLI
@@ -1025,6 +1025,10 @@ def run_qc(args: Namespace, samples: list[SampleInputs]) -> tuple[list[str], dic
 def run(argv: list[str]) -> pd.DataFrame:
     args = parse_args(argv[1:])
     samples = _samples_from_args(args)
+    # the report writes <output stem>.json, which must not replace an input (checked before the slow scan)
+    json_path = os.path.splitext(args.output)[0] + ".json"
+    if os.path.realpath(json_path) in {os.path.realpath(s.sorter_stats_json) for s in samples if s.sorter_stats_json}:
+        raise SystemExit(f"--output {args.output} would overwrite the input {json_path}; choose another output name")
     logger.info("Analyzing %d sample(s)", len(samples))
 
     work_dir = args.work_dir or os.path.join(os.path.dirname(os.path.abspath(args.output)), "consensus_report_work")
@@ -1058,8 +1062,7 @@ def run(argv: list[str]) -> pd.DataFrame:
             "histograms": metrics.attrs.get(_HISTOGRAMS_KEY, {}),
             "qc": qc_summary,
         },
-        # not "<stem>.json", which can be an input (e.g. --sorter-stats-json)
-        os.path.splitext(args.output)[0] + "_summary.json",
+        os.path.splitext(args.output)[0] + ".json",
     )
 
     generate_report(

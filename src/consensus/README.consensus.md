@@ -299,8 +299,8 @@ input → singletons → consensus reading order above is preserved in the table
 Outputs (alongside `--output`):
 
 - `<output>.html` — the self-contained HTML report.
-- `<output>_summary.json` — `{"samples": [per-sample metrics], "histograms": {sample: {"family_size", "depth"}},
-  "qc": QC summary or null}`.
+- `<output>.json` — `{"samples": [per-sample metrics], "histograms": {sample: {"family_size", "depth"}},
+  "qc": QC summary or null}`. The report does not run if this path is a `--sorter-stats-json` input.
 - `<output>_per_sample.csv` — full per-sample metrics table (provenance).
 - `<output>_manifest.csv` — resolved input paths (provenance).
 
