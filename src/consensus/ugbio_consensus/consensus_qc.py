@@ -292,17 +292,19 @@ def mate_stem(name):
 
 def find_sources(cons_read, raw_by_key):
     """Raw reads listed in the rn tag of a consensus read, from {(name stem, is_reverse): read}. An entry is
-    either a raw read name (either mate) or, after unpair_rename_by_strand, the name plus a strand digit
-    (0 forward, 1 reverse). The full name is tried first, so a name without the digit is not cut short, and a
-    source must belong to the molecule of the consensus read (unless that read has no CS)."""
+    either a raw read name or, after unpair_rename_by_strand, the name plus a strand digit (0 forward,
+    1 reverse). The full name is tried first, so a name without the digit is not cut short; its mates are told
+    apart by the strands the consensus read fused (nf forward, nr reverse). A source must belong to the
+    molecule of the consensus read (unless that read has no CS)."""
 
     def in_molecule(rd):
         return rd is not None and (cons_read.cs.startswith("read:") or rd.cs == cons_read.cs)
 
+    revs = [rev for rev, n in ((False, cons_read.nf), (True, cons_read.nr)) if n] or [False, True]
     found = []
     for name in cons_read.rn:
         stem = mate_stem(name)
-        hits = [rd for rev in (False, True) if in_molecule(rd := raw_by_key.get((stem, rev)))]
+        hits = [rd for rev in revs if in_molecule(rd := raw_by_key.get((stem, rev)))]
         if not hits and name.endswith(("0", "1")):
             hits = [rd for rd in [raw_by_key.get((name[:-1], name.endswith("1")))] if in_molecule(rd)]
         found.extend(hits)
@@ -1667,7 +1669,12 @@ def calibration_html(an, args):
     distribution of the reported quality on top."""
     ctab, ccurve, chist = calib_tables(an)
     if ctab.empty:
-        return ""
+        if not args.truth_vcf:
+            return ""
+        return (
+            '<div class="note">No hmer calibration: no hmer of the analysed regions qualifies for it with this '
+            "truth set (check that the truth VCF, --hcr and --targets cover the regions).</div>"
+        )
     if args.truth_vcf:
         mask_note = (
             f"Only hmers whose reference span (plus one base on each side) is inside "

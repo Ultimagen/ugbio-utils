@@ -131,6 +131,11 @@ def test_contig_missing_from_a_vcf(tmp_path):
     assert cqc.known_positions(vcf, "chr21", 0, 200) == set()
     args = SimpleNamespace(hcr=None, targets=None, truth_vcf=vcf, truth_pad=10)
     assert not cqc.clean_mask(args, "chr21", 0, 200).any()
+    assert "No hmer calibration" in cqc.calibration_html(SimpleNamespace(calib=_empty_calibration()), args)
+
+
+def _empty_calibration():
+    return {"raw": cqc.HmerCalibration(), "consensus": cqc.HmerCalibration()}
 
 
 class _Source:
@@ -139,19 +144,22 @@ class _Source:
 
 
 @pytest.mark.parametrize(
-    ("rn", "expected"),
+    ("rn", "nf", "nr", "expected"),
     [
-        (["a0", "a1"], [("a", False), ("a", True)]),  # names with the strand digit
-        (["1230"], [("1230", False), ("1230", True)]),  # without it: either mate, the name is not cut to 123
-        (["b/1", "b/2"], [("b", False), ("b", True)]),
-        (["other0"], []),  # a read of that name in another molecule is not a source
+        (["a0", "a1"], 1, 1, [("a", False), ("a", True)]),  # names with the strand digit
+        # without it, the name is not cut to 123, and the mate is the one of the strand that was fused
+        (["1230"], 1, 0, [("1230", False)]),
+        (["1230"], 0, 1, [("1230", True)]),
+        (["b/1", "b/2"], 1, 1, [("b", False), ("b", True)]),
+        (["other0"], 1, 0, []),  # a read of that name in another molecule is not a source
     ],
 )
-def test_sources_of_a_consensus_read(rn, expected):
+def test_sources_of_a_consensus_read(rn, nf, nr, expected):
     molecules = {"a": "m1", "1230": "m1", "123": "m1", "b": "m1", "other": "m2"}
     raw = {(n, rev): _Source(cs, (n, rev)) for n, cs in molecules.items() for rev in (False, True)}
     assert set(expected) <= {k for n in rn for k in cqc.source_keys(n)}
-    assert [r.key for r in cqc.find_sources(SimpleNamespace(rn=rn, cs="m1"), raw)] == expected
+    cons = SimpleNamespace(rn=rn, cs="m1", nf=nf, nr=nr)
+    assert [r.key for r in cqc.find_sources(cons, raw)] == expected
 
 
 def test_static_figure_failure_without_a_message(monkeypatch):
