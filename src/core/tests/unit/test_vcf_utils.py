@@ -433,6 +433,14 @@ class TestVcfUtils:
         expected_cmd = f"bcftools annotate -x FILTER/LowQual,LowDP -o {output_vcf} {input_vcf}"
         mock_execute.assert_called_once_with(expected_cmd)
 
+    @patch("ugbio_core.vcf_utils.VcfUtils._VcfUtils__execute")
+    def test_collapse_vcf_pctovl(self, mock_execute, tmp_path, mock_logger):
+        """The minimum reciprocal overlap is passed to truvari"""
+        VcfUtils(logger=mock_logger).collapse_vcf(
+            vcf="input.vcf.gz", output_vcf=str(tmp_path / "output.vcf.gz"), pctovl=0.5, erase_removed=False
+        )
+        assert "--pctovl 0.5" in mock_execute.call_args[0][0]
+
     @patch("os.unlink")
     @patch("ugbio_core.vcf_utils.VcfUtils._VcfUtils__execute")
     def test_collapse_vcf_pick_best(self, mock_execute, mock_unlink, tmp_path, mock_logger):
@@ -450,6 +458,7 @@ class TestVcfUtils:
         assert "--keep maxqual" in call_args
         assert "--keep first" not in call_args
         assert "truvari collapse" in call_args
+        assert "--pctovl 0.0" in call_args  # any overlap, unless asked otherwise
 
         # Verify temporary file cleanup
         mock_unlink.assert_called_once_with(removed_vcf_path)

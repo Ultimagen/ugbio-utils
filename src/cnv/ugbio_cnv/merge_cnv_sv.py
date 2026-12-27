@@ -13,6 +13,9 @@ from ugbio_core.logger import logger
 from ugbio_core.vcf_utils import VcfUtils
 from ugbio_core.vcfbed import vcftools
 
+SV_SOURCE = "gridss"
+COLLAPSE_TAGS = ("NumCollapsed", "NumConsolidated", "CollapseId", "MatchId")
+
 
 # ---------------------------------------------------------------- combining the VCFs
 # Helper function to check and add metadata records
@@ -468,7 +471,7 @@ def _collect_variant_ids(ids_series):
     return [variant_id for variant_id in ids_series if variant_id and variant_id != "."]
 
 
-def _aggregate_removed_variants(removed_vcf: str) -> dict[float, dict]:
+def _aggregate_removed_variants(removed_vcf: str) -> dict[str, dict]:
     """
     Load removed variants and aggregate their metadata by CollapseId.
 
@@ -487,9 +490,9 @@ def _aggregate_removed_variants(removed_vcf: str) -> dict[float, dict]:
 
     Returns
     -------
-    dict[float, dict]
+    dict[str, dict]
         Dictionary mapping CollapseId -> {cnv_source: [...], id: [...]}
-        Example: {1.0: {"cnv_source": ["depth", "gridss"], "id": ["CNV_1", "CNV_2"]}}
+        Example: {"1.0": {"cnv_source": ["depth", "gridss"], "id": ["CNV_1", "CNV_2"]}}
     """
     # Load removed variants with CNV_SOURCE and MatchId fields
     removed_df = vcftools.get_vcf_df(removed_vcf, custom_info_fields=["CNV_SOURCE", "MatchId"])
@@ -498,8 +501,8 @@ def _aggregate_removed_variants(removed_vcf: str) -> dict[float, dict]:
     if removed_df.empty or "matchid" not in removed_df.columns:
         return {}
 
-    # Extract MatchId value (stored as tuple in VCF) and convert to float
-    removed_df["matchid"] = removed_df["matchid"].apply(lambda x: x[0] if x else None).astype(float)
+    # Extract MatchId value (stored as tuple in VCF); a string, as "1.1" and "1.10" are different matches
+    removed_df["matchid"] = removed_df["matchid"].apply(lambda x: x[0] if x else None)
 
     # Group by MatchId (=CollapseId) and aggregate CNV sources and IDs
     aggregated = removed_df.groupby("matchid").agg(
@@ -543,13 +546,70 @@ def _merge_cnv_metadata(record: pysam.VariantRecord, agg_data: dict) -> None:
         record.info["CNV_ID"] = removed_ids
 
 
+def _find_cnvs_to_restore(
+    removed_vcf: str,
+    kept_spans: dict[str, tuple[int, int]],
+    header: pysam.VariantHeader,
+    min_uncovered_length: int,
+) -> list[pysam.VariantRecord]:
+    """
+    Find the CNV calls that the merge removed but that should go back into the output.
+
+    When truvari merges a CNV call with another call, it keeps only one of them, with its own start and end. If the
+    kept call is shorter than the removed CNV call, or shifted, part of the CNV is no longer in the output. This
+    function returns the removed CNV calls that lost at least min_uncovered_length bases this way. Removed SV calls
+    are never returned.
+
+    Example (min_uncovered_length=1000): a CNV call at 10,000-20,000 was merged into an SV call at 14,000-20,000.
+    The 4,000 bases at 10,000-14,000 are lost, so the CNV call is returned.
+
+    Parameters
+    ----------
+    removed_vcf : str
+        VCF of the calls that truvari removed; the MatchId of each one is the CollapseId of the call kept instead
+    kept_spans : dict[str, tuple[int, int]]
+        Start and end of each kept call, by CollapseId
+    header : pysam.VariantHeader
+        Header of the output VCF, for the returned records
+    min_uncovered_length : int
+        Return a CNV call if at least this many of its bases are outside the kept call
+
+    Returns
+    -------
+    list[pysam.VariantRecord]
+        The CNV calls to write back, unchanged except that truvari's tags are removed
+    """
+    restored_cnvs = []
+    with pysam.VariantFile(removed_vcf) as vcf_in:
+        for record in vcf_in:
+            if SV_SOURCE in record.info.get("CNV_SOURCE", ()):
+                continue  # an SV call, not a CNV call
+            kept_start, kept_end = kept_spans[record.info["MatchId"][0]]
+            covered = max(0, min(record.stop, kept_end) - max(record.start, kept_start))
+            if record.stop - record.start - covered < min_uncovered_length:
+                continue
+            restored_cnv = VcfUtils.copy_vcf_record(record, header)
+            for tag in COLLAPSE_TAGS:
+                if tag in restored_cnv.info:
+                    del restored_cnv.info[tag]
+            restored_cnvs.append(restored_cnv)
+    return restored_cnvs
+
+
 def _postprocess_collapsed_vcf(
     collapsed_vcf: str,
     removed_vcf: str,
     output_vcf: str,
+    min_uncovered_length: int,
 ) -> None:
-    """Merge CNV source metadata from removed variants into collapsed variants."""
+    """
+    Merge CNV source metadata from removed variants into collapsed variants.
+
+    A removed CNV call is written back as its own record if the kept call leaves at least min_uncovered_length of its
+    bases uncovered, so that no called CNV region is lost in the merge.
+    """
     aggregated = _aggregate_removed_variants(removed_vcf)
+    kept_spans = {}
 
     collapsed_count = 0
     updated_count = 0
@@ -563,21 +623,29 @@ def _postprocess_collapsed_vcf(
             for record in vcf_in:
                 collapsed_count += 1
 
+                if "CollapseId" in record.info:
+                    kept_spans[record.info["CollapseId"]] = (record.start, record.stop)
+
                 # Check if this record has CollapseId (indicating variants were merged)
-                if "CollapseId" in record.info and (agg_data := aggregated.get(float(record.info["CollapseId"]))):
+                if "CollapseId" in record.info and (agg_data := aggregated.get(record.info["CollapseId"])):
                     updated_count += 1
                     _merge_cnv_metadata(record, agg_data)
 
                 # Remove temporary collapse metadata tags
-                for tag in ["NumCollapsed", "NumConsolidated", "CollapseId"]:
+                for tag in COLLAPSE_TAGS:
                     if tag in record.info:
                         del record.info[tag]
 
                 vcf_out.write(record)
+
+            restored_cnvs = _find_cnvs_to_restore(removed_vcf, kept_spans, vcf_out.header, min_uncovered_length)
+            for record in restored_cnvs:
+                vcf_out.write(record)
     VcfUtils().sort_vcf(output_vcf + ".tmp.vcf.gz", output_vcf)
     os.unlink(output_vcf + ".tmp.vcf.gz")
     logger.info(
-        f"Post-processing complete: {collapsed_count} total variants, " f"{updated_count} updated with CNV metadata"
+        f"Post-processing complete: {collapsed_count} total variants, {updated_count} updated with CNV metadata, "
+        f"{len(restored_cnvs)} merged CNV calls also kept as their own record (>= {min_uncovered_length}bp uncovered)"
     )
 
 
@@ -630,7 +698,7 @@ def _filter_large_svs_without_cnv_overlap(
                     cnv_sources = [cnv_sources]
 
                 # Keep if merged with CNV (has non-gridss sources)
-                has_cnv_source = any(src != "gridss" for src in cnv_sources)
+                has_cnv_source = any(src != SV_SOURCE for src in cnv_sources)
                 if has_cnv_source:
                     vcf_out.write(record)
                 else:
@@ -639,7 +707,7 @@ def _filter_large_svs_without_cnv_overlap(
     return total, filtered
 
 
-def merge_cnv_sv_vcfs(
+def merge_cnv_sv_vcfs(  # noqa: PLR0913
     cnv_vcf: str,
     sv_vcf: str,
     output_vcf: str,
@@ -649,6 +717,8 @@ def merge_cnv_sv_vcfs(
     min_sv_qual: float = 0,
     distance: int = 0,
     pctsize: float = 0.5,
+    pctovl: float = 0.5,
+    min_uncovered_cnv_length: int = 1000,
 ) -> str:
     """
     Merge CNV and SV VCF files, preferring higher-quality SV calls on overlap.
@@ -664,8 +734,11 @@ def merge_cnv_sv_vcfs(
     CNVs excluded from merge:
     - Non-PASS CNVs (failed filters in original VCF)
 
-    Large SVs (>max_sv_length) are only retained if they overlap with CNV calls
-    by at least pctsize; otherwise they are filtered out.
+    Large SVs (>max_sv_length) are only retained if they merged with a CNV call
+    (pctsize and pctovl); otherwise they are filtered out.
+
+    The kept call of a merge keeps its own span. A CNV call that merged into a call which leaves at least
+    min_uncovered_cnv_length of its bases uncovered is therefore also kept, unchanged, as its own record.
 
     Parameters
     ----------
@@ -682,13 +755,18 @@ def merge_cnv_sv_vcfs(
         Minimum absolute SVLEN for SV DEL / DUP calls to merge with the CNV calls (default: 500)
     max_sv_length : int | None, optional
         Maximum absolute SVLEN for SV calls. SVs larger than this are only kept if
-        they overlap CNVs by at least pctsize (default: 5000000)
+        they merged with a CNV call (default: 5000000)
     min_sv_qual : float, optional
         Minimum QUAL score for SV calls (default: 0, no minimum)
     distance : int, optional
-        Distance threshold for collapsing overlapping variants (default: 0, exact overlaps)
+        Distance threshold for collapsing overlapping variants (default: 0, the calls must overlap)
     pctsize : float, optional
-        Minimum overlap fraction for collapsing variants (default: 0.5, 50%)
+        Minimum size similarity (shorter / longer length) for collapsing variants (default: 0.5)
+    pctovl : float, optional
+        Minimum reciprocal overlap (shared length / longer length) for collapsing variants (default: 0.5)
+    min_uncovered_cnv_length : int, optional
+        A merged CNV call with at least this many bases outside the kept call is also kept as its own record
+        (default: 1000)
 
     Returns
     -------
@@ -700,7 +778,7 @@ def merge_cnv_sv_vcfs(
 
     logger.info(f"Starting CNV+SV merge: CNV={cnv_vcf}, SV={sv_vcf}")
     max_len_msg = (
-        f" (large SVs >{max_sv_length}bp kept only if at least {pctsize} overlapping CNV)" if max_sv_length else ""
+        f" (large SVs >{max_sv_length}bp kept only if at least {pctovl} overlapping CNV)" if max_sv_length else ""
     )
     qual_msg = f", Min QUAL: {min_sv_qual}" if min_sv_qual > 0 else ""
     length_range = f">= {min_sv_length}bp"
@@ -750,7 +828,7 @@ def merge_cnv_sv_vcfs(
     logger.info("Stage 2: Combining CNV and SV VCFs")
     temp_sorted_vcf = pjoin(output_directory, "temp_sorted.vcf.gz")
     combine_cnv_or_sv_vcf_files(
-        vcf_files=[(filtered_sv_vcf, "gridss"), (cnv_vcf, None)],
+        vcf_files=[(filtered_sv_vcf, SV_SOURCE), (cnv_vcf, None)],
         output_vcf=temp_sorted_vcf,
         fasta_index=fasta_index,
         preserve_filters=True,
@@ -772,12 +850,13 @@ def merge_cnv_sv_vcfs(
         ignore_sv_type=False,
         pick_best=True,
         erase_removed=False,
+        pctovl=pctovl,
     )
     temporary_files.extend([collapsed_vcf_tmp, removed_vcf])
 
     logger.info("Post-processing: merging CNV_SOURCE and adding CNV_ID from removed variants")
     postprocessed_vcf = pjoin(output_directory, "postprocessed.vcf.gz")
-    _postprocess_collapsed_vcf(collapsed_vcf_tmp, str(removed_vcf), postprocessed_vcf)
+    _postprocess_collapsed_vcf(collapsed_vcf_tmp, str(removed_vcf), postprocessed_vcf, min_uncovered_cnv_length)
     temporary_files.append(postprocessed_vcf)
 
     # Apply max_sv_length filtering to large SVs without CNV overlap
@@ -844,9 +923,22 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
     )
     parser.add_argument(
         "--pctsize",
-        help="Minimum size similarity (0.0-1.0) for collapsing (default: 0.5, require 50%% match)",
+        help="Minimum size similarity (0.0-1.0, shorter / longer length) for collapsing (default: 0.5)",
         type=float,
         default=0.5,
+    )
+    parser.add_argument(
+        "--pctovl",
+        help="Minimum reciprocal overlap (0.0-1.0, shared length / longer length) for collapsing (default: 0.5)",
+        type=float,
+        default=0.5,
+    )
+    parser.add_argument(
+        "--min_uncovered_cnv_length",
+        help="A merged CNV call with at least this many bases outside the kept call is also kept as its own record "
+        "(default: 1000)",
+        type=int,
+        default=1000,
     )
     return parser.parse_args(argv)
 
@@ -863,6 +955,8 @@ def run(argv: list[str]):
         min_sv_qual=args.min_sv_qual,
         distance=args.distance,
         pctsize=args.pctsize,
+        pctovl=args.pctovl,
+        min_uncovered_cnv_length=args.min_uncovered_cnv_length,
     )
 
 

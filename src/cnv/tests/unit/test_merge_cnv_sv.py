@@ -461,3 +461,91 @@ class TestMergeCnvSvVcfs:
             pass_cnv = record_dict["CNV_PASS2"]
             assert "CNV_SOURCE" in pass_cnv.info, "PASS CNV should have CNV_SOURCE from combine"
             assert "CNV_ID" not in pass_cnv.info, "Non-merged PASS CNV should not have CNV_ID"
+
+    @staticmethod
+    def _merge_one_pair(tmp_path, header, fasta_index, cnv, sv, **kwargs):
+        """Merge one CNV (start, end, QUAL) with one SV of the same type; returns the output records by ID."""
+        paths = {}
+        for record_id, (start, end, qual), source in (("CNV", cnv, "depth"), ("SV", sv, None)):
+            paths[record_id] = str(tmp_path / f"{record_id}.vcf.gz")
+            with pysam.VariantFile(paths[record_id], "w", header=header) as vcf:
+                vcf.write(make_cnv_record(vcf, "chr1", start, end, record_id, qual=qual, cnv_source=source))
+            pysam.tabix_index(paths[record_id], preset="vcf", force=True)
+        merged = merge_cnv_sv_vcfs(
+            paths["CNV"], paths["SV"], str(tmp_path / "merged.vcf.gz"), fasta_index=fasta_index, **kwargs
+        )
+        with pysam.VariantFile(merged) as vcf:
+            records = list(vcf)
+        assert [r.start for r in records] == sorted(r.start for r in records)
+        assert len({r.id for r in records}) == len(records)
+        return {r.id: r for r in records}
+
+    def test_cnv_longer_than_the_kept_sv_is_not_lost(self, tmp_path, cnv_vcf_header, fasta_index):
+        """An SV inside a CNV call of up to twice its size merges with it, but the CNV call stays in the output."""
+        records = self._merge_one_pair(
+            tmp_path, cnv_vcf_header, fasta_index, cnv=(20560801, 26670900, 24), sv=(23485236, 26670938, 1146)
+        )
+        assert set(records) == {"CNV", "SV"}
+        cnv, sv = records["CNV"], records["SV"]
+        assert (cnv.pos, cnv.stop, cnv.qual, cnv.filter.keys()) == (20560801, 26670900, 24, ["PASS"])
+        assert cnv.info["CNV_SOURCE"] == ("depth",)
+        assert not {"MatchId", "CollapseId", "NumCollapsed", "NumConsolidated", "CNV_ID"} & set(cnv.info)
+        assert (sv.pos, sv.stop) == (23485236, 26670938)
+        assert sv.info["CNV_SOURCE"] == ("depth", "gridss")
+        assert sv.info["CNV_ID"] == ("CNV",)
+
+    @pytest.mark.parametrize(
+        ("sv_start", "expected"),
+        [
+            (100999, {"SV"}),  # 999 bases of the CNV call are outside the SV call
+            (101000, {"SV", "CNV"}),  # 1000 bases
+            (90000, {"SV"}),  # the CNV call is inside the SV call
+        ],
+    )
+    def test_uncovered_length_threshold(self, tmp_path, cnv_vcf_header, fasta_index, sv_start, expected):
+        """The CNV call is kept next to the SV call from min_uncovered_cnv_length uncovered bases."""
+        records = self._merge_one_pair(
+            tmp_path, cnv_vcf_header, fasta_index, cnv=(100000, 120000, 24), sv=(sv_start, 120000, 1146)
+        )
+        assert set(records) == expected
+        assert records["SV"].info["CNV_ID"] == ("CNV",)
+
+    def test_uncovered_sv_is_not_kept(self, tmp_path, cnv_vcf_header, fasta_index):
+        """Only CNV calls are written back: an SV call merged into a higher-QUAL CNV call is not."""
+        records = self._merge_one_pair(
+            tmp_path, cnv_vcf_header, fasta_index, cnv=(103000, 120000, 90), sv=(100000, 120000, 50)
+        )
+        assert set(records) == {"CNV"}
+        assert records["CNV"].info["CNV_SOURCE"] == ("depth", "gridss")
+
+    def test_similar_size_calls_with_small_overlap_do_not_merge(self, tmp_path, cnv_vcf_header, fasta_index):
+        """Two calls of the same size that share 1% of their length are two events."""
+        calls = {"cnv": (20000000, 21000000, 24), "sv": (20990000, 21990000, 1146)}
+        records = self._merge_one_pair(tmp_path, cnv_vcf_header, fasta_index, **calls)
+        assert set(records) == {"CNV", "SV"}
+        assert records["SV"].info["CNV_SOURCE"] == ("gridss",)
+        assert "CNV_ID" not in records["SV"].info
+
+        merged = self._merge_one_pair(tmp_path, cnv_vcf_header, fasta_index, pctovl=0, **calls)
+        assert merged["SV"].info["CNV_SOURCE"] == ("depth", "gridss")
+
+    def test_many_merges_in_one_region_keep_their_own_metadata(self, tmp_path, cnv_vcf_header, fasta_index):
+        """Truvari's match IDs of one region run 0.1 .. 0.10 ..; merges 1 and 10 must not be mixed up."""
+        starts = [100000 + 20000 * i for i in range(12)]
+        cnv_vcf, sv_vcf = str(tmp_path / "cnv.vcf.gz"), str(tmp_path / "sv.vcf.gz")
+        with pysam.VariantFile(cnv_vcf, "w", header=cnv_vcf_header) as vcf:
+            for i, start in enumerate(starts):
+                vcf.write(make_cnv_record(vcf, "chr1", start, start + 10000, f"CNV{i}", qual=20, cnv_source="depth"))
+        with pysam.VariantFile(sv_vcf, "w", header=cnv_vcf_header) as vcf:
+            # a duplication over all the deletions puts them in one truvari chunk
+            vcf.write(make_cnv_record(vcf, "chr1", 90000, 400000, "SV_DUP", "DUP", qual=2000))
+            for i, start in enumerate(starts):
+                vcf.write(make_cnv_record(vcf, "chr1", start, start + 10000, f"SV{i}", qual=1000 - i))
+        for path in (cnv_vcf, sv_vcf):
+            pysam.tabix_index(path, preset="vcf", force=True)
+
+        merged = merge_cnv_sv_vcfs(cnv_vcf, sv_vcf, str(tmp_path / "merged.vcf.gz"), fasta_index=fasta_index)
+
+        with pysam.VariantFile(merged) as vcf:
+            cnv_ids = {r.id: r.info.get("CNV_ID") for r in vcf}
+        assert cnv_ids == {"SV_DUP": None} | {f"SV{i}": (f"CNV{i}",) for i in range(12)}

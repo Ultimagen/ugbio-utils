@@ -263,6 +263,7 @@ class VcfUtils:
         ignore_sv_type: bool = True,
         pick_best: bool = False,
         erase_removed: bool = True,
+        pctovl: float = 0.0,
     ) -> str | None:
         """
         Collapse SV/CNV VCF using truvari collapse
@@ -280,7 +281,8 @@ class VcfUtils:
         pctseq : float, optional
             Percentage of sequence identity, by default 0.0
         pctsize : float, optional
-            Percentage of size identity, by default 0.0
+            Minimum size similarity (shorter / longer length), by default 0.0. Compares the lengths only, not the
+            positions; see pctovl for the overlap
         maxsize : int, optional
             Maximum size for SV comparison, by default 50000. For CNV
             comparison, consider increasing this value or use -1 for
@@ -294,6 +296,8 @@ class VcfUtils:
         erase_removed: bool, optional
             If True, delete the temporary file with removed variants, by default True,
             if not return the location of the file
+        pctovl : float, optional
+            Minimum reciprocal overlap (shared length / longer length), by default 0.0 (any overlap)
 
         Returns
         -------
@@ -315,6 +319,7 @@ class VcfUtils:
             truvari_cmd.extend(["--bed", bed])
         truvari_cmd.extend(["--pctseq", str(pctseq)])
         truvari_cmd.extend(["--pctsize", str(pctsize)])
+        truvari_cmd.extend(["--pctovl", str(pctovl)])
         truvari_cmd.extend(["--refdist", str(int(refdist))])
         truvari_cmd.extend(["--sizemax", str(maxsize)])
         truvari_cmd.extend(["-o", output_vcf])

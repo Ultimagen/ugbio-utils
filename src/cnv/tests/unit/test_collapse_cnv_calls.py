@@ -172,3 +172,17 @@ def test_inside_fraction(start, end, expected):
     import numpy as np
 
     assert cc.inside_fraction(start, end, np.array([0, 100]), np.array([100, 100])) == pytest.approx(expected)
+
+
+def test_many_groups_in_one_region_are_not_mixed_up(tmp_path):
+    """Truvari's match IDs of one region run 0.1 .. 0.10 ..; groups 1 and 10 must not be merged into one call."""
+    calls = [("DUP", 90000, 400000, "DUP", "PASS", 99.0, "depth", 3.0, 500)]  # puts all the deletions in one chunk
+    for i in range(12):
+        start = 100000 + 20000 * i
+        calls.append((f"A{i}", start, start + 10000, "DEL", "PASS", 90.0 - i, "depth", 1.0, 10))
+        calls.append((f"B{i}", start, start + 10000, "DEL", "PASS", 20.0, "split_read", 1.0, 10))
+    out = str(tmp_path / "out.vcf.gz")
+    assert cc.collapse_cnv_calls(_write_vcf(tmp_path / "in.vcf.gz", calls), out) == 12
+    found = {cid: (start, end, ids) for cid, (start, end, _, _, ids, _) in _calls(out).items()}
+    expected = {f"A{i}": (100000 + 20000 * i, 110000 + 20000 * i, (f"B{i}",)) for i in range(12)}
+    assert found == {"DUP": (90000, 400000, None)} | expected
