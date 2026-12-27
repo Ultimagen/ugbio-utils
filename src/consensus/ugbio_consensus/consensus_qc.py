@@ -291,30 +291,30 @@ def mate_stem(name):
     return name[:-2] if name.endswith(("/1", "/2")) else name
 
 
-def find_sources(cons_read, raw_by_key):
-    """Raw reads listed in the rn tag of a consensus read, from {(name stem, is_reverse): read}. An entry is
-    either a raw read name or, after unpair_rename_by_strand, the name plus a strand digit (0 forward,
-    1 reverse). The full name is tried first, so a name without the digit is not cut short: a /1 or /2 suffix
-    picks that mate, else the mates are told apart by the strands the consensus read fused (nf forward, nr
-    reverse). A source must belong to the molecule of the consensus read (unless that read has no CS)."""
+def find_sources(cons_read, raw_by_name):
+    """Raw reads listed in the rn tag of a consensus read, from {name stem: {(is_reverse, mate number): read}}
+    (the two mates of an FF / RR pair share the name and the strand). An entry is either a raw read name or,
+    after unpair_rename_by_strand, the name plus a strand digit (0 forward, 1 reverse). The full name is tried
+    first, so a name without the digit is not cut short: a /1 or /2 suffix picks that mate, else the mates are
+    told apart by the strands the consensus read fused (nf forward, nr reverse). A source must belong to the
+    molecule of the consensus read (unless that read has no CS)."""
 
-    def in_molecule(rd):
-        return rd is not None and (cons_read.cs.startswith("read:") or rd.cs == cons_read.cs)
+    def in_molecule(name):
+        reads = raw_by_name.get(name, {}).values()
+        return [rd for rd in reads if cons_read.cs.startswith("read:") or rd.cs == cons_read.cs]
 
     fused = [rev for rev, n in ((False, cons_read.nf), (True, cons_read.nr)) if n] or [False, True]
     found = []
     for name in cons_read.rn:
         stem = mate_stem(name)
-        mates = [rd for rev in (False, True) if in_molecule(rd := raw_by_key.get((stem, rev)))]
+        mates = in_molecule(stem)
         if mates:
             if stem != name:
                 found.extend(rd for rd in mates if rd.mate in (None, name[-1]))
             else:
                 found.extend(rd for rd in mates if rd.rev in fused)
         elif name.endswith(("0", "1")):
-            rd = raw_by_key.get((name[:-1], name.endswith("1")))
-            if in_molecule(rd):
-                found.append(rd)
+            found.extend(rd for rd in in_molecule(name[:-1]) if rd.rev == name.endswith("1"))
     return list(dict.fromkeys(found))
 
 
@@ -676,7 +676,7 @@ class Analysis:
 
         # raw reads
         mols = collections.defaultdict(lambda: {"slots": collections.Counter(), "overlap": False})
-        raw_by_key = {}
+        raw_by_name = collections.defaultdict(dict)  # see find_sources
         raw_sample = []
         # reads of pairs without the orientation tag or mate fields, oriented by their names after the scan
         by_name = collections.defaultdict(dict)  # stem -> {is_read1: (cs, is_reverse)}
@@ -705,7 +705,7 @@ class Analysis:
                     continue
                 rd.name = stem
                 if key in need:
-                    raw_by_key[key] = rd
+                    raw_by_name[stem][(rd.rev, rd.mate)] = rd
                 if sampled:
                     raw_sample.append(rd)
                 if pair_by_name:
@@ -720,7 +720,7 @@ class Analysis:
             rd.po = orientations[rd.name]
         print(
             f"[{region}] {len(mols)} molecules, {len(raw_sample)} sampled raw reads, "
-            f"{len(raw_by_key)} raw reads of families with events",
+            f"{sum(map(len, raw_by_name.values()))} raw reads of families with events",
             file=sys.stderr,
         )
 
@@ -855,7 +855,7 @@ class Analysis:
         for cs in core:
             for rd, kept in cons_by_mol.get(cs, []):
                 for ev, p, q in kept:
-                    found = find_sources(rd, raw_by_key)
+                    found = find_sources(rd, raw_by_name)
                     cover = support = 0
                     for s in found:
                         c, sup = raw_support(ev, s)

@@ -139,10 +139,9 @@ def _empty_calibration():
 
 
 class _Source:
-    def __init__(self, cs, key):
-        self.cs, self.key = cs, key
-        self.rev = key[1]
-        self.mate = "2" if self.rev else "1"
+    def __init__(self, cs, name, rev, mate):
+        self.cs, self.rev, self.mate = cs, rev, mate
+        self.key = (name, rev)
 
 
 @pytest.mark.parametrize(
@@ -156,15 +155,49 @@ class _Source:
         (["b/2"], 1, 1, [("b", True)]),  # the suffix names the mate
         (["other0"], 1, 0, []),  # a read of that name in another molecule is not a source
         (["4560"], 1, 0, []),  # 4560 exists (other mate only), so it is not read as 456 + strand digit
+        (["f0"], 2, 0, [("f", False), ("f", False)]),  # both mates of an FF pair
     ],
 )
 def test_sources_of_a_consensus_read(rn, nf, nr, expected):
     molecules = {"a": "m1", "1230": "m1", "123": "m1", "b": "m1", "other": "m2"}
-    raw = {(n, rev): _Source(cs, (n, rev)) for n, cs in molecules.items() for rev in (False, True)}
-    raw |= {key: _Source("m1", key) for key in (("4560", True), ("456", False))}
+    raw = {
+        n: {(rev, mate): _Source(cs, n, rev, mate) for rev, mate in ((False, "1"), (True, "2"))}
+        for n, cs in molecules.items()
+    }
+    for name, rev, mate in (("4560", True, "2"), ("456", False, "1"), ("f", False, "1"), ("f", False, "2")):
+        raw.setdefault(name, {})[(rev, mate)] = _Source("m1", name, rev, mate)
     assert set(expected) <= {k for n in rn for k in cqc.source_keys(n)}
     cons = SimpleNamespace(rn=rn, cs="m1", nf=nf, nr=nr)
     assert [r.key for r in cqc.find_sources(cons, raw)] == expected
+
+
+def test_both_mates_of_a_same_strand_raw_pair_are_kept(tmp_path):
+    """rn names mate 1 of an FF pair: the event is checked against it, not against mate 2 stored under the same
+    name and strand."""
+    ref = "".join(np.random.default_rng(2).choice(list("ACGT"), 3000))
+    fasta = tmp_path / "ref.fa"
+    fasta.write_text(f">chr1\n{ref}\n")
+    pysam.faidx(str(fasta))
+    header = {"HD": {"VN": "1.6", "SO": "coordinate"}, "SQ": [{"SN": "chr1", "LN": len(ref)}]}
+    with_snv = ref[1100:1150] + ("A" if ref[1150] != "A" else "C") + ref[1151:1200]
+
+    def write(name, reads):
+        path = str(tmp_path / name)
+        with pysam.AlignmentFile(path, "wb", header=header) as out:
+            for qname, flag, seq, tags in reads:
+                a = pysam.AlignedSegment(out.header)
+                a.query_name, a.flag, a.reference_id, a.reference_start = qname, flag, 0, 1100
+                a.mapping_quality, a.query_sequence, a.cigarstring = 60, seq, "100M"
+                a.query_qualities = pysam.qualitystring_to_array("I" * 100)
+                a.set_tags([("CS", "m1"), ("po", "FF"), *tags])
+                out.write(a)
+        pysam.index(path)
+        return path
+
+    cons = write("cons.bam", [("c", 0, with_snv, [("rn", "a/1"), ("nf", 1), ("nr", 0)])])
+    raw = write("raw.bam", [("a/1", 65, ref[1100:1200], []), ("a/2", 129, with_snv, [])])
+    an = cqc.run_analysis(_qc_args(str(fasta), cons, raw))
+    assert [row["category"] for row in an.event_rows] == ["in no raw read"]
 
 
 def test_static_figure_failure_without_a_message(monkeypatch):
