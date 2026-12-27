@@ -66,10 +66,10 @@ on:
         type: boolean
         default: false
       free-disk-threshold-gb:
-        description: "Free preinstalled toolchains before the build only when less than this many GiB are available on / (default: 100). Large runners already have far more, and the cleanup takes 1-4 minutes. 0 skips it, a very large value always runs it"
+        description: "Opt-in: skip the preinstalled-toolchain cleanup when at least this many GiB are already available on / (e.g. 100 on a large runner; the cleanup takes 1-4 minutes). 0 (default) always runs the cleanup, as before. A disk usage report is added at the end of the job when this is above 0"
         required: false
         type: number
-        default: 100
+        default: 0
       cve-policy:
         description: "CVE policy for the image scan: 'warn' flags findings only, 'block' does not publish the image on CRITICAL with a fix (default: warn)"
         required: false
@@ -123,11 +123,11 @@ jobs:
         run: |
           df -h /
           # Exact bytes (df -BG rounds up), compared as numbers so fractional and exponent forms
-          # (99.5, 1.5E+15) work. Anything unparseable runs the cleanup: it is the safe default.
+          # (99.5, 1.5E+15) work. 0 (the default) or anything unparseable runs the cleanup: it is the safe default.
           avail_bytes=$(df --output=avail -B1 / | tail -1 | tr -dc '0-9')
           number='^[0-9]+([.][0-9]+)?([eE][+-]?[0-9]+)?$'
           if [[ "${avail_bytes}" =~ ^[0-9]+$ && "${THRESHOLD_GB}" =~ ${number} ]] \
-            && awk -v avail="${avail_bytes}" -v gb="${THRESHOLD_GB}" 'BEGIN { exit !(avail >= gb * 1073741824) }'; then
+            && awk -v avail="${avail_bytes}" -v gb="${THRESHOLD_GB}" 'BEGIN { exit !(gb > 0 && avail >= gb * 1073741824) }'; then
             echo "$((avail_bytes / 1073741824)) GiB available (threshold ${THRESHOLD_GB} GiB): skipping the cleanup"
             exit 0
           fi
@@ -303,6 +303,6 @@ jobs:
           echo "- Stored in the image labels: \`docker inspect --format '{{ json .Config.Labels }}' <image>\`" >> ${GITHUB_STEP_SUMMARY}
 
       - name: Report disk usage
-        if: always() && runner.environment == 'github-hosted'
+        if: always() && runner.environment == 'github-hosted' && inputs.free-disk-threshold-gb > 0
         continue-on-error: true
         run: df -h / "${{ runner.temp }}"
