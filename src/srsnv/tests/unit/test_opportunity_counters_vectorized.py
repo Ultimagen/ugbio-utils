@@ -28,6 +28,21 @@ def _ref_hmer_hist(seq: str) -> dict[int, int]:
     return hist
 
 
+def _ref_hmer_hist_overlapping(seq: str, start: int, end: int) -> dict[int, int]:
+    """Full-length ACGT runs of ``seq`` that overlap the 1-based closed interval [start, end]."""
+    hist: dict[int, int] = {}
+    seq = seq.upper()
+    i = 0
+    while i < len(seq):
+        j = i
+        while j < len(seq) and seq[j] == seq[i]:
+            j += 1
+        if seq[i] in "ACGT" and i < end and j > start - 1:
+            hist[j - i] = hist.get(j - i, 0) + 1
+        i = j
+    return hist
+
+
 def _ref_str_count(seq: str, min_unit=2, max_unit=6, min_copies=2) -> int:
     seq = seq.upper()
     n_str = 0
@@ -125,7 +140,8 @@ def test_interval_list_counters_match_reference(tmp_path):
     ref_str = 0
     for c, s, e in merged:
         sub = chroms[c][s - 1 : e]
-        for k, v in _ref_hmer_hist(sub).items():
+        # runs crossing an interval edge count at their full reference length (as X_HMER_RUN bins their FPs)
+        for k, v in _ref_hmer_hist_overlapping(chroms[c], s, e).items():
             ref_hist[k] = ref_hist.get(k, 0) + v
         ref_str += _ref_str_count(sub)
     assert homopolymer_run_length_histogram(str(il), str(fa)) == ref_hist
@@ -173,3 +189,29 @@ def test_interval_counters_memory_is_bounded_by_window(tmp_path):
         tracemalloc.stop()
         # ~85 MB with 1 Mb windows; the whole-interval scan allocated several int64 arrays of n (~0.5 GB here)
         assert peak < 200_000_000, f"{fn.__name__} peak {peak / 1e6:.0f} MB"
+
+
+@pytest.mark.parametrize(
+    ("intervals", "expected"),
+    [
+        ([(2, 6)], {10: 1}),  # inside the A-run only: one full-length (10) opportunity, not a clipped 5
+        ([(1, 6)], {1: 1, 10: 1}),
+        ([(6, 12)], {10: 1, 1: 1}),
+        ([(3, 3)], {10: 1}),
+        ([(1, 12)], {1: 2, 10: 1}),
+        ([(2, 3), (8, 9)], {10: 2}),  # two disjoint intervals in one run: each owns an opportunity of it
+        ([(12, 12)], {1: 1}),
+    ],
+)
+def test_edge_runs_binned_at_full_length(tmp_path, intervals, expected):
+    seq = "CAAAAAAAAAAG"
+    fa = tmp_path / "ref.fa"
+    fa.write_text(f">chr1\n{seq}\n")
+    pysam.faidx(str(fa))
+    il = tmp_path / "r.interval_list"
+    il.write_text(
+        f"@HD\tVN:1.6\n@SQ\tSN:chr1\tLN:{len(seq)}\n" + "".join(f"chr1\t{s}\t{e}\t+\t.\n" for s, e in intervals)
+    )
+    assert homopolymer_run_length_histogram(str(il), str(fa)) == expected
+    for s, e in intervals:
+        assert _ref_hmer_hist_overlapping(seq, s, e).keys() <= expected.keys()

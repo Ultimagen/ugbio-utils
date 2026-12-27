@@ -272,15 +272,67 @@ def _homopolymer_hist_chunked(fetch, length: int, chunk_size: int = _OPP_CHUNK_S
     return counts
 
 
+def _same_base_count(fetch, pos: int, step: int, limit: int, base: int) -> int:
+    """Number of consecutive bases equal to ``base`` from offset ``pos`` (``step`` +1) or before it (-1), <= limit."""
+    n, width = 0, 64
+    while n < limit:
+        k = min(width, limit - n)
+        codes = fetch(pos + n, pos + n + k) if step > 0 else fetch(pos - n - k, pos - n)[::-1]
+        if codes.size == 0:
+            break
+        diff = np.flatnonzero(codes != base)
+        if diff.size:
+            return n + int(diff[0])
+        n += codes.size
+        if codes.size < k:
+            break
+        width *= 2
+    return n
+
+
+def _extend_edge_runs(counts: np.ndarray, fetch, length: int, left_room: int, right_room: int) -> np.ndarray:
+    """Re-bin the interval's first / last runs at their full reference length (they may continue past its edges).
+
+    ``left_room`` / ``right_room`` = reference bases available before / after the interval.
+    """
+
+    def move(old_len: int, new_len: int) -> None:
+        nonlocal counts
+        if new_len == old_len:
+            return
+        if new_len >= counts.size:
+            counts = np.pad(counts, (0, new_len + 1 - counts.size))
+        counts[old_len] -= 1
+        counts[new_len] += 1
+
+    first, last = int(fetch(0, 1)[0]), int(fetch(length - 1, length)[0])
+    first_len = _same_base_count(fetch, 0, 1, length, first) if first in _ACGT_SET else 0
+    if first_len == length:  # the whole interval is one run
+        move(
+            length,
+            length
+            + _same_base_count(fetch, 0, -1, left_room, first)
+            + _same_base_count(fetch, length, 1, right_room, first),
+        )
+        return counts
+    if first_len:
+        move(first_len, first_len + _same_base_count(fetch, 0, -1, left_room, first))
+    if last in _ACGT_SET:
+        last_len = _same_base_count(fetch, length, -1, length, last)
+        move(last_len, last_len + _same_base_count(fetch, length, 1, right_room, last))
+    return counts
+
+
 def homopolymer_run_length_histogram(path: str, ref_fasta: str, chunk_size: int = _OPP_CHUNK_SIZE) -> dict[int, int]:
     """Histogram ``{run_length: n_runs}`` of maximal homopolymer runs (A/C/G/T) within the intervals.
 
     A homopolymer-indel error opportunity occurs ~once per homopolymer run (not per base), so per-run-length
     counts are the opportunity denominators of the per-run-length-bin hmer recalibration tables (bins are
-    defined on ``X_HMER_RUN``, the reference run length the indel changes). Runs are counted within each
-    interval independently (runs spanning interval boundaries are not merged). Vectorized with numpy
-    (run boundaries + bincount) over ``chunk_size`` windows, so memory stays bounded for whole-chromosome
-    intervals.
+    defined on ``X_HMER_RUN``, the reference run length the indel changes). Every run overlapping an interval is
+    counted once for it at its FULL reference length: a run crossing an interval edge is binned by its whole length,
+    as ``X_HMER_RUN`` bins an in-region FP in it (snvfind places hmer indel records anywhere along the run), not by
+    the clipped in-interval part. Vectorized with numpy (run boundaries + bincount) over ``chunk_size`` windows, so
+    memory stays bounded for whole-chromosome intervals.
     """
     import pysam  # local import: pysam is heavy and only needed here
 
@@ -289,6 +341,11 @@ def homopolymer_run_length_histogram(path: str, ref_fasta: str, chunk_size: int 
         for chrom, start, end in _iter_intervals(path):
             length, fetch = _interval_fetcher(fa, chrom, start, end)
             per = _homopolymer_hist_chunked(fetch, length, chunk_size)
+            if length:
+                left_room = start - 1
+                per = _extend_edge_runs(
+                    per, fetch, length, left_room, fa.get_reference_length(chrom) - left_room - length
+                )
             if per.size > counts.size:
                 counts = np.pad(counts, (0, per.size - counts.size))
             counts[: per.size] += per
