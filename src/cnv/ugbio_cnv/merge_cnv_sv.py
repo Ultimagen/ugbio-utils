@@ -851,6 +851,7 @@ def merge_cnv_sv_vcfs(  # noqa: PLR0913
         pick_best=True,
         erase_removed=False,
         pctovl=pctovl,
+        chain=False,  # the kept call keeps its own span: a call that matches only through another one would be lost
     )
     temporary_files.extend([collapsed_vcf_tmp, removed_vcf])
 

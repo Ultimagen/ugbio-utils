@@ -264,6 +264,7 @@ class VcfUtils:
         pick_best: bool = False,
         erase_removed: bool = True,
         pctovl: float = 0.0,
+        chain: bool = True,
     ) -> str | None:
         """
         Collapse SV/CNV VCF using truvari collapse
@@ -298,6 +299,9 @@ class VcfUtils:
             if not return the location of the file
         pctovl : float, optional
             Minimum reciprocal overlap (shared length / longer length), by default 0.0 (any overlap)
+        chain : bool, optional
+            If True (default), calls that match only through another call are also merged: A and C, when both match B.
+            If False, every removed call matches the kept call itself
 
         Returns
         -------
@@ -305,8 +309,10 @@ class VcfUtils:
         """
 
         removed_vcf_path = pjoin(dirname(output_vcf), "tmp.vcf")
-        truvari_cmd = ["truvari", "collapse", "-i", vcf, "-c", removed_vcf_path, "--chain"]
+        truvari_cmd = ["truvari", "collapse", "-i", vcf, "-c", removed_vcf_path]
 
+        if chain:
+            truvari_cmd.append("--chain")
         if not ignore_filter:
             truvari_cmd.append("--passonly")
         if ignore_sv_type:

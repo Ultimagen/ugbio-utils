@@ -441,6 +441,15 @@ class TestVcfUtils:
         )
         assert "--pctovl 0.5" in mock_execute.call_args[0][0]
 
+    @pytest.mark.parametrize(("kwargs", "chained"), [({}, True), ({"chain": False}, False)])
+    @patch("ugbio_core.vcf_utils.VcfUtils._VcfUtils__execute")
+    def test_collapse_vcf_chain(self, mock_execute, kwargs, chained, tmp_path, mock_logger):
+        """Chaining is on unless asked otherwise"""
+        VcfUtils(logger=mock_logger).collapse_vcf(
+            vcf="input.vcf.gz", output_vcf=str(tmp_path / "output.vcf.gz"), erase_removed=False, **kwargs
+        )
+        assert ("--chain" in mock_execute.call_args[0][0].split()) == chained
+
     @patch("os.unlink")
     @patch("ugbio_core.vcf_utils.VcfUtils._VcfUtils__execute")
     def test_collapse_vcf_pick_best(self, mock_execute, mock_unlink, tmp_path, mock_logger):

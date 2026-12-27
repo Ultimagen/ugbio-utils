@@ -549,3 +549,24 @@ class TestMergeCnvSvVcfs:
         with pysam.VariantFile(merged) as vcf:
             cnv_ids = {r.id: r.info.get("CNV_ID") for r in vcf}
         assert cnv_ids == {"SV_DUP": None} | {f"SV{i}": (f"CNV{i}",) for i in range(12)}
+
+    def test_sv_matching_only_through_a_cnv_is_not_lost(self, tmp_path, cnv_vcf_header, fasta_index):
+        """Two SVs that both match one CNV but share only 20% with each other are not merged through it."""
+        cnv_vcf, sv_vcf = str(tmp_path / "cnv.vcf.gz"), str(tmp_path / "sv.vcf.gz")
+        with pysam.VariantFile(cnv_vcf, "w", header=cnv_vcf_header) as vcf:
+            vcf.write(make_cnv_record(vcf, "chr1", 108000, 128000, "CNV", qual=24, cnv_source="depth"))
+        with pysam.VariantFile(sv_vcf, "w", header=cnv_vcf_header) as vcf:
+            vcf.write(make_cnv_record(vcf, "chr1", 100000, 120000, "SV1", qual=1146))
+            vcf.write(make_cnv_record(vcf, "chr1", 116000, 136000, "SV2", qual=900))
+        for path in (cnv_vcf, sv_vcf):
+            pysam.tabix_index(path, preset="vcf", force=True)
+
+        merged = merge_cnv_sv_vcfs(cnv_vcf, sv_vcf, str(tmp_path / "merged.vcf.gz"), fasta_index=fasta_index)
+
+        with pysam.VariantFile(merged) as vcf:
+            records = {r.id: (r.info["CNV_SOURCE"], r.info.get("CNV_ID")) for r in vcf}
+        assert records == {
+            "SV1": (("depth", "gridss"), ("CNV",)),
+            "CNV": (("depth",), None),  # 8 kb of it are outside SV1
+            "SV2": (("gridss",), None),
+        }
