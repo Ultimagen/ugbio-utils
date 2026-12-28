@@ -220,6 +220,17 @@ refine_cnv_breakpoints --input-vcf sample.ann.vcf.gz --alignment sample.cram --r
 filter_nested_cnv_candidates --input-vcf sample.refined.vcf.gz --output-vcf sample.calls.vcf.gz
 ```
 
+A sample split over several files (e.g. several sequencing runs): give all of them to `--alignment` / `--bam-file`
+(`--alignment run1.cram run2.cram`). The calls are those of the merged file (cn.mops: see below). Run `mosdepth` per
+file and sum the depths:
+
+```bash
+sum_depth_tracks --depth run1.q0.regions.bed.gz run2.q0.regions.bed.gz --output-bed sample.q0.regions.bed.gz
+```
+
+`call_cohort_cnvs --bedgraph` takes the per-base depths of all the files and sums their bin means. These are close to
+the bin means of the merged file but not equal to them, so the cn.mops calls can differ slightly.
+
 Sex chromosomes are inferred from the depth (or set with `--karyotype`, e.g. `XX`, `XY`, `XXY`, `X0`: one X makes
 chrX haploid, a Y makes chrY haploid, no Y leaves chrY uncalled). For a sample with one X and a Y, pass
 `--par-bed` (the `par_regions` genome resource); otherwise the chrX pseudoautosomal regions look like gains. Without a

@@ -47,6 +47,7 @@ from ugbio_cnv.cnv_candidate_utils import (
 )
 from ugbio_cnv.cnv_vcf_consts import CNV_SOURCE_PAIR
 from ugbio_cnv.depth_cnv_caller import read_sex_chromosomes
+from ugbio_cnv.multi_alignment_file import alignment_paths
 from ugbio_core.logger import logger
 
 
@@ -62,7 +63,7 @@ class PairParams:
 
 
 def _contig_pairs(args: tuple) -> list[tuple]:
-    """Discordant pairs of one contig (leftmost read), selected in Python: no tags and no samtools -e expression."""
+    """Discordant pairs of one contig of one file (leftmost read), selected in Python: no tags and no -e filter."""
     alignment, reference, contig, p = args
     rows = []
     view = ["-q", str(p.min_mapq), "-F", "0xF0C", "-f", "0x1"]
@@ -88,13 +89,16 @@ def _contig_pairs(args: tuple) -> list[tuple]:
     return rows
 
 
-def stream_pairs(alignment: str, reference: str, contigs: list[str], p: PairParams, threads: int = 8) -> pd.DataFrame:
+def stream_pairs(
+    alignment: str | list[str], reference: str, contigs: list[str], p: PairParams, threads: int = 8
+) -> pd.DataFrame:
     """Discordant pairs (leftmost read): chrom, left_start, left_end, right_start, right_end, svtype.
 
-    One process per contig (threads in parallel). Mates on opposite strands only: same-strand pairs are inversion-like.
+    One process per contig and file (threads in parallel). Mates on opposite strands only: same-strand pairs are
+    inversion-like.
     """
     with Pool(max(1, threads)) as pool:
-        parts = pool.map(_contig_pairs, [(alignment, reference, c, p) for c in contigs])
+        parts = pool.map(_contig_pairs, [(a, reference, c, p) for c in contigs for a in alignment_paths(alignment)])
     rows = [r for part in parts for r in part]
     return pd.DataFrame(rows, columns=["chrom", "left_start", "left_end", "right_start", "right_end", "svtype"])
 
@@ -125,7 +129,7 @@ def cluster_pairs(pairs: pd.DataFrame, p: PairParams, cp: CandidateParams) -> pd
 
 
 def pair_cnv_candidates(
-    alignment: str,
+    alignment: str | list[str],
     reference: str,
     input_vcf: str,
     depth_mq0: str,
@@ -174,7 +178,9 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
     parser = argparse.ArgumentParser(
         prog="pair_cnv_candidates", description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter
     )
-    parser.add_argument("--alignment", required=True, help="Sample BAM / CRAM (paired-end)")
+    parser.add_argument(
+        "--alignment", required=True, nargs="+", help="Sample paired-end BAM / CRAM, one or several files"
+    )
     parser.add_argument("--reference-fasta", required=True, help="Reference FASTA")
     parser.add_argument("--input-vcf", required=True, help="Calls so far (split_read_cnv_candidates output)")
     parser.add_argument("--depth-mq0", required=True, help="mosdepth regions.bed.gz, all reads (with .csi)")
