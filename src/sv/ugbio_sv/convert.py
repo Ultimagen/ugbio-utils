@@ -1,7 +1,8 @@
 """Convert a linked (germline, sv_link) or GRIPSS (somatic) VCF from breakend notation to simple SV types.
 
 - SVTYPE is the StructuralVariantAnnotation simple event type (DEL, INS, DUP, INV, CTX), with END and SVLEN.
-- Events shorter than 30 bp are removed; of the two breakends of a DEL/INS/DUP only the left one is kept.
+- Events shorter than ``--min_event_size`` (default 30) bp are removed; of the two breakends of a DEL/INS/DUP only
+  the left one is kept.
 - INV becomes BND (breakend notation, no END/SVLEN).
 - DEL up to 329 bp get the deleted sequence as REF; longer ones become ``<DEL>``. DUP become ``<DUP:TANDEM>``.
 - INS keep the inserted sequence, without the partner location, or become ``<INS>`` with
@@ -137,14 +138,16 @@ def _simple_alleles(
     return svtype, svlen, None, None, None  # CTX
 
 
-def convert(records: list[pysam.VariantRecord], reference: pysam.FastaFile) -> list[pysam.VariantRecord]:
-    """Convert the records in place; returns the records to write."""
+def convert(
+    records: list[pysam.VariantRecord], reference: pysam.FastaFile, min_event_size: int = MIN_EVENT_SIZE
+) -> list[pysam.VariantRecord]:
+    """Convert the records in place; returns the records to write (events of at least ``min_event_size`` bp)."""
     breakends = breakpoint_breakends(records)
     svtype = dict(zip((b.rec for b in breakends), simple_event_type(breakends), strict=True))
     svlen = {b.rec: b.sv_len for b in breakends}
     deleted = _deleted_bases(breakends)
     calls = [_Call(rec, svtype.get(i), svlen.get(i), deleted.get(i)) for i, rec in enumerate(records)]
-    calls = [c for c in calls if c.svlen is None or abs(c.svlen) >= MIN_EVENT_SIZE]
+    calls = [c for c in calls if c.svlen is None or abs(c.svlen) >= min_event_size]
     right_breakends = _select_left_breakends([c.rec for c in calls], [c.svtype for c in calls])
 
     out = []
@@ -176,7 +179,7 @@ def run(args: argparse.Namespace) -> str:
         if key not in header.info:
             header.info.add(key, number, typ, description)
     reference = pysam.FastaFile(args.reference)
-    out = convert(records, reference)
+    out = convert(records, reference, args.min_event_size)
     path = write_vcf(args.output_vcf, header, out)
     logger.info("%d of %d records written to %s", len(out), len(records), path)
     return path
@@ -187,6 +190,12 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     p.add_argument("--input_vcf", required=True, help="Linked (germline) or GRIPSS (somatic) VCF")
     p.add_argument("--output_vcf", required=True, help="Output VCF (.vcf.gz: bgzip-compressed, with a .tbi index)")
     p.add_argument("--reference", required=True, help="Reference FASTA (indexed): the deleted bases of short deletions")
+    p.add_argument(
+        "--min_event_size",
+        type=int,
+        default=MIN_EVENT_SIZE,
+        help="Events shorter than this are removed. Default %(default)s",
+    )
     return p.parse_args(argv)
 
 

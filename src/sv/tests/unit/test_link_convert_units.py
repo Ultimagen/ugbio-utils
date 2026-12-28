@@ -269,3 +269,42 @@ def test_convert_types_a_net_loss_delins_as_deletion(tmp_path, reference):
     assert delins.alts == ("A" + inserted,)
     assert delins.stop == 1080
     assert (recs["io"].info["SVTYPE"], recs["io"].info["SVLEN"]) == ("INS", (40,))
+
+
+def _min_size_vcf(tmp_path):
+    """A 25 bp deletion as a breakpoint, with the FORMAT and INFO fields that the filters read."""
+    vcf = tmp_path / "deletion.vcf"
+    header = [
+        *HEADER[:-1],
+        '##INFO=<ID=TAF,Number=.,Type=Float,Description="x">',
+        '##INFO=<ID=SB,Number=1,Type=Float,Description="x">',
+        *(f'##FORMAT=<ID={k},Number=1,Type=Integer,Description="x">' for k in ("VF", "REF", "REFPAIR")),
+        HEADER[-1] + "\tFORMAT\ts1",
+    ]
+    records = (
+        "chr1 1000 do A A[chr1:1026[ 500 PASS MATEID=dh;SVTYPE=BND VF:REF:REFPAIR 10:10:0",
+        "chr1 1026 dh A ]chr1:1000]A 500 PASS MATEID=do;SVTYPE=BND VF:REF:REFPAIR 10:10:0",
+    )
+    vcf.write_text("\n".join([*header, *("\t".join(r.split()) for r in records)]) + "\n")
+    return str(vcf)
+
+
+@pytest.mark.parametrize(("min_event_size", "filtered"), [(None, True), (20, False)])
+def test_link_min_event_size(tmp_path, reference, min_event_size, filtered):
+    """A 25 bp deletion is below the default minimum event size (30): FILTER cohortMinSize, not with 20."""
+    with pysam.VariantFile(_min_size_vcf(tmp_path)) as vcf:
+        recs = list(vcf)
+    args = () if min_event_size is None else (min_event_size,)
+    linker = link.Linker(vcf.header, recs, reference, 300, *args)
+    linker.breakpoint_filters(breakpoint_breakends(linker.records))
+    assert ("cohortMinSize" in linker.filters["do"]) is filtered
+
+
+@pytest.mark.parametrize(("extra", "kept"), [((), False), (("--min_event_size", "20"), True)])
+def test_convert_min_event_size(tmp_path, reference, extra, kept):
+    """sv_convert removes events shorter than --min_event_size (default 30)."""
+    out = str(tmp_path / "converted.vcf")
+    args = ["--input_vcf", _min_size_vcf(tmp_path), "--output_vcf", out, "--reference", reference.filename.decode()]
+    convert.run(convert.parse_args([*args, *extra]))
+    with pysam.VariantFile(out) as converted:
+        assert [r.id for r in converted] == (["do"] if kept else [])
