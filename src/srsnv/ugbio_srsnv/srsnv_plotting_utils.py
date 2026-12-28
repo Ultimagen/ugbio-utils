@@ -2049,16 +2049,10 @@ class SRSNVReport:
         """Absolute (pre-filter-aware) Recall@SNVQ entries for the run-quality summary.
 
         The ``Recall at SNVQ=q`` rows of ``run_quality_summary_table`` are conditional on the pre-filter
-        (they divide by the pre-filter recall). Here the pre-filter recall is folded back in, two ways:
-
-        - ``Recall at SNVQ=q`` (within read type): ``base_recall * TP_grp(SNVQ>=q) / TP_grp``, i.e. the
-          conditional recall times the overall pre-filter recall. Assumes the pre-filter keeps every read
-          type at the same rate (the filtering funnel has no per-group counts).
-        - ``Recall at SNVQ=q, of all TPs``: ``base_recall * TP_grp(SNVQ>=q) / TP_all``, i.e. the conditional
-          recall times the group's ``Pre-filter Recall``. Groups add up to "All reads" when they partition
-          the reads.
-
-        Both definitions are identical for "All reads".
+        (they divide by the pre-filter recall). Here the pre-filter recall is folded back in:
+        ``Recall at SNVQ=q, of all TPs`` = ``base_recall * TP_grp(SNVQ>=q) / TP_all``, i.e. the conditional
+        recall times the group's ``Pre-filter Recall``. Groups add up to "All reads" when they partition
+        the reads. No per-group pre-filter rate is assumed (the filtering funnel has no per-group counts).
 
         Args:
             groups: ordered ``[(label, mask), ...]``; ``mask=None`` means all reads.
@@ -2067,24 +2061,13 @@ class SRSNVReport:
             dict keyed by ``(metric, label)`` in metric-major order (all labels of a metric together), as
             ``unstack(sort=False)`` in the report notebook requires.
         """
-        snvq_thresholds = self._snvq_thresholds()
-        labels = self.data_df[LABEL].to_numpy(dtype=bool)
-        n_tp_all = labels.sum()
-        of_all, within = {}, {}
-        for label, mask in groups:
-            cond = None if mask is None else np.asarray(mask, dtype=bool)
-            n_tp_grp = n_tp_all if cond is None else (cond & labels).sum()
-            for snvq in snvq_thresholds:
-                recall = self._get_recall_at_snvq(snvq=snvq, condition=cond)
-                of_all[(snvq, label)] = recall
-                within[(snvq, label)] = recall * n_tp_all / n_tp_grp if n_tp_grp else np.nan
         info = {}
-        for snvq in snvq_thresholds:
-            for label, _ in groups:
-                info[(f"Recall at SNVQ={snvq}", label)] = signif(within[(snvq, label)], SIG_DIGITS)
-        for snvq in snvq_thresholds:
-            for label, _ in groups:
-                info[(f"Recall at SNVQ={snvq}, of all TPs", label)] = signif(of_all[(snvq, label)], SIG_DIGITS)
+        for snvq in self._snvq_thresholds():
+            for label, mask in groups:
+                cond = None if mask is None else np.asarray(mask, dtype=bool)
+                info[(f"Recall at SNVQ={snvq}, of all TPs", label)] = signif(
+                    self._get_recall_at_snvq(snvq=snvq, condition=cond), SIG_DIGITS
+                )
         return info
 
     def _calc_run_info_table_by_group(self):  # noqa: C901
