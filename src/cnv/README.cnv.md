@@ -163,8 +163,8 @@ Merge CNV calls with SV calls (e.g. GRIDSS) of the same sample.
 - Where a CNV and an SV call of the same type have similar sizes (`--pctsize`, default 0.5) and a reciprocal overlap of
   at least `--pctovl` (default 0.5), they are merged (truvari collapse): the higher-QUAL call is kept with its own
   breakpoints, and with the sources and IDs of both.
-- If the kept call leaves at least `--min_uncovered_cnv_length` (default 1000) bases of a merged CNV call uncovered, the
-  CNV call is also kept, unchanged, as its own record. Its ID is then also in the `CNV_ID` of the kept call.
+- If a CNV and an SV call merged and the kept one leaves at least `--min_uncovered_length` (default 1000) bases of the
+  other uncovered, the other call is also kept as its own record. Its ID is then also in the `CNV_ID` of the kept call.
 - SV calls longer than `--max_sv_length` (default 5 Mb) are kept only if they merged with a CNV call.
 
 ```bash
