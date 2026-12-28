@@ -788,6 +788,94 @@ def test_run_info_and_quality_tables_mixed_mode(tmp_path):
     assert {"recall_all reads", "recall_mixed both ends", "recall_mixed start"} <= set(fq.columns)
 
 
+def _assert_absolute_recall(rep, absolute, relative, group_masks):
+    """Absolute recall cells vs. the raw TP counts and vs. the conditional (relative) summary table.
+
+    within read type: base_recall * TP_grp(SNVQ>=q) / TP_grp == base_recall * relative recall
+    of all TPs:       base_recall * TP_grp(SNVQ>=q) / TP_all == relative recall * group Pre-filter Recall
+    """
+    d = rep.data_df
+    labels = d["label"].to_numpy(dtype=bool)
+    snvq_arr = d["SNVQ"].to_numpy()
+    n_tp = labels.sum()
+    for snvq in rep._snvq_thresholds():
+        metric = f"Recall at SNVQ={snvq}"
+        of_all = f"{metric}, of all TPs"
+        expected_all = rep.base_recall * (labels & (snvq_arr >= snvq)).sum() / n_tp
+        assert absolute[(metric, "All reads")] == pytest.approx(expected_all, rel=1e-3)
+        assert absolute[(of_all, "All reads")] == pytest.approx(expected_all, rel=1e-3)
+        for grp, grp_mask in group_masks.items():
+            mask = np.asarray(grp_mask, dtype=bool)
+            n_hit = (mask & labels & (snvq_arr >= snvq)).sum()
+            assert absolute[(metric, grp)] == pytest.approx(rep.base_recall * n_hit / (mask & labels).sum(), rel=1e-3)
+            assert absolute[(of_all, grp)] == pytest.approx(rep.base_recall * n_hit / n_tp, rel=1e-3)
+            # consistency with the conditional table shown below it in the report
+            assert absolute[(metric, grp)] == pytest.approx(rep.base_recall * relative[(metric, grp)], rel=2e-3)
+            assert absolute[(of_all, grp)] == pytest.approx(
+                relative[(metric, grp)] * relative[("Pre-filter Recall", grp)], rel=2e-3
+            )
+
+
+def test_absolute_recall_table_mixed_mode(tmp_path):
+    rep = _report(_add_mixed(_base_df(1000)), tmp_path, mode="mixed")
+    rep.plot_fq_recall(only_calculate=True)
+    rep.calc_run_info_table()
+    assert {"/run_quality_summary_table_absolute", "/run_quality_summary_table_absolute_mixed_start"} <= _h5_keys(rep)
+    d = rep.data_df
+    display = pd.read_hdf(rep.output_h5_filename, "run_quality_summary_table_absolute_mixed_start")
+    assert set(display.index.get_level_values(1)) == {"All reads", "Mixed"}
+    _assert_absolute_recall(
+        rep,
+        display,
+        pd.read_hdf(rep.output_h5_filename, "run_quality_summary_table_mixed_start"),
+        {"Mixed": d["is_mixed_start"]},
+    )
+    legacy = pd.read_hdf(rep.output_h5_filename, "run_quality_summary_table_absolute")
+    _assert_absolute_recall(
+        rep,
+        legacy,
+        pd.read_hdf(rep.output_h5_filename, "run_quality_summary_table"),
+        {"Mixed, start": d["is_mixed_start"], "Mixed, both ends": d["is_mixed"]},
+    )
+    # metric-major order: unstack(sort=False) in the notebook needs each metric's categories together
+    metrics = list(dict.fromkeys(display.index.get_level_values(0)))
+    assert metrics == [
+        *[f"Recall at SNVQ={q}" for q in (50, 60, 70)],
+        *[f"Recall at SNVQ={q}, of all TPs" for q in (50, 60, 70)],
+    ]
+    assert display.unstack(sort=False).T.shape == (2, 6)  # noqa: PD010
+
+
+@pytest.mark.parametrize(
+    ("add_fn", "suffix"), [(_add_pe_duplex, "pe_duplex"), (_add_consensus, "strand_support")], ids=["pe", "cons"]
+)
+def test_absolute_recall_table_by_group(tmp_path, add_fn, suffix):
+    rep = _report(add_fn(_base_df(1200)), tmp_path)
+    rep.plot_fq_recall(only_calculate=True)
+    rep.calc_run_info_table()
+    keys = _h5_keys(rep)
+    assert {"/run_quality_summary_table_absolute", f"/run_quality_summary_table_absolute_{suffix}"} <= keys
+    absolute = pd.read_hdf(rep.output_h5_filename, f"run_quality_summary_table_absolute_{suffix}")
+    relative = pd.read_hdf(rep.output_h5_filename, f"run_quality_summary_table_{suffix}")
+    group_masks = dict(rep._group_masks())
+    assert list(dict.fromkeys(absolute.index.get_level_values(1))) == ["All reads", *rep._display_groups()]
+    _assert_absolute_recall(rep, absolute, relative, group_masks)
+    # read groups partition the reads -> "of all TPs" shares add up to All reads
+    for q in rep._snvq_thresholds():
+        metric = f"Recall at SNVQ={q}, of all TPs"
+        total = sum(absolute[(metric, grp)] for grp in group_masks)
+        assert total == pytest.approx(absolute[(metric, "All reads")], rel=2e-3)
+
+
+def test_absolute_recall_group_without_tps_is_nan(tmp_path):
+    rep = _report(_add_mixed(_base_df(600)), tmp_path, mode="mixed")
+    rep.plot_fq_recall(only_calculate=True)
+    no_tp = (~rep.data_df["label"]).to_numpy()
+    info = rep._absolute_recall_info([("All reads", None), ("FP only", no_tp)])
+    assert np.isnan(info[("Recall at SNVQ=60", "FP only")])
+    assert info[("Recall at SNVQ=60, of all TPs", "FP only")] == 0
+
+
 def test_quality_per_ppmseq_tags_mixed_crosstab(tmp_path):
     rep = _report(_add_mixed(_base_df(800)), tmp_path, mode="mixed")
     figs = _capture_figs(rep)
@@ -1457,6 +1545,8 @@ def test_create_report_end_to_end_pe_duplex_with_indels(tmp_path):
         "/hmer_indel_auc_table",
         "/run_quality_summary_table_hmer_indel",
         "/run_quality_summary_table_pe_concordance",
+        "/run_quality_summary_table_absolute",
+        "/run_quality_summary_table_absolute_pe_duplex",
         "/hmer_indel_context_stats",
         "/non_hmer_indel_class_stats",
         "/non_hmer_indel_str_stats",
@@ -1467,6 +1557,7 @@ def test_create_report_end_to_end_pe_duplex_with_indels(tmp_path):
     assert "/training_progress" not in keys and "/mean_abs_SHAP_scores" not in keys  # dummy models
     ktc = pd.read_hdf(rep.output_h5_filename, "keys_to_convert")
     assert "trinuc_stats" in set(ktc) and "FQ_recall_LoD" in set(ktc)
+    assert "run_quality_summary_table_absolute" in set(ktc)
     assert len(figs) >= 15
 
 

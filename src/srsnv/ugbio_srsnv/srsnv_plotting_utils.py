@@ -2045,6 +2045,48 @@ class SRSNVReport:
             }
         return dataset_sizes
 
+    def _absolute_recall_info(self, groups):
+        """Absolute (pre-filter-aware, end-to-end) Recall@SNVQ entries for the run-quality summary.
+
+        The ``Recall at SNVQ=q`` rows of ``run_quality_summary_table`` are conditional on the pre-filter
+        (they divide by the pre-filter recall). Here the pre-filter recall is folded back in, two ways:
+
+        - ``Recall at SNVQ=q`` (within read type): ``base_recall * TP_grp(SNVQ>=q) / TP_grp``, i.e. the
+          conditional recall times the overall pre-filter recall. Assumes the pre-filter keeps every read
+          type at the same rate (the filtering funnel has no per-group counts).
+        - ``Recall at SNVQ=q, of all TPs``: ``base_recall * TP_grp(SNVQ>=q) / TP_all``, i.e. the conditional
+          recall times the group's ``Pre-filter Recall``. Groups add up to "All reads" when they partition
+          the reads.
+
+        Both definitions are identical for "All reads".
+
+        Args:
+            groups: ordered ``[(label, mask), ...]``; ``mask=None`` means all reads.
+
+        Returns:
+            dict keyed by ``(metric, label)`` in metric-major order (all labels of a metric together), as
+            ``unstack(sort=False)`` in the report notebook requires.
+        """
+        snvq_thresholds = self._snvq_thresholds()
+        labels = self.data_df[LABEL].to_numpy(dtype=bool)
+        n_tp_all = labels.sum()
+        of_all, within = {}, {}
+        for label, mask in groups:
+            cond = None if mask is None else np.asarray(mask, dtype=bool)
+            n_tp_grp = n_tp_all if cond is None else (cond & labels).sum()
+            for snvq in snvq_thresholds:
+                recall = self._get_recall_at_snvq(snvq=snvq, condition=cond)
+                of_all[(snvq, label)] = recall
+                within[(snvq, label)] = recall * n_tp_all / n_tp_grp if n_tp_grp else np.nan
+        info = {}
+        for snvq in snvq_thresholds:
+            for label, _ in groups:
+                info[(f"Recall at SNVQ={snvq}", label)] = signif(within[(snvq, label)], SIG_DIGITS)
+        for snvq in snvq_thresholds:
+            for label, _ in groups:
+                info[(f"Recall at SNVQ={snvq}, of all TPs", label)] = signif(of_all[(snvq, label)], SIG_DIGITS)
+        return info
+
     def _calc_run_info_table_by_group(self):  # noqa: C901
         """Consensus/none: build run info + quality summary with one column per read group.
 
@@ -2141,6 +2183,8 @@ class SRSNVReport:
         variant = self._display_variant
         self._write_variant_table("run_info_table", variant, run_info_table)
         self._write_variant_table("run_quality_summary_table", variant, run_quality_summary_table)
+        absolute_info = self._absolute_recall_info([("All reads", None), *self._group_masks()])
+        self._write_variant_table("run_quality_summary_table_absolute", variant, pd.Series(absolute_info, name=""))
         training_info_table.to_hdf(self.output_h5_filename, key="training_info_table", mode="a")
 
     @exception_handler
@@ -2253,6 +2297,15 @@ class SRSNVReport:
         performance_info_legacy[("ROC AUC (Phred)", "All reads")] = signif(roc_auc_phred, SIG_DIGITS)
         performance_info_legacy[("ROC AUC (Phred)", f"{pos}, start")] = signif(roc_auc_phred_mixed_start, SIG_DIGITS)
         performance_info_legacy[("ROC AUC (Phred)", f"{pos}, both ends")] = signif(roc_auc_phred_mixed_both, SIG_DIGITS)
+        # Absolute (pre-filter-aware) recall at SNVQ: display (start) + legacy 3-way split
+        absolute_info = self._absolute_recall_info([("All reads", None), (pos, self.data_df[display_col])])
+        absolute_info_legacy = self._absolute_recall_info(
+            [
+                ("All reads", None),
+                (f"{pos}, start", self.data_df[display_col]),
+                (f"{pos}, both ends", self.data_df[legacy_col]),
+            ]
+        )
         # Info about versions
         version_info = {
             ("Pipeline version", ""): (self.params.get("pipeline_version", None)),
@@ -2278,6 +2331,13 @@ class SRSNVReport:
         run_info_table.to_hdf(self.output_h5_filename, key="run_info_table_mixed_start", mode="a")
         run_quality_summary_table_legacy.to_hdf(self.output_h5_filename, key="run_quality_summary_table", mode="a")
         run_quality_summary_table.to_hdf(self.output_h5_filename, key="run_quality_summary_table_mixed_start", mode="a")
+        absolute_base = "run_quality_summary_table_absolute"
+        pd.Series(absolute_info_legacy, name="").to_hdf(
+            self.output_h5_filename, key=split_h5_key(absolute_base, self.scheme.legacy_variant), mode="a"
+        )
+        pd.Series(absolute_info, name="").to_hdf(
+            self.output_h5_filename, key=split_h5_key(absolute_base, self._display_variant), mode="a"
+        )
         training_info_table.to_hdf(self.output_h5_filename, key="training_info_table", mode="a")
 
     @exception_handler
@@ -4537,6 +4597,7 @@ class SRSNVReport:
                 "ppmseq_category_quantity_table",
                 "roc_auc_table",
                 "run_quality_summary_table",
+                "run_quality_summary_table_absolute",
                 "run_quality_table",
                 "training_info_table",
                 "training_progress",
