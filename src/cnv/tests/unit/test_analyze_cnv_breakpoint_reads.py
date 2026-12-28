@@ -1530,17 +1530,29 @@ def test_window_reads_are_not_held_in_memory():
     [
         ("chr1,951,+,50M50S,60,0;", True),
         ("chr1,801,+,150M50S,60,0;", True),  # starts before the window and reaches into it
+        ("chr1,801,+,100M100S,60,0;", False),  # ends where the window starts
+        ("chr1,1101,+,100M100S,60,0;", False),  # starts where the window ends
         ("chr2,951,+,50M50S,60,0;", False),
         ("chr1,50001,+,50M50S,60,0;", False),
-        ("chr2,951,+,50M50S,60,0;chr1,1951,+,50M50S,60,0;", True),  # any piece may be the primary
+        ("chr2,951,+,50M50S,60,0;chr1,1951,+,50M50S,60,0;", True),  # any of them may be the primary
         (None, True),
     ],
 )
-def test_supplementary_is_kept_only_if_its_primary_may_be_in_the_windows(sa_tag, expected):
+def test_supplementary_is_kept_only_if_its_primary_may_overlap_the_windows(sa_tag, expected):
     read = pysam.AlignedSegment()
     read.set_tag("SA", sa_tag)
     windows = [(900, 1100), (1900, 2100)]
-    assert analyze_cnv_breakpoint_reads._other_piece_may_be_in_windows(read, "chr1", windows) is expected
+    assert analyze_cnv_breakpoint_reads._primary_may_overlap_windows(read, "chr1", windows) is expected
+
+
+def test_primary_with_a_long_deletion_overlaps_a_distant_window():
+    """The reference span of the alignment counts, however far before the window it starts."""
+    read = pysam.AlignedSegment()
+    read.set_tag("SA", "chr1,1001,+,50M20000D50M100S,60,0;")  # chr1:1000-21100
+    assert analyze_cnv_breakpoint_reads._primary_may_overlap_windows(read, "chr1", [(21_050, 21_200), (90_000, 90_200)])
+    assert not analyze_cnv_breakpoint_reads._primary_may_overlap_windows(
+        read, "chr1", [(21_100, 21_200), (90_000, 90_200)]
+    )
 
 
 def test_create_bam_header_declares_the_evidence_read_groups():

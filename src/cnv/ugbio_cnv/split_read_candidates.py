@@ -22,7 +22,6 @@ import tempfile
 import numpy as np
 import pandas as pd
 import pysam
-from ugbio_cnv.analyze_cnv_breakpoint_reads import MAX_PIECE_SPAN
 from ugbio_cnv.breakpoint_refinement import split_read_junctions
 from ugbio_cnv.cnv_candidate_utils import (
     SPLIT_READ_FIELDS,
@@ -34,6 +33,7 @@ from ugbio_cnv.cnv_candidate_utils import (
 )
 from ugbio_cnv.depth_cnv_caller import read_sex_chromosomes
 from ugbio_cnv.worker_pool import map_in_processes
+from ugbio_core.dna_sequence_utils import get_reference_alignment_end
 from ugbio_core.logger import logger
 
 # A process holds the supplementary alignments of one window. Whole contigs do not fit in memory in samples with many
@@ -47,23 +47,26 @@ def _window_junctions(args: tuple) -> list[tuple]:
 
     No tags are decoded: the supplementary records stand in for the SA tag. Pass 1 collects the supplementary
     alignments (MAPQ >= min_sa_mapq, not secondary / duplicate) per read name and mate; pass 2 streams the primary
-    records (MAPQ >= min_mapq, not secondary / supplementary / duplicate) of those read names, in the window extended
-    by the longest junction, and pairs each with its supplementary pieces. Pieces on other contigs never give a
-    junction.
+    records (MAPQ >= min_mapq, not secondary / supplementary / duplicate) of those read names, up to the longest
+    junction (max_len) away from the supplementary alignments, and pairs each with its supplementary pieces. Pieces on
+    other contigs never give a junction.
     """
     alignment, reference, contig, start, end, p = args
     pieces: dict[tuple[str, int], list[str]] = {}
+    pieces_start, pieces_end = end, start  # reference range covered by the supplementary alignments
     view = ["-q", str(p.min_sa_mapq), "-f", "SUPPLEMENTARY", "-F", "UNMAP,SECONDARY,DUP"]
     for line in samtools_lines(alignment, reference, f"{contig}:{start + 1}-{end}", view, SPLIT_READ_FIELDS):
         f = line.split("\t", 6)
         if int(f[3]) <= start:  # overlaps the window but starts in the previous one
             continue
+        piece_start = int(f[3]) - 1
+        pieces_start = min(pieces_start, piece_start)
+        pieces_end = max(pieces_end, get_reference_alignment_end(piece_start, f[5]))
         strand = "-" if int(f[1]) & 16 else "+"
         pieces.setdefault((f[0], int(f[1]) & 0xC0), []).append(f"{f[2]},{f[3]},{strand},{f[5]},{f[4]},0")
     if not pieces:
         return []
-    reach = p.max_len + MAX_PIECE_SPAN  # the pieces of a junction start at most this far apart
-    primary_region = f"{contig}:{max(0, start - reach) + 1}-{end + reach}"
+    primary_region = f"{contig}:{max(1, pieces_start - p.max_len)}-{pieces_end + p.max_len + 1}"
     out = []
     with tempfile.NamedTemporaryFile("w", suffix=".names.txt") as names:
         names.write("\n".join(sorted({q for q, _ in pieces})) + "\n")

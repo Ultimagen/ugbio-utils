@@ -40,8 +40,6 @@ MIN_RF_GAP = 50
 MIN_PAIR_MAPPING_QUALITY = 20
 # Evidence BAM read group for discordant pair mates
 PAIR_READ_GROUP = "PAIR"
-# Longest reference span of one aligned piece of a read
-MAX_PIECE_SPAN = 10_000
 
 
 @dataclass
@@ -812,20 +810,29 @@ def _summarize_fragments(
     )
 
 
-def _other_piece_may_be_in_windows(
+def _primary_may_overlap_windows(
     supplementary: pysam.AlignedSegment, chrom: str, windows: list[tuple[int, int]]
 ) -> bool:
     """
-    Whether another piece of the read (SA tag), so possibly its primary alignment, may overlap one of the windows.
+    Whether the primary alignment of a supplementary alignment may overlap one of the breakpoint windows.
 
-    True without an SA tag. In a centromeric pileup almost half of the reads can be supplementary alignments, most of
-    them of primary alignments elsewhere.
+    Only primary alignments in the windows are counted as evidence. If the primary alignment is elsewhere, the
+    supplementary alignment can never support the call, so it does not have to be kept in memory. This matters in
+    centromeric pileups, where almost half of the reads can be supplementary alignments, most of them with the primary
+    alignment elsewhere.
+
+    The SA tag lists the other alignments of the read and does not say which one is the primary, so it is enough that
+    any of them overlaps a window. Without an SA tag the primary alignment is unknown, and the answer is True.
     """
     if not supplementary.has_tag("SA"):
         return True
-    for piece in str(supplementary.get_tag("SA")).rstrip(";").split(";"):
-        piece_chrom, pos, _ = piece.split(",", 2)
-        if piece_chrom == chrom and any(start - MAX_PIECE_SPAN <= int(pos) - 1 < end for start, end in windows):
+    for alignment in str(supplementary.get_tag("SA")).rstrip(";").split(";"):
+        alignment_chrom, pos, _, cigar, _ = alignment.split(",", 4)
+        if alignment_chrom != chrom:
+            continue
+        start = int(pos) - 1
+        end = get_reference_alignment_end(start, cigar)
+        if any(start < window_end and end > window_start for window_start, window_end in windows):
             return True
     return False
 
@@ -839,8 +846,8 @@ def _fetch_breakpoint_windows(
     """
     (from_start_region, alignment) of each primary alignment in the start, then in the end breakpoint window.
 
-    The supplementary alignments whose primary may be in the windows are appended to `supplementary`; the others that
-    _should_skip_read are dropped.
+    The supplementary alignments whose primary alignment may overlap the windows are appended to `supplementary`; the
+    other alignments that _should_skip_read are dropped.
     The alignments are streamed, not listed: a window in a centromeric pileup holds hundreds of thousands of reads.
     Each window is read to the end before the next is fetched, so both come from the one open handle:
     fetch(multiple_iterators=True) would reopen the file (and reload a CRAM's index) for every window.
@@ -849,7 +856,7 @@ def _fetch_breakpoint_windows(
     windows = [(start_region_start, start_region_end), (end_region_start, end_region_end)]
     for from_start_region, (window_start, window_end) in zip((True, False), windows, strict=True):
         for read in alignment_file.fetch(chrom, window_start, window_end):
-            if read.is_supplementary and _other_piece_may_be_in_windows(read, chrom, windows):
+            if read.is_supplementary and _primary_may_overlap_windows(read, chrom, windows):
                 supplementary.append(read)
             if not _should_skip_read(read):
                 yield from_start_region, read
