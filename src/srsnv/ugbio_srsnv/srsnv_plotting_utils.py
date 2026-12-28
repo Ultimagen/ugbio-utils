@@ -2046,7 +2046,7 @@ class SRSNVReport:
         return dataset_sizes
 
     def _absolute_recall_info(self, groups):
-        """Absolute (pre-filter-aware, end-to-end) Recall@SNVQ entries for the run-quality summary.
+        """Absolute (pre-filter-aware) Recall@SNVQ entries for the run-quality summary.
 
         The ``Recall at SNVQ=q`` rows of ``run_quality_summary_table`` are conditional on the pre-filter
         (they divide by the pre-filter recall). Here the pre-filter recall is folded back in, two ways:
