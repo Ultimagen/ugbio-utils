@@ -78,6 +78,7 @@ class FeatureMapFilters(Enum):
 CELL_SNV = "snv"
 CELL_HMER_INDEL = "hmer_indel"
 CELL_NON_HMER_INDEL = "non_hmer_indel"
+CELL_MNV = "mnv"  # multi-nucleotide variant (snvfind --mnv: X_IC == "mnv", X_IL = k substituted bases)
 CELL_SEP = "|"
 # (label, min_run, max_run) inclusive; run 0 (an insertion creating a new run) is folded into L1.
 HMER_RUN_BINS = (("L1", 0, 1), ("L2", 2, 2), ("L3-4", 3, 4), ("L5-6", 5, 6), ("L7-9", 7, 9), ("L10+", 10, None))
@@ -120,6 +121,16 @@ def is_indel_expr(columns: list[str] | set[str]) -> pl.Expr:
     return pl.col("X_IC").cast(pl.Utf8).str.to_lowercase().is_in(["ins", "del"]).fill_null(value=False)
 
 
+def is_mnv_expr(columns: list[str] | set[str]) -> pl.Expr:
+    """Null-safe MNV predicate (snvfind ``--mnv``): ``X_IC == mnv``, case-insensitive. False without ``X_IC``.
+
+    MNV rows are neither indels (:func:`is_indel_expr`) nor SNVs; they form their own recalibration cell.
+    """
+    if "X_IC" not in set(columns):
+        return pl.lit(value=False)
+    return (pl.col("X_IC").cast(pl.Utf8).str.to_lowercase() == "mnv").fill_null(value=False)
+
+
 def is_non_hmer_indel_expr(columns: list[str] | set[str]) -> pl.Expr:
     """Non-hmer indel: an indel (:func:`is_indel_expr`) with ``X_INDEL_CLASS == non_hmer`` (case-insensitive)."""
     if "X_INDEL_CLASS" not in set(columns):
@@ -138,8 +149,8 @@ def cell_key_expr(columns: list[str] | set[str], *, with_bins: bool = True) -> p
 
     Class predicate (:func:`is_indel_expr` / :func:`is_non_hmer_indel_expr`, mirrors
     srsnv_report.compute_variant_type_column): indel iff ``X_IC`` in {ins, del}; non-hmer iff
-    ``X_INDEL_CLASS == non_hmer``; other indels are hmer (missing X_INDEL_CLASS -> hmer); else SNV.
-    Case-insensitive.
+    ``X_INDEL_CLASS == non_hmer``; other indels are hmer (missing X_INDEL_CLASS -> hmer); MNV iff
+    ``X_IC == mnv`` (:func:`is_mnv_expr`); else SNV. Case-insensitive.
     With ``with_bins`` and an ``X_HMER_RUN`` column, hmer indels get ``hmer_indel|<bin>``.
     """
     columns = set(columns)
@@ -159,4 +170,12 @@ def cell_key_expr(columns: list[str] | set[str], *, with_bins: bool = True) -> p
                 else expr.when(cond).then(pl.lit(hmer_bin_cell(label)))
             )
         hmer = expr.otherwise(pl.lit(hmer_bin_cell(HMER_RUN_BINS[0][0])))
-    return pl.when(is_nh).then(pl.lit(CELL_NON_HMER_INDEL)).when(is_indel).then(hmer).otherwise(pl.lit(CELL_SNV))
+    return (
+        pl.when(is_nh)
+        .then(pl.lit(CELL_NON_HMER_INDEL))
+        .when(is_indel)
+        .then(hmer)
+        .when(is_mnv_expr(columns))
+        .then(pl.lit(CELL_MNV))
+        .otherwise(pl.lit(CELL_SNV))
+    )

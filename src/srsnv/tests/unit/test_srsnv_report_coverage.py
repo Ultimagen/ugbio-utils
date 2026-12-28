@@ -24,6 +24,21 @@ def test_compute_variant_type_with_indel_class_and_snv_only():
     assert set(srsnv_report.compute_variant_type_column(pd.DataFrame({"REF": ["A", "C"]}))) == {"snv"}
 
 
+def test_compute_variant_type_mnv():
+    """snvfind --mnv records (X_IC == "mnv", no X_INDEL_CLASS) are their own class, case-insensitive."""
+    fm = pd.DataFrame(
+        {"X_IC": ["mnv", "MNV", "ins", None, "del"], "X_INDEL_CLASS": [None, None, "hmer", None, "non_hmer"]}
+    )
+    assert list(srsnv_report.compute_variant_type_column(fm)) == ["mnv", "mnv", "hmer_indel", "snv", "non_hmer_indel"]
+    assert list(srsnv_report.compute_variant_type_column(fm[["X_IC"]])) == [
+        "mnv",
+        "mnv",
+        "hmer_indel",
+        "snv",
+        "hmer_indel",
+    ]
+
+
 def test_cli_parses_all_arguments(monkeypatch):
     argv = [
         "srsnv_report",

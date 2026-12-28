@@ -572,6 +572,8 @@ def test_create_srsnv_report_html_passes_indel_flags_and_paths(tmp_path):
     assert params["srsnv_qc_h5_file"] == str(tmp_path / "sample.single_read_snv.applicationQC.h5")
     assert params["non_hmer_indel_str_context_plot"] == str(tmp_path / "sample.non_hmer_indel_str_context")
     assert params["logit_histogram_hmer_indel"] == str(tmp_path / "sample.logit_histogram_hmer_indel")
+    assert params["has_mnvs"] is False
+    assert params["logit_histogram_mnv"] == str(tmp_path / "sample.logit_histogram_mnv")
 
 
 # ───────────────────────────── SRSNVReport: construction ─────────────────────────────
@@ -1120,6 +1122,70 @@ def test_hmer_indel_class_conditions(tmp_path):
     run = df_h["X_HMER_RUN"].to_numpy()
     is_h = df_h["variant_type"].to_numpy() == "hmer_indel"
     np.testing.assert_array_equal(conds_h["hmer run 13+"], is_h & (run >= 13))
+
+
+def _add_mnvs(fm, *, start=0, n_mnv=200, seed=5):
+    """Mark ``n_mnv`` rows from ``start`` as snvfind --mnv records (X_IC=mnv, X_IL=k in {2, 3})."""
+    rng = np.random.default_rng(seed)
+    fm = fm.copy()
+    if "variant_type" not in fm.columns:
+        fm["variant_type"] = "snv"
+        fm["X_IC"] = None
+    if "X_IL" not in fm.columns:
+        fm["X_IL"] = np.nan
+    fm["variant_type"] = fm["variant_type"].astype(object)
+    fm["X_IC"] = fm["X_IC"].astype(object)
+    rows = fm.index[start : start + n_mnv]
+    fm.loc[rows, "variant_type"] = "mnv"
+    fm.loc[rows, "X_IC"] = "mnv"
+    fm.loc[rows, "X_IL"] = rng.choice([2, 3], len(rows), p=[0.8, 0.2])
+    return fm
+
+
+def test_mnv_class_conditions_and_auc_table(tmp_path):
+    """MNV-only runs (ppmSeq + --mnv) get the class conditions and AUC rows: mnv + per-length k2 / k3+."""
+    fm = _add_mnvs(_base_df(1200), n_mnv=300)
+    rep = _report(fm, tmp_path)
+    conds = rep._hmer_indel_class_conditions()
+    assert list(conds) == ["snv (baseline)", "mnv", "mnv k2", "mnv k3+"]
+    is_mnv = fm["variant_type"].to_numpy() == "mnv"
+    np.testing.assert_array_equal(conds["mnv"], is_mnv)
+    np.testing.assert_array_equal(conds["mnv k2"] | conds["mnv k3+"], is_mnv)
+    assert not (conds["mnv k2"] & conds["mnv k3+"]).any()
+    rep.calc_hmer_indel_auc_table()
+    table = pd.read_hdf(rep.output_h5_filename, "hmer_indel_auc_table").set_index("group")
+    assert list(table.index) == ["snv", "mnv", "mnv:k2", "mnv:k3+"]
+    mnv = fm[is_mnv]
+    assert table.loc["mnv", "n_TP"] == mnv["label"].sum()
+    assert table.loc["mnv:k2", "n_TP"] + table.loc["mnv:k3+", "n_TP"] == mnv["label"].sum()
+    rep.calc_hmer_indel_run_info_table()
+    run_info = pd.read_hdf(rep.output_h5_filename, "run_quality_summary_table_hmer_indel")
+    assert {"mnv", "mnv k2", "mnv k3+"} <= set(run_info["indel_class"])
+
+
+def test_mnv_conditions_follow_indel_classes(tmp_path):
+    """With indels + MNVs the MNV rows are appended after the indel axis (indel rows unchanged)."""
+    fm = _add_mnvs(_add_indels(_base_df(1500)), start=700, n_mnv=200)
+    conds = _report(fm, tmp_path)._hmer_indel_class_conditions()
+    keys = list(conds)
+    assert keys[-3:] == ["mnv", "mnv k2", "mnv k3+"]
+    ref = _report(_add_indels(_base_df(1500)), tmp_path / "ref")._hmer_indel_class_conditions()
+    assert keys[:-3] == list(ref)
+
+
+def test_mnv_logit_histogram(tmp_path):
+    fm = _add_mnvs(_base_df(800), n_mnv=200)
+    rep = _report(fm, tmp_path)
+    figs = _capture_figs(rep)
+    rep.plot_logit_histograms(output_filename="snv", output_filename_mnv="mnv", plot_by_fold=False)
+    assert len(figs) == 2  # SNV figure + MNV figure
+    # no MNV rows -> no MNV figure
+    rep2 = _report(_add_indels(_base_df(800), non_hmer=False), tmp_path / "b")
+    figs2 = _capture_figs(rep2)
+    rep2.plot_logit_histograms(output_filename="snv", output_filename_mnv="mnv", plot_by_fold=False)
+    assert len(figs2) == 1
+    assert not rep2._has_mnv_rows()
+    assert rep2._mnv_conditions() == {}
 
 
 def test_hmer_run_bins_partition_every_known_run(tmp_path):

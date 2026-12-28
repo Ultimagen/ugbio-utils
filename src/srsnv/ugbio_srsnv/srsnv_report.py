@@ -76,6 +76,7 @@ VARIANT_TYPE = "variant_type"
 VARIANT_TYPE_SNV = "snv"
 VARIANT_TYPE_HMER_INDEL = "hmer_indel"
 VARIANT_TYPE_NONHMER_INDEL = "non_hmer_indel"
+VARIANT_TYPE_MNV = "mnv"  # snvfind --mnv: >=2 adjacent substitutions on one read, X_IC == "mnv", X_IL = length
 
 EDIT_DIST_FEATURES = ["EDIST", "HAMDIST", "HAMDIST_FILT"]
 
@@ -126,19 +127,21 @@ def compute_is_cycle_skip_column(data_df: pd.DataFrame, flow_order: str = "TGCA"
 
 
 def compute_variant_type_column(data_df: pd.DataFrame) -> pd.Series:
-    """Label each featuremap row as SNV, homopolymer indel, or non-homopolymer indel (the report's axis).
+    """Label each featuremap row as SNV, homopolymer indel, non-homopolymer indel or MNV (the report's axis).
 
     In the joint DeepSRSNV mode snvfind emits SNVs plus indels; indels carry ``X_IC`` (``ins``/``del``) and
-    an ``X_INDEL_CLASS`` (``hmer``/``non_hmer``) discriminator. Rows without ``X_IC`` (SNVs, or any run
-    produced without indel emission) are labeled ``snv``. Indel rows are split by ``X_INDEL_CLASS``:
-    ``non_hmer`` -> ``non_hmer_indel``; anything else (including a missing column, for backward
-    compatibility with older hmer-only featuremaps) -> ``hmer_indel``. Returns a Series aligned to
-    ``data_df.index``.
+    an ``X_INDEL_CLASS`` (``hmer``/``non_hmer``) discriminator. With ``snvfind --mnv`` a run of >=2
+    adjacent substitutions on one read is a single record with ``X_IC == "mnv"`` -> ``mnv``. Rows without
+    ``X_IC`` (SNVs, or any run produced without indel/MNV emission) are labeled ``snv``. Indel rows are
+    split by ``X_INDEL_CLASS``: ``non_hmer`` -> ``non_hmer_indel``; anything else (including a missing
+    column, for backward compatibility with older hmer-only featuremaps) -> ``hmer_indel``. Returns a
+    Series aligned to ``data_df.index``.
     """
     if X_IC not in data_df.columns:
         return pd.Series(VARIANT_TYPE_SNV, index=data_df.index)
     ic = data_df[X_IC].astype(str).str.lower()
     is_indel = ic.isin(["ins", "del"])
+    is_mnv = ic == VARIANT_TYPE_MNV
     if X_INDEL_CLASS in data_df.columns:
         is_non_hmer = is_indel & (data_df[X_INDEL_CLASS].astype(str).str.lower() == "non_hmer")
     else:
@@ -147,7 +150,7 @@ def compute_variant_type_column(data_df: pd.DataFrame) -> pd.Series:
     labels = np.where(
         is_non_hmer,
         VARIANT_TYPE_NONHMER_INDEL,
-        np.where(is_hmer_indel, VARIANT_TYPE_HMER_INDEL, VARIANT_TYPE_SNV),
+        np.where(is_hmer_indel, VARIANT_TYPE_HMER_INDEL, np.where(is_mnv, VARIANT_TYPE_MNV, VARIANT_TYPE_SNV)),
     )
     return pd.Series(labels, index=data_df.index)
 
@@ -330,6 +333,7 @@ def prepare_report(
     data_df[VARIANT_TYPE] = compute_variant_type_column(data_df)
     params["has_hmer_indels"] = bool((data_df[VARIANT_TYPE] == VARIANT_TYPE_HMER_INDEL).any())
     params["has_non_hmer_indels"] = bool((data_df[VARIANT_TYPE] == VARIANT_TYPE_NONHMER_INDEL).any())
+    params["has_mnvs"] = bool((data_df[VARIANT_TYPE] == VARIANT_TYPE_MNV).any())
     # paired-end-duplex use case: the scheme assigned the pe_duplex_group column (CS-family-derived
     # SE/PE split). Gates the duplex-PE CS-concordance table/cell.
     params["has_duplex_pe"] = PE_DUPLEX_GROUP in data_df.columns
@@ -376,6 +380,7 @@ def prepare_report(
         display_suffix=scheme.display_suffix,
         has_hmer_indels=params["has_hmer_indels"],
         has_non_hmer_indels=params["has_non_hmer_indels"],
+        has_mnvs=params["has_mnvs"],
         has_duplex_pe=params["has_duplex_pe"],
     )
 

@@ -72,6 +72,7 @@ from ugbio_featuremap.featuremap_utils import (
     cell_key_expr,
     is_hmer_indel_expr,
     is_indel_expr,
+    is_mnv_expr,
     is_non_hmer_indel_expr,
 )
 from ugbio_featuremap.filter_dataframe import (
@@ -120,7 +121,10 @@ MAX_DEBUG_FILES_TO_SHOW = 3  # Number of file paths to show in debug logs
 TARGET_RECORDS_PER_WINDOW = 300_000  # aim for ~300k VCF records per parallel window
 MIN_WINDOW_BP = 250_000  # never go below 250 kbp windows (avoids pathological window explosion)
 COL_X_HMER_RUN = "X_HMER_RUN"  # length of the reference homopolymer run an hmer indel changes
-COL_X_IC = "X_IC"  # Indel-class column emitted by snvfind: "ins"/"del" for hmer-indels, null for SNVs
+COL_X_IC = "X_IC"  # Indel-class column emitted by snvfind: "ins"/"del" for indels, "mnv" for MNVs, null for SNVs
+# Default --mnv-max-fraction: when downsampling, MNV rows keep at most this share of the budget (all of them when
+# rarer), the other classes share the rest with the usual strategy, so MNVs never crowd out SNV/indel rows.
+MNV_MAX_FRACTION_DEFAULT = 0.05
 
 # Duplex / consensus per-read tags used to classify a read's molecule type for the duplex oversampling of the
 # training set (duplex_pe consensus CRAMs, paired-end):
@@ -1477,7 +1481,7 @@ def _scan_in_regions(
 def _write_per_class_counts(parquet_files: list[str], out_json: str, regions: str | None = None) -> dict:
     """Tally post-filter, PRE-downsample row counts per variant class and write them as JSON.
 
-    These are the raw-after-filter counts per class (snv / hmer_indel / non_hmer_indel) used as the
+    These are the raw-after-filter counts per class (snv / hmer_indel / non_hmer_indel / mnv) used as the
     per-class error numerator for per-class SNVQ recalibration; they must be taken before downsampling
     because the training downsample is class-stratified (indel balance + duplex priority). Lazy per-file
     scans keep this memory-bounded. Class predicate = the shared case-insensitive :func:`is_indel_expr` /
@@ -1492,19 +1496,20 @@ def _write_per_class_counts(parquet_files: list[str], out_json: str, regions: st
     has_ic = COL_X_IC in schema
     indel = is_indel_expr(schema)
     nh = is_non_hmer_indel_expr(schema)
+    mnv = is_mnv_expr(schema)
     with_bins = has_ic and COL_X_HMER_RUN in schema
     region_map = _load_count_regions(regions) if regions else None
 
     # With regions: per part-file, materialize (CHROM, POS) + the class flags, keep the in-region rows, and tally the
     # precomputed flag columns; without regions the lazy scans are unchanged.
-    flag_cols = {"_indel": indel, "_nh": nh} if has_ic else {}
+    flag_cols = {"_indel": indel, "_nh": nh, "_mnv": mnv} if has_ic else {}
     if with_bins:
         flag_cols["_cell"] = cell_key_expr(schema)
 
     def _pred(expr, name):
         return pl.col(name) if region_map is not None else expr
 
-    total = n_indel = n_nonhmer = 0
+    total = n_indel = n_nonhmer = n_mnv = 0
     per_cell: dict[str, int] = {}
     for f in parquet_files:
         lf = pl.scan_parquet(f) if region_map is None else _scan_in_regions(f, region_map, flag_cols)
@@ -1512,6 +1517,7 @@ def _write_per_class_counts(parquet_files: list[str], out_json: str, regions: st
         if has_ic:
             n_indel += lf.filter(_pred(indel, "_indel")).select(pl.len()).collect().item()
             n_nonhmer += lf.filter(_pred(nh, "_nh")).select(pl.len()).collect().item()
+            n_mnv += lf.filter(_pred(mnv, "_mnv")).select(pl.len()).collect().item()
         # Per hmer run-length bin (cell keys "hmer_indel|<bin>", from X_HMER_RUN): the per-bin error numerators.
         if with_bins:
             cell = _pred(cell_key_expr(schema), "_cell").alias("_cell")
@@ -1519,11 +1525,13 @@ def _write_per_class_counts(parquet_files: list[str], out_json: str, regions: st
                 if key.startswith(CELL_HMER_INDEL + CELL_SEP):
                     per_cell[key] = per_cell.get(key, 0) + int(n)
     counts = {
-        "snv": total - n_indel,
+        "snv": total - n_indel - n_mnv,
         "hmer_indel": n_indel - n_nonhmer,
         "non_hmer_indel": n_nonhmer,
         "total": total,
     }
+    if n_mnv:  # only with snvfind --mnv rows (keeps the JSON of MNV-free runs unchanged)
+        counts["mnv"] = n_mnv
     counts.update(dict(sorted(per_cell.items())))
     Path(out_json).write_text(json.dumps(counts, indent=2))
     where = f" (in {regions})" if regions else ""
@@ -1671,6 +1679,7 @@ def _merge_parquet_files_lazy(  # noqa: PLR0913
     per_class_counts_json: str | None = None,
     hmer_multi_alt_min_share: float | None = None,
     per_class_counts_regions: str | None = None,
+    mnv_max_fraction: float | None = MNV_MAX_FRACTION_DEFAULT,
 ) -> None:
     """Merge part-files (optionally downsampling) and record what the downsample kept.
 
@@ -1688,6 +1697,7 @@ def _merge_parquet_files_lazy(  # noqa: PLR0913
         indel_snv_balance_fraction=indel_snv_balance_fraction,
         duplex_group_min_fraction=duplex_group_min_fraction,
         hmer_multi_alt_min_share=hmer_multi_alt_min_share,
+        mnv_max_fraction=mnv_max_fraction,
     )
     if per_class_counts_json and parquet_files:
         _write_per_class_counts(parquet_files, per_class_counts_json, per_class_counts_regions)
@@ -1702,18 +1712,84 @@ def _merge_parquet_files_lazy(  # noqa: PLR0913
                 parquet_files, use_duplex_group=use_dg, use_hmer_multi_alt=use_dg and bool(hmer_multi_alt_min_share)
             )
 
-    _merge_parquet_files_dispatch(
-        parquet_files,
-        output_path,
-        downsample_reads,
-        downsample_seed,
-        indel_snv_balance_fraction,
-        duplex_oversample_priority,
-        duplex_group_min_fraction,
-        hmer_multi_alt_min_share,
-    )
+    mnv_split = _mnv_preserve_split(parquet_files, downsample_reads, downsample_seed, mnv_max_fraction)
+    if mnv_split is None:
+        _merge_parquet_files_dispatch(
+            parquet_files,
+            output_path,
+            downsample_reads,
+            downsample_seed,
+            indel_snv_balance_fraction,
+            duplex_oversample_priority,
+            duplex_group_min_fraction,
+            hmer_multi_alt_min_share,
+        )
+    else:
+        # the other classes are downsampled as usual to the rest of the budget, then the kept MNV rows join them
+        rest_files, mnv_df, rest_budget = mnv_split
+        rest_out = output_path + ".nomnv.parquet"
+        _merge_parquet_files_dispatch(
+            rest_files,
+            rest_out,
+            rest_budget,
+            downsample_seed,
+            indel_snv_balance_fraction,
+            duplex_oversample_priority,
+            duplex_group_min_fraction,
+            hmer_multi_alt_min_share,
+        )
+        rest = pl.read_parquet(rest_out)
+        merged = pl.concat([rest, mnv_df.select(rest.columns)], how="vertical")
+        merged.sample(fraction=1.0, shuffle=True, seed=downsample_seed).write_parquet(output_path)
+        for tmp in (rest_out, *rest_files):
+            Path(tmp).unlink(missing_ok=True)
     if pre_counts is not None:
         _attach_sample_weight(output_path, pre_counts)
+
+
+_MNV_POOL_SEED_OFFSET = 104729  # own RNG stream for the MNV pool (other pools use 0, k*len(parts), 7919+tier)
+
+
+def _mnv_preserve_split(
+    parquet_files: list[str],
+    downsample_reads: int | None,
+    downsample_seed: int | None,
+    mnv_max_fraction: float | None,
+) -> tuple[list[str], pl.DataFrame, int] | None:
+    """Set the MNV rows (snvfind ``--mnv``) aside before a downsample that drops rows.
+
+    Keeps ``min(n_mnv, round(mnv_max_fraction * downsample_reads))`` MNV rows (an exact global random sample; all of
+    them when MNVs are rarer than the cap) and rewrites each part-file without its MNV rows (the originals are
+    removed). Returns ``(non-MNV part-files, kept MNV rows, budget left for the other classes)``, or None -- nothing
+    changes -- when no cap is set, nothing is downsampled, there is no ``X_IC`` column or there are no MNV rows.
+    The rows' sampling stratum (cell ``mnv``) is already tagged, so ``sample_weight`` reweights the kept MNVs.
+    """
+    if mnv_max_fraction is None or downsample_reads is None or not parquet_files:
+        return None
+    schema = pl.scan_parquet(parquet_files[0]).collect_schema().names()
+    if COL_X_IC not in schema:
+        return None
+    pred = is_mnv_expr(schema)
+    part_mnv = [pl.scan_parquet(f).filter(pred).select(pl.len()).collect().item() for f in parquet_files]
+    total = sum(pl.scan_parquet(f).select(pl.len()).collect().item() for f in parquet_files)
+    n_mnv = sum(part_mnv)
+    if n_mnv == 0 or total <= downsample_reads:
+        return None
+    keep = min(n_mnv, round(mnv_max_fraction * downsample_reads))
+    mnv_df = _sample_pool_from_parts(
+        parquet_files, pred, part_mnv, keep, downsample_seed, seed_offset=_MNV_POOL_SEED_OFFSET
+    )
+    rest_files = []
+    for f in parquet_files:
+        out = f + ".nomnv.parquet"
+        pl.scan_parquet(f).filter(~pred).sink_parquet(out)
+        Path(f).unlink(missing_ok=True)
+        rest_files.append(out)
+    log.info(
+        f"MNV preserve: keeping {mnv_df.height}/{n_mnv} MNV rows (cap {mnv_max_fraction} x {downsample_reads}); "
+        f"{total - n_mnv} other rows share the remaining {downsample_reads - mnv_df.height}"
+    )
+    return rest_files, mnv_df, downsample_reads - mnv_df.height
 
 
 def _merge_parquet_files_dispatch(  # noqa: PLR0912, PLR0915, C901
@@ -2147,6 +2223,7 @@ def vcf_to_parquet(  # noqa: PLR0915, C901, PLR0912, PLR0913, PLR0917
     per_class_counts_json: str | None = None,
     hmer_multi_alt_min_share: float | None = None,
     per_class_counts_regions: str | None = None,
+    mnv_max_fraction: float | None = MNV_MAX_FRACTION_DEFAULT,
 ) -> None:
     """
     Convert VCF to Parquet using region-based parallel processing.
@@ -2197,12 +2274,17 @@ def vcf_to_parquet(  # noqa: PLR0915, C901, PLR0912, PLR0913, PLR0917
         If specified, rebalance the downsampled set so hmer-indel rows make up this fraction
         of the output (see `_merge_parquet_files_lazy`). No-op if unset or if there is no
         X_IC column / no indels / the dataset fits within downsample_reads.
+    mnv_max_fraction : float | None
+        When downsampling, MNV rows (``X_IC == mnv``) keep at most this share of ``downsample_reads`` (all of them
+        when rarer); the other classes share the rest (see :func:`_mnv_preserve_split`). None pools MNVs with the
+        other rows. No-op without MNV rows.
     """
     _validate_duplex_oversample_priority(duplex_oversample_priority)
     _validate_unit_fractions(
         indel_snv_balance_fraction=indel_snv_balance_fraction,
         duplex_group_min_fraction=duplex_group_min_fraction,
         hmer_multi_alt_min_share=hmer_multi_alt_min_share,
+        mnv_max_fraction=mnv_max_fraction,
     )
     log.info(f"Input: {vcf}")
     log.info(f"Output: {out}")
@@ -2401,6 +2483,7 @@ def vcf_to_parquet(  # noqa: PLR0915, C901, PLR0912, PLR0913, PLR0917
                 per_class_counts_json,
                 hmer_multi_alt_min_share,
                 per_class_counts_regions,
+                mnv_max_fraction,
             )
 
         final_row_count = pl.scan_parquet(out).select(pl.len()).collect().item()
@@ -2877,10 +2960,21 @@ def main(argv: list[str] | None = None) -> None:
         ),
     )
     parser.add_argument(
+        "--mnv-max-fraction",
+        type=_unit_fraction,
+        default=MNV_MAX_FRACTION_DEFAULT,
+        help=(
+            "When downsampling, MNV rows (snvfind --mnv, X_IC=mnv) keep at most this fraction of "
+            "--downsample-reads (all of them when rarer); the other classes share the rest with the usual "
+            "strategy and sample_weight reweights the MNVs. No-op without MNV rows. "
+            f"Default {MNV_MAX_FRACTION_DEFAULT}."
+        ),
+    )
+    parser.add_argument(
         "--per-class-counts-json",
         default=None,
         help=(
-            "Write post-filter, PRE-downsample row counts per variant class (snv/hmer_indel/non_hmer_indel) "
+            "Write post-filter, PRE-downsample row counts per variant class (snv/hmer_indel/non_hmer_indel/mnv) "
             "to this JSON. These raw-after-filter per-class counts are the error numerator for per-class SNVQ "
             "recalibration (must precede the class-stratified training downsample)."
         ),
@@ -2944,6 +3038,7 @@ def main(argv: list[str] | None = None) -> None:
         per_class_counts_json=args.per_class_counts_json,
         hmer_multi_alt_min_share=args.hmer_multi_alt_min_share,
         per_class_counts_regions=args.per_class_counts_regions,
+        mnv_max_fraction=args.mnv_max_fraction,
     )
 
 

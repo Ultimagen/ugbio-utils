@@ -92,9 +92,10 @@ STR = "STR"  # flag: the indel is a whole-unit short tandem repeat (set <-> RU p
 X_NEXT1 = FeatureMapFields.X_NEXT1.value  # base at POS+1 == first base of the affected hmer run
 REF = FeatureMapFields.REF.value
 VARIANT_TYPE_SNV = "snv"
-VARIANT_TYPE = "variant_type"  # per-row snv | hmer_indel | non_hmer_indel (set by compute_variant_type_column)
+VARIANT_TYPE = "variant_type"  # per-row snv | hmer_indel | non_hmer_indel | mnv (compute_variant_type_column)
 VARIANT_TYPE_HMER_INDEL = "hmer_indel"
 VARIANT_TYPE_NONHMER_INDEL = "non_hmer_indel"
+VARIANT_TYPE_MNV = "mnv"  # snvfind --mnv: >=2 adjacent substitutions on one read (X_IC == "mnv", X_IL = length)
 IS_MIXED = "is_mixed"
 IS_MIXED_START = "is_mixed_start"
 IS_MIXED_END = "is_mixed_end"
@@ -330,6 +331,7 @@ def create_srsnv_report_html(
     *,
     has_hmer_indels: bool = False,
     has_non_hmer_indels: bool = False,
+    has_mnvs: bool = False,
     has_duplex_pe: bool = False,
 ):
     if len(out_basename) > 0 and not out_basename.endswith("."):
@@ -346,6 +348,8 @@ def create_srsnv_report_html(
     non_hmer_indel_by_class_plot = os.path.join(out_path, f"{out_basename}non_hmer_indel_by_class")
     non_hmer_indel_str_plot = os.path.join(out_path, f"{out_basename}non_hmer_indel_str")
     non_hmer_indel_str_context_plot = os.path.join(out_path, f"{out_basename}non_hmer_indel_str_context")
+    # MNV section (file exists only when has_mnvs).
+    logit_histogram_mnv = os.path.join(out_path, f"{out_basename}logit_histogram_mnv")
 
     [
         FQ_vs_recall_plot,  # noqa: N806
@@ -379,11 +383,13 @@ def create_srsnv_report_html(
         "logit_histogram": logit_histogram,
         "logit_histogram_hmer_indel": logit_histogram_hmer_indel,
         "logit_histogram_non_hmer_indel": logit_histogram_non_hmer_indel,
+        "logit_histogram_mnv": logit_histogram_mnv,
         "calibration_fn_with_hist": calibration_fn_with_hist,
         "split_mode": split_mode,
         "display_suffix": display_suffix,
         "has_hmer_indels": has_hmer_indels,
         "has_non_hmer_indels": has_non_hmer_indels,
+        "has_mnvs": has_mnvs,
         "has_duplex_pe": has_duplex_pe,
         "hmer_indel_by_class_plot": hmer_indel_by_class_plot,
         "hmer_indel_fq_recall_plot": hmer_indel_fq_recall_plot,
@@ -3371,12 +3377,14 @@ class SRSNVReport:
         output_filename: str = None,
         output_filename_hmer_indel: str = None,
         output_filename_non_hmer_indel: str = None,
+        output_filename_mnv: str = None,
     ):
         """Plot logit-value histograms (FP + one TP series per group), overlaid per fold if requested.
 
-        When the per-row ``variant_type`` column is present the figure is split in two: an SNV figure
-        (``output_filename``, which also carries the legacy/display ``logit_histogram`` h5 keys) and, for
-        runs that contain hmer-indel rows, a separate hmer-indel figure (``output_filename_hmer_indel``,
+        When the per-row ``variant_type`` column is present the figure is split per variant type: an SNV
+        figure (``output_filename``, which also carries the legacy/display ``logit_histogram`` h5 keys) and,
+        for runs that contain hmer-indel / non-hmer-indel / MNV rows, a separate figure per class
+        (``output_filename_hmer_indel`` / ``output_filename_non_hmer_indel`` / ``output_filename_mnv``,
         figure only). SNV-only runs (no ``variant_type`` column) behave exactly as before.
         """
         logger.info("Plotting logit histogram")
@@ -3400,6 +3408,10 @@ class SRSNVReport:
             self._render_logit_figure(
                 non_hmer_df, output_filename_non_hmer_indel, write_h5=False, plot_by_fold=plot_by_fold
             )
+
+        if output_filename_mnv is not None and self._has_mnv_rows():
+            mnv_df = plot_df_all[plot_df_all[VARIANT_TYPE] == VARIANT_TYPE_MNV]
+            self._render_logit_figure(mnv_df, output_filename_mnv, write_h5=False, plot_by_fold=plot_by_fold)
 
     @exception_handler
     def plot_hmer_indel_by_class(self, output_filename: str = None):  # noqa: PLR0915
@@ -3494,15 +3506,16 @@ class SRSNVReport:
         """ROC-AUC of MQUAL discriminating TP vs FP, split by group: SNV, hmer-indel, and ins / del.
 
         The existing ``roc_auc_table`` splits by read-group (duplex/ppmSeq); this adds the orthogonal
-        variant-type / indel-class split. Written to the QC h5 under ``hmer_indel_auc_table`` (rendered as
-        a table by the report notebook). AUC is reported both raw and phred (``-10*log10(1-AUC)``).
+        variant-type / indel-class split (plus ``mnv`` and its per-length rows ``mnv:k2`` / ``mnv:k3+``
+        when MNV rows are present). Written to the QC h5 under ``hmer_indel_auc_table`` (rendered as a
+        table by the report notebook). AUC is reported both raw and phred (``-10*log10(1-AUC)``).
         """
         from sklearn.metrics import roc_auc_score  # noqa: PLC0415  (optional [ml] dependency)
 
         if VARIANT_TYPE not in self.data_df.columns or not (
-            self._has_hmer_indel_rows() or self._has_non_hmer_indel_rows()
+            self._has_hmer_indel_rows() or self._has_non_hmer_indel_rows() or self._has_mnv_rows()
         ):
-            logger.info("calc_hmer_indel_auc_table: no indel rows; skipping")
+            logger.info("calc_hmer_indel_auc_table: no indel / MNV rows; skipping")
             return
         data = self.data_df
         y = data[LABEL].astype(int).to_numpy()
@@ -3519,6 +3532,8 @@ class SRSNVReport:
             groups["non_hmer_indel"] = is_nonhmer.to_numpy()
             groups["non_hmer_indel:ins"] = (is_nonhmer & (cls == "ins")).to_numpy()
             groups["non_hmer_indel:del"] = (is_nonhmer & (cls == "del")).to_numpy()
+        for name, mask in self._mnv_conditions(sep=":").items():
+            groups[name] = mask
         rows = []
         for name, mask in groups.items():
             m = mask & np.isfinite(q)
@@ -3544,6 +3559,27 @@ class SRSNVReport:
             (self.data_df[VARIANT_TYPE] == VARIANT_TYPE_NONHMER_INDEL).any()
         )
 
+    def _has_mnv_rows(self) -> bool:
+        """True when the report dataframe carries any MNV rows (``variant_type == mnv``)."""
+        return VARIANT_TYPE in self.data_df.columns and bool((self.data_df[VARIANT_TYPE] == VARIANT_TYPE_MNV).any())
+
+    def _mnv_conditions(self, sep: str = " ") -> dict:
+        """Ordered ``{label: mask}`` for MNV rows: ``mnv`` + per-length ``mnv{sep}k2`` / ``mnv{sep}k3+``.
+
+        Length comes from ``X_IL`` (the MNV length snvfind writes; default ``--mnv-max-len 3`` so ``k3+``
+        is usually exactly k=3). Empty when there are no MNV rows, so reports without MNVs are unchanged.
+        """
+        if not self._has_mnv_rows():
+            return {}
+        data = self.data_df
+        is_mnv = (data[VARIANT_TYPE] == VARIANT_TYPE_MNV).to_numpy()
+        conditions = {VARIANT_TYPE_MNV: is_mnv}
+        if X_IL in data.columns:
+            k = pd.to_numeric(data[X_IL], errors="coerce").to_numpy()
+            conditions[f"{VARIANT_TYPE_MNV}{sep}k2"] = is_mnv & (k == 2)  # noqa: PLR2004
+            conditions[f"{VARIANT_TYPE_MNV}{sep}k3+"] = is_mnv & (k >= 3)  # noqa: PLR2004
+        return conditions
+
     def _snvq_thresholds(self) -> list[int]:
         """SNVQ thresholds for the Recall@SNVQ rows. SNVQ90 is intentionally omitted: the recalibrated
         SNVQ ceiling is counting-LUT-limited (~84 on typical runs), so Recall@SNVQ90 would be
@@ -3559,8 +3595,9 @@ class SRSNVReport:
         ``7-9`` / ``10-12`` / ``13+`` (the 13+ bin is open — not clipped at 12; run 0, an insertion
         creating a new run, is counted in ``1-3`` like the run-length plot and the L1 recalibration cell).
         When non-hmer-indel rows are present, additionally: ``non-hmer indel`` + ``non-hmer ins`` /
-        ``non-hmer del``. Masks are plain numpy bool arrays aligned to ``self.data_df``. Returns ``None``
-        when there are no indel rows of either class.
+        ``non-hmer del``. When MNV rows are present, additionally ``mnv`` + ``mnv k2`` / ``mnv k3+``.
+        Masks are plain numpy bool arrays aligned to ``self.data_df``. Returns ``None`` when there are no
+        indel or MNV rows.
         """
         if VARIANT_TYPE not in self.data_df.columns:
             return None
@@ -3568,7 +3605,8 @@ class SRSNVReport:
         vt = data[VARIANT_TYPE]
         is_hmer = (vt == VARIANT_TYPE_HMER_INDEL).to_numpy()
         is_nonhmer = (vt == VARIANT_TYPE_NONHMER_INDEL).to_numpy()
-        if not is_hmer.any() and not is_nonhmer.any():
+        mnv_conditions = self._mnv_conditions()
+        if not is_hmer.any() and not is_nonhmer.any() and not mnv_conditions:
             return None
         cls = data[X_IC].astype(str).str.lower().to_numpy() if X_IC in data.columns else np.array([""] * len(data))
         conditions = {"snv (baseline)": (vt == VARIANT_TYPE_SNV).to_numpy()}
@@ -3593,6 +3631,7 @@ class SRSNVReport:
             conditions["non-hmer indel"] = is_nonhmer
             conditions["non-hmer ins"] = is_nonhmer & (cls == "ins")
             conditions["non-hmer del"] = is_nonhmer & (cls == "del")
+        conditions.update(mnv_conditions)
         return conditions
 
     @exception_handler
@@ -4449,10 +4488,12 @@ class SRSNVReport:
         logit_histogram_non_hmer_indel = os.path.join(
             self.params["workdir"], f"{self.params['data_name']}logit_histogram_non_hmer_indel"
         )
+        logit_histogram_mnv = os.path.join(self.params["workdir"], f"{self.params['data_name']}logit_histogram_mnv")
         self.plot_logit_histograms(
             output_filename=logit_histogram,
             output_filename_hmer_indel=logit_histogram_hmer_indel,
             output_filename_non_hmer_indel=logit_histogram_non_hmer_indel,
+            output_filename_mnv=logit_histogram_mnv,
         )
         self.plot_interpolating_function_with_histograms(output_filename=calibration_fn_with_hist)
 
