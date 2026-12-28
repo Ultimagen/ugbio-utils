@@ -231,3 +231,41 @@ def test_align_breakpoint_with_colon_in_partner_contig(reference):
 @pytest.mark.parametrize("alt", ["ACGTAC[chr1:1001[", "ACGTAC[chrUn_KI270742v1:1001[", "]HLA-A*01:01:01:1001]ACGTAC"])
 def test_convert_insertion_alt_drops_any_partner_location(alt):
     assert convert._insertion(alt)[0] == "ACGTAC"
+
+
+def test_convert_types_a_net_loss_delins_as_deletion(tmp_path, reference):
+    """A delins whose inserted bases are at least half the net change (simple type INS) is written as a DEL with the
+    deleted bases in REF and the inserted ones in ALT; a pure insertion stays an INS."""
+    inserted = "ACGT" * 8  # 32 bases replace 80: net -48
+    insertion = "CGTA" * 10
+    vcf = tmp_path / "linked.vcf"
+    vcf.write_text(
+        "\n".join(
+            [
+                *HEADER,
+                *(
+                    "\t".join(r.split())
+                    for r in (
+                        f"chr1 1000 do A A{inserted}[chr1:1081[ 100 PASS MATEID=dh;SVTYPE=BND",
+                        f"chr1 1081 dh A ]chr1:1000]{inserted}A 100 PASS MATEID=do;SVTYPE=BND",
+                        f"chr1 5000 io A A{insertion}[chr1:5001[ 100 PASS MATEID=ih;SVTYPE=BND",
+                        f"chr1 5001 ih A ]chr1:5000]{insertion}A 100 PASS MATEID=io;SVTYPE=BND",
+                    )
+                ),
+            ]
+        )
+        + "\n"
+    )
+    out = str(tmp_path / "converted.vcf")
+    convert.run(
+        convert.parse_args(["--input_vcf", str(vcf), "--output_vcf", out, "--reference", reference.filename.decode()])
+    )
+    with pysam.VariantFile(out) as converted:
+        recs = {r.id: r for r in converted}
+    assert set(recs) == {"do", "io"}
+    delins = recs["do"]
+    assert (delins.info["SVTYPE"], delins.info["SVLEN"]) == ("DEL", (-48,))
+    assert delins.ref == "A" * 81
+    assert delins.alts == ("A" + inserted,)
+    assert delins.stop == 1080
+    assert (recs["io"].info["SVTYPE"], recs["io"].info["SVLEN"]) == ("INS", (40,))

@@ -5,9 +5,13 @@ A call of ``--calls`` is added when it passes (FILTER PASS), has QUAL >= ``--min
 >= ``--min_prob`` (``--model``; the default model is fitted on svassembly --sv-direct-calls of HG002 40x paired-end
 whole-genome data against the T2T-Q100 truth; ``--model none``: QUAL only), its SVTYPE is one of
 ``--types`` and no passing call of ``--input_vcf`` (any call with ``--any_filter``) lies within ``--distance`` bp
-of it: a filtered main call at the site does not prevent the addition (the added call then stands for it). Added
-calls get the INFO flag ADDED_CALL. INFO and FORMAT fields of the added calls missing from the main header are added
-to it; the samples of the two VCFs must be the same.
+of it: a filtered main call at the site does not prevent the addition (the added call then stands for it). A call
+of at most ``--replace_max_size`` bp with a probability >= ``--replace_min_prob`` may also replace the passing main
+calls near it when every one of them is a partial call of it: of the same SVTYPE, its span within the call's span
+(``--replace_slack`` bp on each side) and its size at most ``--replace_max_size_ratio`` of the call's (e.g. one piece
+of a fragmented delins). The replaced calls get the filter ``replaced``. Added calls get the INFO flag ADDED_CALL.
+INFO and FORMAT fields of the added calls missing from the main header are added to it; the samples of the two VCFs
+must be the same.
 """
 
 from __future__ import annotations
@@ -19,6 +23,7 @@ import logging
 import math
 import sys
 from collections import defaultdict
+from dataclasses import dataclass
 from importlib import resources
 
 import pysam
@@ -27,6 +32,7 @@ from ugbio_sv.breakpoints import write_vcf
 logger = logging.getLogger("sv_add_calls")
 
 ADDED_FLAG = ("ADDED_CALL", "0", "Flag", "Call added from a second call set (no main call within the distance)")
+REPLACED_FILTER = ("replaced", "A partial call of a larger call added from a second call set (ADDED_CALL)")
 
 
 DEFAULT_MODEL = "default"
@@ -108,20 +114,61 @@ def span(rec: pysam.VariantRecord) -> tuple[int, int]:
 
 
 class Positions:
-    """The start and end positions of calls per contig, for 'any call within d bp' queries."""
+    """The start and end positions of calls per contig, for 'calls within d bp' queries."""
 
     def __init__(self, records: list[pysam.VariantRecord]):
-        self.by_contig: dict[str, list[int]] = defaultdict(list)
-        for rec in records:
+        self.by_contig: dict[str, list[tuple[int, int]]] = defaultdict(list)  # (position, record index)
+        for index, rec in enumerate(records):
             start, end = span(rec)
-            self.by_contig[rec.chrom].extend((start, end))
+            self.by_contig[rec.chrom].extend(((start, index), (end, index)))
         for v in self.by_contig.values():
             v.sort()
 
     def near(self, contig: str, start: int, end: int, distance: int) -> bool:
         v = self.by_contig.get(contig, [])
-        i = bisect.bisect_left(v, start - distance)
-        return i < len(v) and v[i] <= end + distance
+        i = bisect.bisect_left(v, (start - distance, -1))
+        return i < len(v) and v[i][0] <= end + distance
+
+    def near_indices(self, contig: str, start: int, end: int, distance: int) -> set[int]:
+        """Indices of the records with a start or end within ``distance`` bp of [start, end]."""
+        v = self.by_contig.get(contig, [])
+        out = set()
+        for i in range(bisect.bisect_left(v, (start - distance, -1)), len(v)):
+            if v[i][0] > end + distance:
+                break
+            out.add(v[i][1])
+        return out
+
+
+def _size(rec: pysam.VariantRecord) -> int:
+    svlen = _number(rec, "SVLEN", 0.0)
+    if svlen:
+        return abs(int(svlen))
+    return abs(len(rec.alts[0]) - len(rec.ref)) if rec.alts and not rec.alts[0].startswith("<") else 0
+
+
+def is_partial_call(part: pysam.VariantRecord, whole: pysam.VariantRecord, slack: int, max_size_ratio: float) -> bool:
+    """``part`` has the SVTYPE of ``whole``, lies within its span (``slack`` bp on each side) and is at most
+    ``max_size_ratio`` of its size (or of its span, when larger)."""
+    if part.chrom != whole.chrom or part.info.get("SVTYPE") != whole.info.get("SVTYPE"):
+        return False
+    part_start, part_end = span(part)
+    whole_start, whole_end = span(whole)
+    if part_start < whole_start - slack or part_end > whole_end + slack:
+        return False
+    # a delins removes more reference bases than its net size: its pieces are compared with the bases it spans
+    whole_size = max(_size(whole), whole_end - whole_start)
+    return whole_size > 0 and _size(part) <= max_size_ratio * whole_size
+
+
+@dataclass
+class ReplaceRule:
+    """When an added call replaces the passing main calls near it (all partial calls of it, see is_partial_call)."""
+
+    min_prob: float = 0.9
+    slack: int = 10
+    max_size_ratio: float = 0.7
+    max_size: int = 1000
 
 
 def select(
@@ -134,22 +181,40 @@ def select(
     any_filter: bool = False,
     selector: Selector | None = None,
     min_prob: float = 0.0,
-) -> list[pysam.VariantRecord]:
-    """The records of ``calls`` to add to ``main``."""
-    positions = Positions([r for r in main if any_filter or _passes(r)])
+    replace: ReplaceRule | None = None,
+) -> tuple[list[pysam.VariantRecord], set[int]]:
+    """The records of ``calls`` to add to ``main``, and the indices of the main records they replace (``replace``;
+    None: no replacement)."""
+    blocking = [i for i, r in enumerate(main) if any_filter or _passes(r)]
+    positions = Positions([main[i] for i in blocking])
     out = []
+    replaced: set[int] = set()
     for rec in calls:
         if not _passes(rec) or rec.qual is None or rec.qual < min_qual:
             continue
         if rec.info.get("SVTYPE") not in types:
             continue
         start, end = span(rec)
-        if positions.near(rec.chrom, start, end, distance):
+        near = [blocking[i] for i in positions.near_indices(rec.chrom, start, end, distance)]
+        if near and replace is None:
             continue
-        if selector is not None and selector.probability(rec) < min_prob:
+        probability = selector.probability(rec) if selector is not None else 1.0
+        if probability < min_prob:
             continue
+        if near:
+            # the passing main calls near it are partial calls of it: it replaces them (filtered calls never block)
+            if (
+                probability < replace.min_prob
+                or _size(rec) > replace.max_size
+                or not all(
+                    _passes(main[i]) and is_partial_call(main[i], rec, replace.slack, replace.max_size_ratio)
+                    for i in near
+                )
+            ):
+                continue
+            replaced.update(near)
         out.append(rec)
-    return out
+    return out, replaced
 
 
 def _passes(rec: pysam.VariantRecord) -> bool:
@@ -171,6 +236,8 @@ def merged_header(main: pysam.VariantHeader, calls: pysam.VariantHeader) -> pysa
             header.filters.add(key, None, None, calls.filters[key].description)
     if ADDED_FLAG[0] not in header.info:
         header.info.add(*ADDED_FLAG)
+    if REPLACED_FILTER[0] not in header.filters:
+        header.filters.add(REPLACED_FILTER[0], None, None, REPLACED_FILTER[1])
     return header
 
 
@@ -181,7 +248,7 @@ def run(args: argparse.Namespace) -> str:
         calls_header, calls = vcf.header, list(vcf)
     header = merged_header(main_header, calls_header)
     selector = None if args.model == "none" else Selector(args.model)
-    added = select(
+    added, replaced = select(
         main,
         calls,
         args.min_qual,
@@ -190,17 +257,30 @@ def run(args: argparse.Namespace) -> str:
         any_filter=args.any_filter,
         selector=selector,
         min_prob=args.min_prob,
+        replace=None
+        if args.replace_min_prob > 1
+        else ReplaceRule(args.replace_min_prob, args.replace_slack, args.replace_max_size_ratio, args.replace_max_size),
     )
     out = []
-    for rec in main:
+    for index, rec in enumerate(main):
         rec.translate(header)
+        if index in replaced:
+            rec.filter.clear()
+            rec.filter.add(REPLACED_FILTER[0])
         out.append(rec)
     for rec in added:
         rec.translate(header)
         rec.info["ADDED_CALL"] = True
         out.append(rec)
     path = write_vcf(args.output_vcf, header, out)
-    logger.info("%d of %d calls added to %d calls in %s", len(added), len(calls), len(main), path)
+    logger.info(
+        "%d of %d calls added to %d calls (%d of them replaced) in %s",
+        len(added),
+        len(calls),
+        len(main),
+        len(replaced),
+        path,
+    )
     return path
 
 
@@ -219,6 +299,25 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     p.add_argument("--distance", type=int, default=500, help="No main call within this many bp (default 500)")
     p.add_argument("--types", default="DEL,INS,DUP", help="SVTYPEs that may be added (default DEL,INS,DUP)")
     p.add_argument("--any_filter", action="store_true", help="Filtered main calls also prevent an addition nearby")
+    p.add_argument(
+        "--replace_min_prob",
+        type=float,
+        default=0.9,
+        help="Minimum selector probability of a call that replaces the partial main calls near it (default 0.9; "
+        "above 1: never)",
+    )
+    p.add_argument(
+        "--replace_slack", type=int, default=10, help="A replaced call lies within the call's span +- this (default 10)"
+    )
+    p.add_argument(
+        "--replace_max_size_ratio",
+        type=float,
+        default=0.7,
+        help="A replaced call is at most this fraction of the call's size (default 0.7)",
+    )
+    p.add_argument(
+        "--replace_max_size", type=int, default=1000, help="Maximum size of a call that replaces others (default 1000)"
+    )
     return p.parse_args(argv)
 
 

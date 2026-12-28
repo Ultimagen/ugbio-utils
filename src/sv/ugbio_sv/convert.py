@@ -6,6 +6,9 @@
 - DEL up to 329 bp get the deleted sequence as REF; longer ones become ``<DEL>``. DUP become ``<DUP:TANDEM>``.
 - INS keep the inserted sequence, without the partner location, or become ``<INS>`` with
   LEFT_SVINSSEQ/RIGHT_SVINSSEQ when the two sides were joined by the linker with ``NNNNNNNNNN``.
+- A deletion-insertion (delins) that removes more bases than it inserts, which the simple event type calls INS
+  (inserted bases >= half the event length), becomes a DEL: REF the anchor and deleted bases, ALT the anchor and the
+  inserted bases (``<DEL>`` above MAX_SHORT_DEL deleted bases).
 - GT is set from AF (< 0.1: 0/0, < 0.8: 0/1, else 1/1). Single breakends are removed.
 """
 
@@ -78,6 +81,36 @@ class _Call:
     rec: pysam.VariantRecord
     svtype: str | None  # simple event type; None for records that are not breakpoints (removed)
     svlen: int | None
+    deleted: int | None = None  # bases between a left breakend and its partner (delins), else None
+
+
+def _deleted_bases(breakends: list) -> dict[int, int]:
+    """For the left breakend of each deletion-oriented breakpoint (forward strand, partner on the reverse strand
+    downstream on the same contig): the number of reference bases between the two breakends."""
+    by_name = {b.name: b for b in breakends}
+    out = {}
+    for b in breakends:
+        p = by_name.get(b.partner) if b.partner else None
+        if p is not None and p.chrom == b.chrom and b.strand == "+" and p.strand == "-" and p.pos > b.pos:
+            out[b.rec] = p.pos - b.pos - 1
+    return out
+
+
+def _delins_alleles(
+    rec: pysam.VariantRecord, svlen: int | None, reference: pysam.FastaFile, deleted: int | None
+) -> tuple[str, int, int, None, None] | None:
+    """The DEL fields of a delins with a net loss (simple type INS), its alleles set; None for other records."""
+    if svlen is None or svlen >= 0 or not deleted:
+        return None
+    inserted = _BRACKET_LOCATION.sub("", rec.alts[0])[len(rec.ref) :]
+    if INS_JOIN in inserted or "." in inserted:
+        return None
+    if deleted > MAX_SHORT_DEL:
+        rec.alts = ("<DEL>",)
+        return "DEL", -deleted, rec.pos + deleted, None, None
+    ref = reference.fetch(rec.chrom, rec.pos - 1, rec.pos + deleted).upper()
+    rec.alleles = (ref, ref[0] + inserted.upper())
+    return "DEL", len(inserted) - deleted, rec.pos + deleted, None, None
 
 
 def _simple_alleles(
@@ -109,7 +142,8 @@ def convert(records: list[pysam.VariantRecord], reference: pysam.FastaFile) -> l
     breakends = breakpoint_breakends(records)
     svtype = dict(zip((b.rec for b in breakends), simple_event_type(breakends), strict=True))
     svlen = {b.rec: b.sv_len for b in breakends}
-    calls = [_Call(rec, svtype.get(i), svlen.get(i)) for i, rec in enumerate(records)]
+    deleted = _deleted_bases(breakends)
+    calls = [_Call(rec, svtype.get(i), svlen.get(i), deleted.get(i)) for i, rec in enumerate(records)]
     calls = [c for c in calls if c.svlen is None or abs(c.svlen) >= MIN_EVENT_SIZE]
     right_breakends = _select_left_breakends([c.rec for c in calls], [c.svtype for c in calls])
 
@@ -118,7 +152,9 @@ def convert(records: list[pysam.VariantRecord], reference: pysam.FastaFile) -> l
         if i in right_breakends or call.svtype is None:
             continue
         rec = call.rec
-        fields = _simple_alleles(rec, call.svtype, call.svlen, reference)
+        fields = _delins_alleles(rec, call.svlen, reference, call.deleted) if call.svtype == "INS" else None
+        if fields is None:
+            fields = _simple_alleles(rec, call.svtype, call.svlen, reference)
         if "GT" in rec.format or "AF" in rec.format:
             for sample in rec.samples.values():
                 sample["GT"] = _genotype(sample.get("AF"))

@@ -62,3 +62,40 @@ def test_default_selector_model_scores_calls(tmp_path):
     selector = add_calls.Selector(add_calls.DEFAULT_MODEL)
     assert len(add_calls.features(rec)) == len(selector.features)
     assert 0 < selector.probability(rec) < 1
+
+
+def test_replaces_partial_main_calls_of_a_larger_call(tmp_path):
+    main = _write(
+        tmp_path / "main.vcf",
+        # one piece of a fragmented delins, inside the call c1: replaced
+        "chr1 10000 m1 A <DEL> 900 PASS SVTYPE=DEL;END=10036;SVLEN=-36 GT 0/1",
+        # nearly the size of c2: not a partial call, so c2 is not added
+        "chr1 30000 m2 A <DEL> 900 PASS SVTYPE=DEL;END=30050;SVLEN=-50 GT 0/1",
+        # inside c3, but c3 is above --replace_max_size; inside c4, but of another type: kept, and c3/c4 not added
+        "chr1 50000 m3 A <DEL> 900 PASS SVTYPE=DEL;END=50040;SVLEN=-40 GT 0/1",
+        "chr1 70100 m4 A <DEL> 900 PASS SVTYPE=DEL;END=70140;SVLEN=-40 GT 0/1",
+    )
+    calls = _write(
+        tmp_path / "calls.vcf",
+        "chr1 9990 c1 A <DEL> 3000 PASS SVTYPE=DEL;END=10071;SVLEN=-52 GT 0/1",
+        "chr1 29995 c2 A <DEL> 3000 PASS SVTYPE=DEL;END=30060;SVLEN=-52 GT 0/1",
+        "chr1 49000 c3 A <DEL> 3000 PASS SVTYPE=DEL;END=54000;SVLEN=-5000 GT 0/1",
+        "chr1 70000 c4 A <DUP:TANDEM> 3000 PASS SVTYPE=DUP;END=70300;SVLEN=300 GT 0/1",
+    )
+
+    def result(*extra):
+        out = str(tmp_path / "out.vcf.gz")
+        args = ["--input_vcf", main, "--calls", calls, "--output_vcf", out, "--model", "none", "--min_qual", "1500"]
+        add_calls.run(add_calls.parse_args([*args, *extra]))
+        with pysam.VariantFile(out) as vcf:
+            return [(r.id, list(r.filter.keys()), "ADDED_CALL" in r.info) for r in vcf]
+
+    assert result() == [
+        ("c1", ["PASS"], True),
+        ("m1", ["replaced"], False),
+        ("m2", ["PASS"], False),
+        ("m3", ["PASS"], False),
+        ("m4", ["PASS"], False),
+    ]
+    # above 1: no call replaces another
+    assert result("--replace_min_prob", "2") == [(m, ["PASS"], False) for m in ("m1", "m2", "m3", "m4")]
