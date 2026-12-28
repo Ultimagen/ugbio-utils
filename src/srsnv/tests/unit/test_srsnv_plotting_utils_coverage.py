@@ -792,19 +792,21 @@ def _assert_absolute_recall(rep, absolute, relative, group_masks):
     """Absolute recall cells vs. the raw TP counts and vs. the conditional (relative) summary table.
 
     of all TPs: base_recall * TP_grp(SNVQ>=q) / TP_all == relative recall * group Pre-filter Recall
+    (TPs counted with ``sample_weight`` when the column is present)
     """
     d = rep.data_df
     labels = d["label"].to_numpy(dtype=bool)
     snvq_arr = d["SNVQ"].to_numpy()
-    n_tp = labels.sum()
+    w = d["sample_weight"].to_numpy(dtype=float) if "sample_weight" in d else np.ones(len(d))
+    n_tp = w[labels].sum()
     for snvq in rep._snvq_thresholds():
         metric = f"Recall at SNVQ={snvq}"
         of_all = f"{metric}, of all TPs"
-        expected_all = rep.base_recall * (labels & (snvq_arr >= snvq)).sum() / n_tp
+        expected_all = rep.base_recall * w[labels & (snvq_arr >= snvq)].sum() / n_tp
         assert absolute[(of_all, "All reads")] == pytest.approx(expected_all, rel=1e-3)
         for grp, grp_mask in group_masks.items():
             mask = np.asarray(grp_mask, dtype=bool)
-            n_hit = (mask & labels & (snvq_arr >= snvq)).sum()
+            n_hit = w[mask & labels & (snvq_arr >= snvq)].sum()
             assert absolute[(of_all, grp)] == pytest.approx(rep.base_recall * n_hit / n_tp, rel=1e-3)
             # consistency with the conditional table shown below it in the report
             assert absolute[(of_all, grp)] == pytest.approx(
@@ -868,6 +870,72 @@ def test_absolute_recall_group_without_tps_is_zero(tmp_path):
     info = rep._absolute_recall_info([("All reads", None), ("FP only", no_tp)])
     assert info[("Recall at SNVQ=60, of all TPs", "FP only")] == 0
     assert {metric for metric, _ in info} == {f"Recall at SNVQ={q}, of all TPs" for q in (50, 60, 70)}
+
+
+def _pe_duplex_report_with_weights(tmp_path, simplex_weight, duplex_weight=1.0, name="w"):
+    fm = _add_pe_duplex(_base_df(1500))
+    out = tmp_path / name
+    out.mkdir()
+    rep = _report(fm, out)
+    groups = rep.data_df["pe_duplex_group"].astype(str)
+    rep.data_df["sample_weight"] = np.where(groups.str.startswith("simplex"), simplex_weight, duplex_weight)
+    rep.plot_fq_recall(only_calculate=True)
+    rep.calc_run_info_table()
+    return rep
+
+
+def test_recall_tables_weighted_by_sample_weight(tmp_path):
+    """sample_weight (training-set downsampling weight) restores the natural read mix in both recall tables."""
+    rep_w = _pe_duplex_report_with_weights(tmp_path, simplex_weight=10.0, name="weighted")
+    absolute = pd.read_hdf(rep_w.output_h5_filename, "run_quality_summary_table_absolute_pe_duplex")
+    relative = pd.read_hdf(rep_w.output_h5_filename, "run_quality_summary_table_pe_duplex")
+    group_masks = dict(rep_w._group_masks())
+    _assert_absolute_recall(rep_w, absolute, relative, group_masks)  # weighted expectations
+    for q in rep_w._snvq_thresholds():
+        metric = f"Recall at SNVQ={q}, of all TPs"
+        assert sum(absolute[(metric, g)] for g in group_masks) == pytest.approx(
+            absolute[(metric, "All reads")], rel=2e-3
+        )
+    # per-group pre-filter recall = base_recall * weighted TP share of the group
+    d = rep_w.data_df
+    tp = d["label"].to_numpy(dtype=bool)
+    w = d["sample_weight"].to_numpy(dtype=float)
+    for g, m in group_masks.items():
+        expected = rep_w.base_recall * w[tp & np.asarray(m, dtype=bool)].sum() / w[tp].sum()
+        assert relative[("Pre-filter Recall", g)] == pytest.approx(expected, rel=1e-3)
+    # unweighted (uniform weight) gives a smaller simplex share than up-weighting simplex 10x
+    rep_u = _pe_duplex_report_with_weights(tmp_path, simplex_weight=3.0, duplex_weight=3.0, name="uniform")
+    relative_u = pd.read_hdf(rep_u.output_h5_filename, "run_quality_summary_table_pe_duplex")
+    for g in ("simplex SE", "simplex PE"):
+        assert relative[("Pre-filter Recall", g)] > relative_u[("Pre-filter Recall", g)]
+
+
+def test_recall_uniform_sample_weight_matches_unweighted(tmp_path):
+    rep_u = _pe_duplex_report_with_weights(tmp_path, simplex_weight=1.603, duplex_weight=1.603, name="uniform")
+    fm = _add_pe_duplex(_base_df(1500))
+    out = tmp_path / "none"
+    out.mkdir()
+    rep_n = _report(fm, out)
+    assert "sample_weight" not in rep_n.data_df
+    rep_n.plot_fq_recall(only_calculate=True)
+    rep_n.calc_run_info_table()
+    for key in ("run_quality_summary_table_pe_duplex", "run_quality_summary_table_absolute_pe_duplex"):
+        a = pd.read_hdf(rep_u.output_h5_filename, key)
+        b = pd.read_hdf(rep_n.output_h5_filename, key)
+        recall_rows = [i for i in a.index if "Recall" in i[0]]
+        pd.testing.assert_series_equal(a.loc[recall_rows].astype(float), b.loc[recall_rows].astype(float))
+
+
+def test_recall_weights_invalid_count_as_one(tmp_path):
+    rep = _report(_add_pe_duplex(_base_df(400)), tmp_path)
+    rep.data_df["sample_weight"] = 2.0
+    rep.data_df.loc[rep.data_df.index[:5], "sample_weight"] = [np.nan, -1.0, 0.0, np.inf, 2.0]
+    w = rep._recall_weights()
+    assert w[:5].tolist() == [1.0, 1.0, 1.0, 1.0, 2.0]
+    assert (w[5:] == 2.0).all()
+    assert rep._recall_weights() is w  # cached per data_df
+    rep.data_df = rep.data_df.drop(columns="sample_weight")
+    assert rep._recall_weights() is None
 
 
 def test_quality_per_ppmseq_tags_mixed_crosstab(tmp_path):
