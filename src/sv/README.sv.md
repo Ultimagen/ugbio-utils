@@ -80,7 +80,8 @@ Compared with the R scripts, `sv_link` writes each FILTER once and never next to
 writes as `imprecise;PASS`, one side passing, is PASS), gives each linked insertion the summed QUAL of its own two
 sides, names the contig in the joined ALT of two linked single breakends on chrX/chrY, can number the equivalent
 links (`eqv<n>`) in another order and declares only the FILTERs it writes; `sv_convert` writes the same records and
-values. The VCFs are written with
+values, except that a deletion-insertion with a net loss, which R writes as an INS with a negative SVLEN, is a DEL
+with the deleted bases in REF and the inserted bases in ALT. The VCFs are written with
 pysam: empty `LOCAL_LINKED_BY` / `REMOTE_LINKED_BY` are left out, an INS END equal to POS is not written, floats have
 6 significant digits, and the input header lines are kept.
 
