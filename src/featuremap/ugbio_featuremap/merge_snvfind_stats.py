@@ -14,7 +14,6 @@ from ugbio_featuremap.filter_dataframe import KEY_FILTERS, TYPE_FUNNEL, TYPE_PAS
 
 KEY_COMBINATIONS = "combinations"
 KEY_COMBINATIONS_TOTAL = "combinations_total"
-KEY_COMBINATIONS_N_FILTERS = "combinations_n_filters"  # snvfind --sparse-stats: zero patterns omitted
 
 
 class _SectionAccumulator:
@@ -32,7 +31,6 @@ class _SectionAccumulator:
         self.filters: dict[str, dict[str, Any]] = {}
         self.combinations: dict[str, int] = {}
         self.combinations_total = 0
-        self.sparse_n_filters: int | None = None
 
     def add(self, section: dict[str, Any]) -> None:
         section_filters = section[KEY_FILTERS]
@@ -56,11 +54,6 @@ class _SectionAccumulator:
             if TYPE_PASS in shard_filter:
                 merged[TYPE_PASS] = merged.get(TYPE_PASS, 0) + shard_filter[TYPE_PASS]
 
-        n_filters = section.get(KEY_COMBINATIONS_N_FILTERS)
-        if n_filters is not None:
-            if self.sparse_n_filters not in (None, n_filters):
-                raise ValueError(f"Combination width mismatch across shards: {self.sparse_n_filters} vs {n_filters}")
-            self.sparse_n_filters = n_filters
         for pattern, count in section.get(KEY_COMBINATIONS, {}).items():
             self.combinations[pattern] = self.combinations.get(pattern, 0) + count
         self.combinations_total += section.get(KEY_COMBINATIONS_TOTAL, 0)
@@ -68,15 +61,6 @@ class _SectionAccumulator:
     def result(self) -> dict[str, Any]:
         if self.filter_names is None:
             raise ValueError("No sections to merge")
-        if self.sparse_n_filters is not None:
-            # densify: all 2^n patterns in snvfind's dense order (pattern i = n-bit binary of i, MSB first)
-            n = self.sparse_n_filters
-            dense = {format(i, f"0{n}b"): 0 for i in range(1 << n)}
-            for pattern, count in self.combinations.items():
-                if pattern not in dense:
-                    raise ValueError(f"Combination pattern {pattern!r} is not {n} filter bits")
-                dense[pattern] += count
-            self.combinations = dense
         return {
             KEY_FILTERS: self.filters,
             KEY_COMBINATIONS: self.combinations,
