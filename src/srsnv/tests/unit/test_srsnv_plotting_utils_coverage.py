@@ -791,8 +791,7 @@ def test_run_info_and_quality_tables_mixed_mode(tmp_path):
 def _assert_absolute_recall(rep, absolute, relative, group_masks):
     """Absolute recall cells vs. the raw TP counts and vs. the conditional (relative) summary table.
 
-    within read type: base_recall * TP_grp(SNVQ>=q) / TP_grp == base_recall * relative recall
-    of all TPs:       base_recall * TP_grp(SNVQ>=q) / TP_all == relative recall * group Pre-filter Recall
+    of all TPs: base_recall * TP_grp(SNVQ>=q) / TP_all == relative recall * group Pre-filter Recall
     """
     d = rep.data_df
     labels = d["label"].to_numpy(dtype=bool)
@@ -802,15 +801,12 @@ def _assert_absolute_recall(rep, absolute, relative, group_masks):
         metric = f"Recall at SNVQ={snvq}"
         of_all = f"{metric}, of all TPs"
         expected_all = rep.base_recall * (labels & (snvq_arr >= snvq)).sum() / n_tp
-        assert absolute[(metric, "All reads")] == pytest.approx(expected_all, rel=1e-3)
         assert absolute[(of_all, "All reads")] == pytest.approx(expected_all, rel=1e-3)
         for grp, grp_mask in group_masks.items():
             mask = np.asarray(grp_mask, dtype=bool)
             n_hit = (mask & labels & (snvq_arr >= snvq)).sum()
-            assert absolute[(metric, grp)] == pytest.approx(rep.base_recall * n_hit / (mask & labels).sum(), rel=1e-3)
             assert absolute[(of_all, grp)] == pytest.approx(rep.base_recall * n_hit / n_tp, rel=1e-3)
             # consistency with the conditional table shown below it in the report
-            assert absolute[(metric, grp)] == pytest.approx(rep.base_recall * relative[(metric, grp)], rel=2e-3)
             assert absolute[(of_all, grp)] == pytest.approx(
                 relative[(metric, grp)] * relative[("Pre-filter Recall", grp)], rel=2e-3
             )
@@ -838,12 +834,10 @@ def test_absolute_recall_table_mixed_mode(tmp_path):
         {"Mixed, start": d["is_mixed_start"], "Mixed, both ends": d["is_mixed"]},
     )
     # metric-major order: unstack(sort=False) in the notebook needs each metric's categories together
+    # only the share-of-all-TPs metric (no within-read-type metric: it would need a per-group pre-filter rate)
     metrics = list(dict.fromkeys(display.index.get_level_values(0)))
-    assert metrics == [
-        *[f"Recall at SNVQ={q}" for q in (50, 60, 70)],
-        *[f"Recall at SNVQ={q}, of all TPs" for q in (50, 60, 70)],
-    ]
-    assert display.unstack(sort=False).T.shape == (2, 6)  # noqa: PD010
+    assert metrics == [f"Recall at SNVQ={q}, of all TPs" for q in (50, 60, 70)]
+    assert display.unstack(sort=False).T.shape == (2, 3)  # noqa: PD010
 
 
 @pytest.mark.parametrize(
@@ -867,13 +861,13 @@ def test_absolute_recall_table_by_group(tmp_path, add_fn, suffix):
         assert total == pytest.approx(absolute[(metric, "All reads")], rel=2e-3)
 
 
-def test_absolute_recall_group_without_tps_is_nan(tmp_path):
+def test_absolute_recall_group_without_tps_is_zero(tmp_path):
     rep = _report(_add_mixed(_base_df(600)), tmp_path, mode="mixed")
     rep.plot_fq_recall(only_calculate=True)
     no_tp = (~rep.data_df["label"]).to_numpy()
     info = rep._absolute_recall_info([("All reads", None), ("FP only", no_tp)])
-    assert np.isnan(info[("Recall at SNVQ=60", "FP only")])
     assert info[("Recall at SNVQ=60, of all TPs", "FP only")] == 0
+    assert {metric for metric, _ in info} == {f"Recall at SNVQ={q}, of all TPs" for q in (50, 60, 70)}
 
 
 def test_quality_per_ppmseq_tags_mixed_crosstab(tmp_path):
