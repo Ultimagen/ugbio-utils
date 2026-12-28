@@ -78,6 +78,9 @@ NONHMER_INDEL_MAX_LEN = 20  # |X_IL| plot cap; matches snvfind --nonhmer-indel-m
 ML_LOGIT_TEST = "ML_logit_test"
 LABEL = "label"
 QUAL = FeatureMapFields.SNVQ.value
+# Data-prep importance weight (n_pre / n_post per sampling stratum, featuremap_to_dataframe._attach_sample_weight).
+# Undoes the training-set downsampling (e.g. duplex_pe duplex oversampling) in the recall metrics.
+SAMPLE_WEIGHT = "sample_weight"
 X_HMER_REF = FeatureMapFields.X_HMER_REF.value
 X_IC = "X_IC"  # snvfind indel class: "ins" | "del" (present on homopolymer-indel rows)
 X_IL = "X_IL"  # snvfind indel length (|X_IL|)
@@ -1779,34 +1782,49 @@ class SRSNVReport:
         snvq_col: str = QUAL,
         # ml_qual_col: str = ML_QUAL_1_TEST
     ):
-        """Get the recall rate at a given SNVQ value, by interpolating the recall vs SNVQ curve.
+        """Get the recall rate at a given SNVQ value: ``base_recall * TP(condition & SNVQ>=snvq) / TP_all``.
+
+        TP rows are counted with the data-prep ``sample_weight`` when present (see :meth:`_recall_weights`),
+        so a training-set downsampling that favours some reads (e.g. duplex over simplex) does not bias the
+        recall towards them; without the column every TP row counts once.
+
         Arguments:
             snvq: float: SNVQ value at which to calculate the recall
             condition: np.ndarray: condition to filter the data frame. Default is no condition
             label_col: str: column name with the labels
             snvq_col: str: column name with the SNVQ values
         """
-        # base_snv_rate = self.df_mrd_simulation.loc["no_filter", RESIDUAL_SNV_RATE]
-        # base_recall = self.df_mrd_simulation.loc["no_filter", TP_READ_RETENTION_RATIO]
         data_df = self.data_df
-        # snvqs, recalls = self._get_snvq_and_recall(
-        #     data_df[label_col],
-        #     data_df[ml_qual_col],
-        #     base_snvq=self.base_error_rate,
-        #     base_recall=self.base_recall,
-        #     condition=condition,
-        # )
-        # recall_at_snvq = np.interp(snvq, snvqs, recalls)
-        if condition is None:
-            condition = np.ones_like(data_df[label_col], dtype=bool)
-        # data_df = data_df.loc[condition,:]
-        # data_df = data_df.loc[data_df[label_col] == 1, :]
-        recall_at_snvq = (
-            self.base_recall
-            * ((data_df[snvq_col] >= snvq) & (data_df[label_col] == 1) & condition).sum()
-            / data_df[label_col].sum()
-        )
-        return recall_at_snvq
+        is_tp = (data_df[label_col] == 1).to_numpy()
+        hit = is_tp & (data_df[snvq_col] >= snvq).to_numpy()
+        if condition is not None:
+            hit &= np.asarray(condition, dtype=bool)
+        weights = self._recall_weights()
+        if weights is None:
+            return self.base_recall * hit.sum() / is_tp.sum()
+        return self.base_recall * weights[hit].sum() / weights[is_tp].sum()
+
+    def _recall_weights(self):
+        """Per-row ``sample_weight`` (float array) used to count TPs in the recall metrics, or ``None``.
+
+        ``sample_weight`` = n_pre / n_post of the row's sampling stratum (variant class / hmer bin / duplex
+        group), written by the training-set downsampling. Weighting restores the pre-downsample read mix,
+        which the filtering funnel (``base_recall``) is measured on. Missing or non-finite weights count as 1.
+        Returns ``None`` (unweighted) when the column is absent. Cached per ``data_df`` object.
+        """
+        key = (len(self.data_df), SAMPLE_WEIGHT in self.data_df.columns)
+        cached = getattr(self, "_recall_weights_cache", None)
+        if cached is not None and cached[0] is self.data_df and cached[1] == key:
+            return cached[2]
+        weights = None
+        if SAMPLE_WEIGHT in self.data_df.columns:
+            weights = pd.to_numeric(self.data_df[SAMPLE_WEIGHT], errors="coerce").to_numpy(dtype=float)
+            bad = ~np.isfinite(weights) | (weights <= 0)
+            if bad.any():
+                logger.warning(f"{bad.sum()} rows have a missing/invalid {SAMPLE_WEIGHT}; counting them with weight 1")
+                weights = np.where(bad, 1.0, weights)
+        self._recall_weights_cache = (self.data_df, key, weights)
+        return weights
 
     def _calculate_tpr_fpr_for_thresholds(self, mqual_thresholds, recall0):
         """Calculate TPR and FPR for given MQUAL thresholds.
@@ -2053,6 +2071,7 @@ class SRSNVReport:
         ``Recall at SNVQ=q, of all TPs`` = ``base_recall * TP_grp(SNVQ>=q) / TP_all``, i.e. the conditional
         recall times the group's ``Pre-filter Recall``. Groups add up to "All reads" when they partition
         the reads. No per-group pre-filter rate is assumed (the filtering funnel has no per-group counts).
+        TPs are counted with ``sample_weight`` when present (see :meth:`_get_recall_at_snvq`).
 
         Args:
             groups: ordered ``[(label, mask), ...]``; ``mask=None`` means all reads.
