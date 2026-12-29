@@ -164,10 +164,10 @@ def collapse_cnv_calls(
             pick_best=True,  # keep the highest QUAL
             erase_removed=False,
         )
-        groups: dict[float, list[dict]] = defaultdict(list)
+        groups: dict[str, list[dict]] = defaultdict(list)  # by string: "1.1" and "1.10" are different matches
         with pysam.VariantFile(removed_vcf) as removed:
             for rec in removed:
-                groups[float(rec.info["MatchId"][0])].append(_member(rec))
+                groups[rec.info["MatchId"][0]].append(_member(rec))
         n_merged = sum(len(g) for g in groups.values())
         unsorted = os.path.join(tmp, "collapsed.unsorted.vcf.gz")
         with pysam.VariantFile(kept_vcf) as vin:
@@ -178,7 +178,7 @@ def collapse_cnv_calls(
             for rec in vin:
                 rec.translate(header)
                 cid = rec.info.get("CollapseId")
-                if cid is not None and (members := groups.get(float(cid))):
+                if cid is not None and (members := groups.get(cid)):
                     _apply_group(rec, [_member(rec), *members], breakpoint_window)
                 for tag in COLLAPSE_TAGS:
                     if tag in rec.info:
