@@ -2,8 +2,10 @@
 
 import pysam
 import pytest
-from ugbio_sv.annotate import build_header, check_contig_order, chunk_regions
+from ugbio_sv.annotate import build_header, check_contig_order, split_calls
+from ugbio_sv.calls import Call
 from ugbio_sv.evidence import ReadContext
+from ugbio_sv.geometry import BWD, FWD, Breakend, Breakpoint
 
 
 def test_contig_order_must_match_the_reference():
@@ -14,20 +16,43 @@ def test_contig_order_must_match_the_reference():
         check_contig_order("x.bam", ("chr1", "chr2", "chr3"), ["chr1", "chr2"])
 
 
-def test_chunk_regions_partition_every_contig():
-    lengths = [1000, 500, 800]
-    keys = [(0, 10), (0, 20), (0, 900), (2, 5), (2, 700), (2, 700)]
-    chunks = chunk_regions(keys, lengths, 3)
-    assert len(chunks) == 3
-    covered = {tid: [] for tid in range(3)}
-    for intervals in chunks:
-        for tid, start, end in intervals:
-            covered[tid].extend(range(start, end + 1))
-    for tid, length in enumerate(lengths):
-        assert sorted(covered[tid]) == list(range(1, length + 1))  # no gaps, no overlaps
-    owners = [sum(1 for k in keys if any(t == k[0] and s <= k[1] <= e for t, s, e in c)) for c in chunks]
-    assert sum(owners) == len(keys) and all(owners)
-    assert chunk_regions([], lengths, 4) == [[(0, 1, 1000), (1, 1, 500), (2, 1, 800)]]
+def _breakpoint(event, low, high):
+    """The two calls of a breakpoint between (tid, position) ``low`` and ``high``."""
+    a, b = Breakend.at(low[0], FWD, low[1]), Breakend.at(high[0], BWD, high[1])
+    return [
+        Call(id=f"{event}o", mate_id=f"{event}h", event=event, score=1.0, bs=Breakpoint(a, b)),
+        Call(id=f"{event}h", mate_id=f"{event}o", event=event, score=1.0, bs=Breakpoint(b, a)),
+    ]
+
+
+def test_split_calls_owns_each_event_once_and_adds_the_competitors():
+    """Every call is owned by one chunk, with its mate. The calls near an owned one come along not owned, with their
+    mates; the input calls are not changed. The windows cover the owned calls only."""
+    pad = 100
+    calls = [
+        *_breakpoint("a", (0, 1000), (0, 5000)),
+        *_breakpoint("b", (0, 1150), (1, 9000)),  # within 2 * pad of a
+        *_breakpoint("c", (0, 20000), (1, 3000)),
+        *_breakpoint("d", (1, 3150), (1, 7000)),  # near the high side of c
+    ]
+    chunks = split_calls(calls, 4, pad)
+    owned = [{c.id for c in chunk if c.owned} for chunk, _ in chunks]
+    others = [{c.id for c in chunk if not c.owned} for chunk, _ in chunks]
+    assert owned == [{"ao", "ah"}, {"bo", "bh"}, {"co", "ch"}, {"do", "dh"}]
+    assert others == [{"bo", "bh"}, {"ao", "ah"}, {"do", "dh"}, {"co", "ch"}]
+    assert all(c.owned for c in calls)
+    # the windows are those of the whole genome: a and b share one, c (high side) and d too
+    assert [w.items() for _, w in chunks] == [
+        [(0, [(900, 1250), (4900, 5100)])],
+        [(0, [(900, 1250)]), (1, [(8900, 9100)])],
+        [(0, [(19900, 20100)]), (1, [(2900, 3250)])],
+        [(1, [(2900, 3250), (6900, 7100)])],
+    ]
+
+
+def test_split_calls_without_calls_gives_one_empty_chunk():
+    [(calls, windows)] = split_calls([], 4, 100)
+    assert calls == [] and windows.items() == []
 
 
 def test_hard_clipped_contig_is_an_error():

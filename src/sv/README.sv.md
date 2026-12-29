@@ -57,8 +57,10 @@ sv_annotate \
 
 - `--input` is repeatable. Each input goes to the candidate VCF sample column named by its read group sample (SM); inputs of one sample share the column.
 - The BAM/CRAM files must be aligned to `--reference` (same contigs in the same order).
-- `--processes N` splits the genome into chunks and annotates them in parallel. A chunk owns the events whose lowest
-  breakend starts inside it, so the output is identical to a single-process run.
+- `--processes N` splits the genome into chunks and annotates them in parallel. Both sides of a breakpoint are in
+  the same chunk, so the output is identical to a single-process run. There are 4 chunks per process, or
+  more when a chunk would have over about 5000 calls, which limits the memory of each process. An input with fewer
+  calls than that number of chunks gets at most one chunk per event.
 - A `.vcf.gz` output is bgzip-compressed and gets a `.tbi` index.
 
 `sv_check_read_quality` computes PCT_CHIMERAS as Picard `CollectAlignmentSummaryMetrics` (duplicates are not counted).

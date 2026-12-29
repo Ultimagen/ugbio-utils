@@ -252,16 +252,41 @@ def _records(path):
         return [line.decode().rstrip("\n") for line in fh if not line.startswith(b"#")]
 
 
-def test_processes_give_the_single_process_records(tmp_path):
-    """Several events in several chunks: the merged records equal a single-process run, in the same order."""
-    s = make_synthetic(tmp_path, n_events=5)
-    one, three = tmp_path / "one.vcf", tmp_path / "three.vcf"
+@pytest.mark.parametrize("max_calls_per_chunk", [5000, 2])
+def test_processes_give_the_single_process_records(tmp_path, monkeypatch, max_calls_per_chunk):
+    """Several events in several chunks: the merged records equal a single-process run, in the same order. The number
+    of chunks follows the number of calls."""
+    monkeypatch.setattr(annotate, "CHUNKS_PER_PROCESS", 1)
+    monkeypatch.setattr(annotate, "MAX_CALLS_PER_CHUNK", max_calls_per_chunk)
+    s = make_synthetic(tmp_path, n_events=5, paired=True)
+    one, two = tmp_path / "one.vcf", tmp_path / "two.vcf"
     annotate.main(_argv(s, "--input", str(s["reads"]), "--output_vcf", str(one)))
-    annotate.main(_argv(s, "--input", str(s["reads"]), "--processes", "3", "--output_vcf", str(three)))
+    annotate.main(_argv(s, "--input", str(s["reads"]), "--processes", "2", "--output_vcf", str(two)))
     records = _records(one)
     assert len(records) == 10
     assert [r.split("\t")[2] for r in records] == [f"ev{k}{side}" for k in range(5) for side in "oh"]
-    assert _records(three) == records
+    assert _records(two) == records
+
+
+def test_no_calls_gives_a_header_only_vcf(synthetic):
+    s = synthetic
+    s["vcf"].write_text("".join(x for x in s["vcf"].open() if x.startswith("#")))
+    assert _annotate(s, "--processes", "2") == {}
+
+
+def test_each_window_is_read_once(tmp_path, monkeypatch):
+    """The coverage of each window with calls is read once, although only the last window stays in memory."""
+    windows = []
+    read_window = annotate.SampleCoverage._window
+
+    def spy(self, tid, first, last, fetch_start):
+        windows.append((tid, first, last))
+        return read_window(self, tid, first, last, fetch_start)
+
+    monkeypatch.setattr(annotate.SampleCoverage, "_window", spy)
+    _annotate(make_synthetic(tmp_path, n_events=5))
+    assert len(windows) == 5  # both sides of a 200 bp deletion share a window
+    assert windows == sorted(set(windows))
 
 
 @pytest.mark.parametrize("processes", ["1", "3"])

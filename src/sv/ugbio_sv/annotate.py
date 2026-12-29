@@ -17,20 +17,25 @@ For every candidate breakpoint/breakend (GRIDSS IdentifyVariants VCF) this:
 The output keeps the subset of the GRIDSS VCF schema that the downstream linking (sv_link), GRIPSS and
 format conversion steps read. There is no direct read support, so the GRIDSS read fields (SR, IC, RP, BSC) are not
 written; GRIPSS reads a missing field as 0.
-With ``--processes``, each genome chunk owns the events whose lowest breakend starts inside it, so both sides of a
-breakpoint are always annotated together.
+With ``--processes``, the events are split into genome chunks by their lowest breakend; both sides of a breakpoint are
+always annotated together. The main process reads the candidate VCF once and sends each chunk its calls; a chunk has
+about MAX_CALLS_PER_CHUNK of them at most, which limits the memory of a worker process.
 """
 
 from __future__ import annotations
 
 import argparse
 import bisect
+import dataclasses
 import functools
+import itertools
 import logging
+import math
 import os
 import sys
 import tempfile
 from collections import defaultdict
+from collections.abc import Iterable
 from concurrent.futures import ProcessPoolExecutor
 from multiprocessing import get_context
 
@@ -49,7 +54,8 @@ from ugbio_sv.geometry import (
     aligned_blocks,
 )
 
-CHUNKS_PER_PROCESS = 4
+CHUNKS_PER_PROCESS = 4  # more with over MAX_CALLS_PER_CHUNK calls per chunk, fewer with very few calls
+MAX_CALLS_PER_CHUNK = 5000
 logger = logging.getLogger("sv_annotate")
 
 READ_WINDOW_PAD = 50
@@ -96,18 +102,28 @@ class IntervalSet:
         i = bisect.bisect_right(starts, end) - 1
         return i >= 0 and ends[i] >= start
 
+    def find(self, tid: int, first: int, last: int) -> tuple[int, int] | None:
+        """The interval that contains ``first``..``last``."""
+        starts, ends = self._intervals.get(tid, ([], []))
+        i = bisect.bisect_right(starts, first) - 1
+        return (starts[i], ends[i]) if i >= 0 and last <= ends[i] else None
+
+    def at(self, positions: Iterable[tuple[int, int]]) -> IntervalSet:
+        """The intervals that contain any of the (tid, position) pairs."""
+        raw: dict[int, set[tuple[int, int]]] = defaultdict(set)
+        for tid, pos in positions:
+            if (interval := self.find(tid, pos, pos)) is not None:
+                raw[tid].add(interval)
+        return IntervalSet({tid: list(intervals) for tid, intervals in raw.items()})
+
     def items(self) -> list[tuple[int, list[tuple[int, int]]]]:
         """(tid, intervals) in contig order."""
         return [(tid, list(zip(*self._intervals[tid], strict=True))) for tid in sorted(self._intervals)]
 
 
 # ---------------------------------------------------------------------------------------------- calls
-def load_calls(vcf_path: str, tid_of: dict[str, int], regions: IntervalSet | None, context: int = 0) -> list[Call]:
-    """Load candidate calls; keep whole events whose lowest breakend starts in ``regions``.
-
-    Events with a breakend within ``context`` bases of a kept call are loaded too, with ``owned=False``: they compete
-    for the evidence of the kept calls, so that evidence is allocated as in a whole genome run.
-    """
+def load_calls(vcf_path: str, tid_of: dict[str, int]) -> list[Call]:
+    """Load the candidate calls, without the breakpoints whose mate is missing (the linker drops these anyway)."""
     calls: list[Call] = []
     with pysam.VariantFile(vcf_path) as vcf:
         for i, rec in enumerate(vcf):
@@ -116,54 +132,17 @@ def load_calls(vcf_path: str, tid_of: dict[str, int], regions: IntervalSet | Non
                 continue
             calls.append(
                 Call(
-                    record=rec,
                     id=rec.id,
                     mate_id=info_first(rec, "MATEID"),
                     event=info_first(rec, "EVENT"),
                     score=rec.qual or 0.0,
                     bs=bs,
+                    homology=info_first(rec, "HOMSEQ") or "",
                     order=i,
                 )
             )
-    by_id = {c.id: c for c in calls}
-    # drop breakpoints whose mate was filtered out (the linker drops these anyway)
-    calls = [c for c in calls if not c.is_breakpoint or (c.mate_id in by_id)]
-    if regions is None:
-        return calls
-    owned = []
-    for c in calls:
-        tid, pos = owner_position(c, by_id)
-        if regions.overlaps(tid, pos, pos):
-            owned.append(c)
-    return _with_competitors(calls, owned, context)
-
-
-def _with_competitors(calls: list[Call], owned: list[Call], context: int) -> list[Call]:
-    """The owned calls plus the not-owned calls (and their mates) within ``context`` of them: evidence is allocated
-    to the best overlapping call, so a chunk must see its neighbours' calls to allocate as a whole-genome run does.
-    The neighbours get ``owned = False`` and are not written."""
-    near = call_windows(owned, context)
-    owned_ids = {c.id for c in owned}
-    competitor_ids: set[str] = set()
-    for c in calls:
-        if c.id in owned_ids:
-            continue
-        loc = c.bs.local
-        if near.overlaps(loc.tid, loc.start, loc.end):
-            competitor_ids.add(c.id)
-            if c.is_breakpoint:
-                competitor_ids.add(c.mate_id)
-    for c in calls:
-        if c.id in competitor_ids:
-            c.owned = False
-    return [c for c in calls if c.id in owned_ids or c.id in competitor_ids]
-
-
-def owner_position(call: Call, by_id: dict[str, Call]) -> tuple[int, int]:
-    """(tid, 1-based position) deciding which chunk owns the call's event: the start of its lowest breakend."""
-    ends = [call.bs.local, by_id[call.mate_id].bs.local] if call.is_breakpoint else [call.bs]
-    be = min(ends, key=Breakend.sort_key)
-    return be.tid, max(be.start, 1)
+    ids = {c.id for c in calls}
+    return [c for c in calls if not c.is_breakpoint or c.mate_id in ids]
 
 
 # ---------------------------------------------------------------------------------------------- reading
@@ -184,7 +163,9 @@ def _overlapping(spans: tuple, first: int, last: int) -> list[tuple[int, int, st
 
 class SampleCoverage:
     """The reads and read pairs of one sample file over the call windows: per window the start, end and name of each
-    mapped non-duplicate record, and of the gap between the mates of each pair with both mates on the contig."""
+    mapped non-duplicate record, and of the gap between the mates of each pair with both mates on the contig.
+
+    Only the last window is kept in memory: ask for the spans in position order, so that each window is read once."""
 
     def __init__(
         self,
@@ -197,25 +178,19 @@ class SampleCoverage:
         filter_duplicates: bool = True,
     ):
         self.category = category  # sample column
-        self._path, self._reference, self._names = path, reference, names
+        self._names = names
+        self._windows = windows
         self._filter_duplicates = filter_duplicates
-        self._bam: pysam.AlignmentFile | None = None
-        # per contig: the window starts and the windows (tid, start, end, reads, pairs), in start order; the windows
-        # of an IntervalSet do not overlap
-        self._windows: dict[int, tuple[list[int], list[tuple]]] = {}
-        self._extra: list[tuple] = []  # windows read later for spans outside the call windows
-        with pysam.AlignmentFile(path, reference_filename=reference) as bam:
-            check_contig_order(path, bam.references, names)
-            for tid, intervals in windows.items():
-                ws = [self._window(bam, tid, start, end, start - 1) for start, end in intervals]
-                self._windows[tid] = ([w[1] for w in ws], ws)
+        self._current: tuple | None = None  # the last window: (tid, start, end, reads, pairs)
+        self._bam = pysam.AlignmentFile(path, reference_filename=reference)
+        check_contig_order(path, self._bam.references, names)
 
-    def _window(self, bam: pysam.AlignmentFile, tid: int, first: int, last: int, fetch_start: int) -> tuple:
+    def _window(self, tid: int, first: int, last: int, fetch_start: int) -> tuple:
         """One window ``first``..``last`` read from ``fetch_start``: the reads (start, end, name) and the pairs (gap
         start, gap end, name). Every mapped non-duplicate record counts, secondary and supplementary too; a pair
         counts once, from its left read, with no orientation or size check."""
         reads, pairs = [], []
-        for read in bam.fetch(self._names[tid], fetch_start, last):
+        for read in self._bam.fetch(self._names[tid], fetch_start, last):
             if read.is_unmapped or (self._filter_duplicates and read.is_duplicate):
                 continue
             rs, re_, name = read.reference_start + 1, read.reference_end, read.query_name
@@ -227,20 +202,15 @@ class SampleCoverage:
         return (tid, first, last, _spans(reads), _spans(pairs))
 
     def _find_window(self, tid: int, first: int, last: int) -> tuple:
-        """The window that contains positions ``first``..``last``; read from the file if there is none."""
-        starts, ws = self._windows.get(tid, ([], []))
-        i = bisect.bisect_right(starts, first) - 1
-        if i >= 0 and last <= ws[i][2]:
-            return ws[i]
-        for w in self._extra:
-            if w[0] == tid and w[1] <= first and last <= w[2]:
-                return w
-        if self._bam is None:  # a span outside the windows (e.g. a call whose CI grew after the position update)
-            self._bam = pysam.AlignmentFile(self._path, reference_filename=self._reference)
-        # pairs spanning the window start up to PAIR_PAD before it
-        w = self._window(self._bam, tid, first, last, max(0, first - 1 - PAIR_PAD))
-        self._extra.append(w)
-        return w
+        """The window that contains positions ``first``..``last``, read from the file unless it is the last one."""
+        window = self._windows.find(tid, first, last)
+        if window is None:  # a span outside the windows (e.g. a call whose CI grew after the position update)
+            # pairs spanning the window start up to PAIR_PAD before it
+            return self._window(tid, first, last, max(0, first - 1 - PAIR_PAD))
+        if self._current is None or self._current[:3] != (tid, *window):
+            self._current = None  # release it before the next one is read
+            self._current = self._window(tid, *window, window[0] - 1)
+        return self._current
 
     def spans(self, tid: int, first: int, last: int) -> tuple[list, list]:
         """The reads and pairs of the window around ``first``..``last`` that overlap it."""
@@ -248,9 +218,7 @@ class SampleCoverage:
         return _overlapping(reads, first, last), _overlapping(pairs, first, last)
 
     def close(self) -> None:
-        if self._bam is not None:
-            self._bam.close()
-            self._bam = None
+        self._bam.close()
 
 
 def call_windows(calls: list[Call], pad: int) -> IntervalSet:
@@ -340,7 +308,7 @@ class Annotation:
         self.call = call
         self.bs: Breakend | Breakpoint = call.bs
         self.untemplated = ""
-        self.homology = info_first(call.record, "HOMSEQ") or ""
+        self.homology = call.homology
         self.imprecise = False  # set by CallBuilder._update_position
         self.cigar_bs: Breakend | Breakpoint = call.bs
         self.qual = 0.0
@@ -804,44 +772,39 @@ def write_record(  # noqa: C901, PLR0912
 
 
 # ---------------------------------------------------------------------------------------------- main
-def run(args: argparse.Namespace) -> None:  # noqa: PLR0915
-    """Annotate the candidate VCF (``args.chunk``: only the calls that chunk owns) and write ``args.output_vcf``."""
+def window_pad(config: Config) -> int:
+    """The bases around a call in which its evidence and fragment depth are read."""
+    return config.breakend_margin + READ_WINDOW_PAD + PAIR_PAD
+
+
+def run(args: argparse.Namespace) -> None:
+    """Annotate the candidate VCF in this process and write ``args.output_vcf``."""
+    with pysam.FastaFile(args.reference) as fasta:
+        tid_of = {n: i for i, n in enumerate(fasta.references)}
+    calls = load_calls(args.input_vcf, tid_of)
+    annotate_calls(args, calls, call_windows(calls, window_pad(Config())))
+
+
+def annotate_calls(args: argparse.Namespace, calls: list[Call], windows: IntervalSet) -> None:
+    """Annotate the owned ``calls`` from the evidence and reads in ``windows`` and write ``args.output_vcf``. The other
+    calls only compete for the evidence."""
     fasta = pysam.FastaFile(args.reference)
     ref = ReferenceCache(fasta)
     names = list(fasta.references)
     tid_of = {n: i for i, n in enumerate(names)}
     config = Config()
-    chunk = getattr(args, "chunk", None)  # set by run_parallel: (tid, start, end), one interval per contig
-    regions = IntervalSet({tid: [(start, end)] for tid, start, end in chunk}) if chunk is not None else None
     blacklist = IntervalSet.from_bed(args.blacklist, tid_of) if args.blacklist else IntervalSet()
-    inputs = args.input
     with pysam.VariantFile(args.input_vcf) as template:
-        categories = sample_categories(template.header, inputs, args.reference)
+        categories = sample_categories(template.header, args.input, args.reference)
         header = build_header(template.header)
-    pad = config.breakend_margin + READ_WINDOW_PAD + PAIR_PAD
-    calls = load_calls(args.input_vcf, tid_of, regions, context=2 * pad if regions else 0)
     logger.info("%d candidate calls (%d owned)", len(calls), sum(c.owned for c in calls))
-    windows = call_windows(calls, pad)
 
     # assembly evidence
     factory = EvidenceFactory(config, ref, tid_of, blacklist)
     evidence = read_assembly_evidence(args.assembly, args.reference, windows, names, factory)
     logger.info("%d assembly evidence", len(evidence))
-
-    # the reads and pairs at the calls (REF/REFPAIR)
-    scans = [
-        SampleCoverage(
-            path,
-            args.reference,
-            names,
-            windows,
-            category=categories[i],
-            filter_duplicates=config.filter_duplicates,
-        )
-        for i, path in enumerate(inputs)
-    ]
-
     allocate(calls, evidence, config)
+    del evidence  # keep only what supports a call
 
     builder = CallBuilder(config, len(header.samples))
     annotations = []
@@ -855,13 +818,21 @@ def run(args: argparse.Namespace) -> None:  # noqa: PLR0915
             ann.info["IHOMPOS"] = [-lh, rh] if ann.bs.local.direction == FWD else [-rh, lh]
         annotations.append(ann)
     builder.share_mate_support(annotations)
+
+    # the reads and pairs at the calls (REF/REFPAIR), in position order: SampleCoverage keeps one window at a time
+    annotations.sort(key=lambda a: (a.bs.local.tid, a.bs.local.nominal, a.call.order))
+    scans = [
+        SampleCoverage(
+            path, args.reference, names, windows, category=category, filter_duplicates=config.filter_duplicates
+        )
+        for path, category in zip(args.input, categories, strict=True)
+    ]
     for ann in annotations:
         annotate_reference_coverage(ann, scans)
         annotate_allele_fraction(ann)
     for scan in scans:
         scan.close()
 
-    annotations.sort(key=lambda a: (a.bs.local.tid, a.bs.local.nominal, a.call.order))
     mode = "wz" if args.output_vcf.endswith(".gz") else "w"
     with pysam.VariantFile(args.output_vcf, mode, header=header) as out:
         for ann in annotations:
@@ -884,63 +855,81 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
 
 
 # ---------------------------------------------------------------------------------------------- parallel
-def chunk_regions(keys: list[tuple[int, int]], lengths: list[int], n_chunks: int) -> list[list[tuple[int, int, int]]]:
-    """Split the genome into up to ``n_chunks`` contiguous chunks with about the same number of owner positions.
+def split_calls(calls: list[Call], n_chunks: int, pad: int) -> list[tuple[list[Call], IntervalSet]]:
+    """Split the calls into up to ``n_chunks`` genome chunks with about the same number of owned calls.
 
-    Returns per chunk a list of 1-based inclusive (tid, start, end) intervals. The chunks partition every contig, so
-    each event is owned by exactly one chunk.
+    Returns per chunk its calls and the windows to read for them. The events (a single breakend, or both sides of a
+    breakpoint) are sorted by their lowest breakend and cut into equal parts. The calls of a chunk also include copies,
+    with ``owned = False``, of the other calls (and their mates) near the owned ones: evidence is allocated to the best
+    overlapping call, so a chunk must see its neighbours' calls to allocate as a whole genome run does. The windows are
+    those of the whole genome run too.
     """
-    keys = sorted(keys)
-    n_chunks = max(1, min(n_chunks, len(keys)))
-    bounds = sorted({keys[(i * len(keys)) // n_chunks] for i in range(1, n_chunks)} - {(0, 1)})
-    edges = [(0, 1), *bounds, (len(lengths), 1)]
-    chunks = []
-    for (ta, pa), (tb, pb) in zip(edges, edges[1:], strict=False):
-        intervals = []
-        for tid in range(ta, min(tb, len(lengths) - 1) + 1):
-            start = pa if tid == ta else 1
-            end = pb - 1 if tid == tb else lengths[tid]
-            if start <= end:
-                intervals.append((tid, start, end))
-        chunks.append(intervals)
-    return chunks
+    by_id = {c.id: c for c in calls}
+    windows = call_windows(calls, pad)
+    events: dict[str, list[Call]] = defaultdict(list)
+    for call in calls:
+        events[min(call.id, call.mate_id) if call.is_breakpoint else call.id].append(call)
+    ordered = sorted(events.values(), key=lambda event: min(c.bs.local.sort_key() for c in event))
+    n_chunks = max(1, min(n_chunks, len(ordered)))
+    edges = [i * len(ordered) // n_chunks for i in range(n_chunks + 1)]
+
+    by_contig: dict[int, list[Call]] = defaultdict(list)
+    for call in sorted(calls, key=lambda c: c.bs.local.start):
+        by_contig[call.bs.local.tid].append(call)
+    starts = {tid: [c.bs.local.start for c in cs] for tid, cs in by_contig.items()}
+    width = {tid: max(c.bs.local.end - c.bs.local.start for c in cs) for tid, cs in by_contig.items()}
+
+    out = []
+    for first_event, last_event in itertools.pairwise(edges):
+        owned = [call for event in ordered[first_event:last_event] for call in event]
+        near: dict[str, Call] = {}
+        for tid, intervals in call_windows(owned, 2 * pad).items():
+            for start, end in intervals:
+                first = bisect.bisect_left(starts[tid], start - width[tid])
+                last = bisect.bisect_right(starts[tid], end)
+                for call in by_contig[tid][first:last]:
+                    if call.bs.local.end >= start:
+                        near[call.id] = call
+                        if call.is_breakpoint:
+                            near[call.mate_id] = by_id[call.mate_id]
+        owned_ids = {c.id for c in owned}
+        competitors = [dataclasses.replace(c, owned=False) for c in near.values() if c.id not in owned_ids]
+        out.append((owned + competitors, windows.at((c.bs.local.tid, max(c.bs.local.start, 1)) for c in owned)))
+    return out
 
 
 def _setup_logging(args: argparse.Namespace) -> None:
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(name)s %(message)s")
 
 
-def _run_chunk(args: argparse.Namespace) -> str:
+def _run_chunk(args: argparse.Namespace, calls: list[Call], windows: IntervalSet) -> str:
     _setup_logging(args)  # spawned workers start without the parent's logging
-    run(args)
+    annotate_calls(args, calls, windows)
     return args.output_vcf
 
 
 def run_parallel(args: argparse.Namespace) -> None:
     """Annotate genome chunks in ``args.processes`` worker processes and merge them into ``args.output_vcf``.
 
-    Every chunk loads the calls whose event it owns (lowest breakend inside the chunk) and scans the reads around
-    them, so the records are the same as from a single process run.
+    Every chunk gets the calls it owns, their competitors and the windows around them (``split_calls``), so the records
+    are the same as from a single process run.
     """
     with pysam.FastaFile(args.reference) as fasta:
-        names, lengths = list(fasta.references), list(fasta.lengths)
-    tid_of = {n: i for i, n in enumerate(names)}
-    calls = load_calls(args.input_vcf, tid_of, None)
-    by_id = {c.id: c for c in calls}
+        tid_of = {n: i for i, n in enumerate(fasta.references)}
+    calls = load_calls(args.input_vcf, tid_of)
     order = {c.id: c.order for c in calls}
-    chunks = chunk_regions([owner_position(c, by_id) for c in calls], lengths, CHUNKS_PER_PROCESS * args.processes)
+    n_chunks = max(CHUNKS_PER_PROCESS * args.processes, math.ceil(len(calls) / MAX_CALLS_PER_CHUNK))
+    chunks = split_calls(calls, n_chunks, window_pad(Config()))
     logger.info("%d calls in %d chunks over %d processes", len(calls), len(chunks), args.processes)
     with tempfile.TemporaryDirectory(
         prefix="sv_annotate.", dir=os.path.dirname(os.path.abspath(args.output_vcf))
     ) as tmp:
         jobs = [
-            argparse.Namespace(
-                **{**vars(args), "chunk": c, "output_vcf": os.path.join(tmp, f"chunk{i}.vcf"), "processes": 1}
-            )
-            for i, c in enumerate(chunks)
+            argparse.Namespace(**{**vars(args), "output_vcf": os.path.join(tmp, f"chunk{i}.vcf"), "processes": 1})
+            for i in range(len(chunks))
         ]
         with ProcessPoolExecutor(max_workers=args.processes, mp_context=get_context("spawn")) as pool:
-            outputs = list(pool.map(_run_chunk, jobs))
+            outputs = list(pool.map(_run_chunk, jobs, *zip(*chunks, strict=True)))
         _merge_chunks(outputs, args.output_vcf, tid_of, order)
 
 
@@ -959,13 +948,11 @@ def _merge_chunks(outputs: list[str], output_vcf: str, tid_of: dict[str, int], o
                 chrom, pos, rid, _ = line.split("\t", 3)
                 body.append(((tid_of[chrom], int(pos), order.get(rid, -1)), line))
     body.sort(key=lambda kv: kv[0])
-    text = "".join(header) + "".join(line for _, line in body)
-    if output_vcf.endswith(".gz"):
-        with pysam.BGZFile(output_vcf, "wb") as out:
-            out.write(text.encode())
-    else:
-        with open(output_vcf, "w") as out:
-            out.write(text)
+    with pysam.BGZFile(output_vcf, "wb") if output_vcf.endswith(".gz") else open(output_vcf, "wb") as out:
+        for line in header:
+            out.write(line.encode())
+        for _, line in body:
+            out.write(line.encode())
     logger.info("merged %d records from %d chunks into %s", len(body), len(outputs), output_vcf)
 
 
