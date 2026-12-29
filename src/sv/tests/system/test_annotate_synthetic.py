@@ -318,6 +318,31 @@ def test_paired_end_reference_pairs(tmp_path):
         assert r.samples[0]["AF"][0] == pytest.approx(n_support / (n_support + ref), abs=1e-3)
 
 
+def test_discordant_pairs_are_not_reference_pairs(tmp_path):
+    """REFPAIR counts forward-reverse pairs with up to REFPAIR_MAX_GAP between the mates, whatever the size of the
+    window they are read in."""
+    s = make_synthetic(tmp_path)
+    left_end, gap = DEL_START - 50, annotate.REFPAIR_MAX_GAP
+    with pysam.AlignmentFile(str(s["reads"])) as bam:
+        header, reads = bam.header, list(bam)
+    reverse, mate_reverse = 16, 32
+    for name, strands, mate_pos in (
+        ("normal", mate_reverse, left_end + gap),
+        ("far", mate_reverse, left_end + gap + 1),
+        ("FF", 0, left_end + 200),
+        ("RR", reverse | mate_reverse, left_end + 200),
+        ("RF", reverse, left_end + 200),
+    ):
+        reads.append(_record(header, name, 1 | 64 | strands, left_end - 99, "100M", "A" * 100, mate_pos=mate_pos))
+    _write_bam(s["reads"], header, reads)
+    for pad in (100, 2500):
+        windows = annotate.IntervalSet({0: [(DEL_START - pad, DEL_START + pad)]})
+        scan = annotate.SampleCoverage(str(s["reads"]), str(s["fa"]), ["chr1"], windows, category=0)
+        _, pairs = scan.spans(0, DEL_START, DEL_START)
+        scan.close()
+        assert [name for _, _, name in pairs] == ["normal"]
+
+
 def _split_bam(path, parts):
     outs = [str(path).replace(".bam", f".part{i}.bam") for i in range(parts)]
     with pysam.AlignmentFile(str(path)) as bam:

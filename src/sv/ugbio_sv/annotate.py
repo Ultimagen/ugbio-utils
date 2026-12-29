@@ -65,6 +65,9 @@ PAIR_PAD = 2000
 # AF leaves out the spanning pairs for breakpoints shorter than this: a pair spanning a short event looks normal
 # whether or not it carries the variant (sv_link uses the same size)
 REFPAIR_MIN_EVENT_SIZE = 1000
+# REFPAIR leaves out the pairs with a longer gap between the mates: chimeric pairs, and pairs that carry an event for
+# which AF uses REFPAIR. Must be below PAIR_PAD, so that REFPAIR does not depend on the size of the merged windows
+REFPAIR_MAX_GAP = REFPAIR_MIN_EVENT_SIZE
 TWO_BASE_BREAK_WIDTH = 2
 
 
@@ -188,7 +191,8 @@ class SampleCoverage:
     def _window(self, tid: int, first: int, last: int, fetch_start: int) -> tuple:
         """One window ``first``..``last`` read from ``fetch_start``: the reads (start, end, name) and the pairs (gap
         start, gap end, name). Every mapped non-duplicate record counts, secondary and supplementary too; a pair
-        counts once, from its left read, with no orientation or size check."""
+        counts once, from its left read, when it looks normal: the left read is forward and the right one reverse, with
+        a gap of at most REFPAIR_MAX_GAP."""
         reads, pairs = [], []
         for read in self._bam.fetch(self._names[tid], fetch_start, last):
             if read.is_unmapped or (self._filter_duplicates and read.is_duplicate):
@@ -197,7 +201,8 @@ class SampleCoverage:
             reads.append((rs, re_, name))  # the read is across the break after p when rs <= p < re_
             if read.is_paired and not read.mate_is_unmapped and read.next_reference_id == read.reference_id:
                 mate = read.next_reference_start + 1
-                if re_ < mate:
+                forward_reverse = not read.is_reverse and read.mate_is_reverse
+                if forward_reverse and re_ < mate <= re_ + REFPAIR_MAX_GAP:
                     pairs.append((re_, mate, name))
         return (tid, first, last, _spans(reads), _spans(pairs))
 
@@ -693,8 +698,8 @@ HEADER_FIELDS = {
 # REF / REFPAIR are fragment depth, not GRIDSS reference support: their definitions are written here
 DEPTH_FIELDS = {
     "REF": "Fragments with a read mapped across this breakend that do not support the call",
-    "REFPAIR": "Read pairs with mates on both sides of this breakend that do not support the call and have no read "
-    "across it",
+    "REFPAIR": "Read pairs with mates on both sides of this breakend, in forward-reverse orientation and at most "
+    f"{REFPAIR_MAX_GAP} bases apart, that do not support the call and have no read across it",
 }
 
 
