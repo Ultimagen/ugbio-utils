@@ -32,12 +32,13 @@ from ugbio_cnv.cnv_candidate_utils import (
     score_with_depth,
 )
 from ugbio_cnv.depth_cnv_caller import read_sex_chromosomes
+from ugbio_cnv.multi_alignment_file import alignment_paths
 from ugbio_core.logger import logger
 
 
 def _contig_junctions(args: tuple) -> list[tuple]:
     """
-    Junctions of one contig without decoding tags: the supplementary records stand in for the SA tag.
+    Junctions of one contig of one file without decoding tags: the supplementary records stand in for the SA tag.
 
     Pass 1 collects the supplementary alignments (not secondary / duplicate) per read name and mate; pass 2 streams
     the primary records (MAPQ >= min_mapq, not secondary / supplementary / duplicate) of those read names and pairs
@@ -72,7 +73,7 @@ def _contig_junctions(args: tuple) -> list[tuple]:
 
 
 def stream_junctions(
-    alignment: str,
+    alignment: str | list[str],
     reference: str,
     contigs: list[str],
     p: CandidateParams,
@@ -80,10 +81,10 @@ def stream_junctions(
 ) -> pd.DataFrame:
     """Junctions (chrom, start, end, svtype, len) from all primary split reads, within [min_len, max_len].
 
-    One process per contig (threads in parallel).
+    One process per contig and file (threads in parallel): all the pieces of a read are in one file.
     """
     with Pool(max(1, threads)) as pool:
-        parts = pool.map(_contig_junctions, [(alignment, reference, c, p) for c in contigs])
+        parts = pool.map(_contig_junctions, [(a, reference, c, p) for c in contigs for a in alignment_paths(alignment)])
     j = pd.DataFrame([r for part in parts for r in part], columns=["chrom", "start", "end", "svtype"])
     j["len"] = j["end"] - j["start"]
     return j[(j["len"] >= p.min_len) & (j["len"] <= p.max_len)].reset_index(drop=True)
@@ -107,7 +108,7 @@ def cluster_junctions(j: pd.DataFrame, p: CandidateParams) -> pd.DataFrame:
 
 
 def split_read_cnv_candidates(
-    alignment: str,
+    alignment: str | list[str],
     reference: str,
     depth_vcf: str,
     depth_mq0: str,
@@ -149,7 +150,7 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
     parser = argparse.ArgumentParser(
         prog="split_read_cnv_candidates", description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter
     )
-    parser.add_argument("--alignment", required=True, help="Sample BAM / CRAM")
+    parser.add_argument("--alignment", required=True, nargs="+", help="Sample BAM / CRAM, one or several files")
     parser.add_argument("--reference-fasta", required=True, help="Reference FASTA")
     parser.add_argument("--depth-vcf", required=True, help="Depth calls (call_depth_cnvs)")
     parser.add_argument("--depth-mq0", required=True, help="mosdepth regions.bed.gz, all reads (with .csi)")

@@ -31,6 +31,7 @@ import numpy as np
 import pysam
 from ugbio_cnv.analyze_cnv_breakpoint_reads import junction_svtype
 from ugbio_cnv.cnv_vcf_consts import CNV_INFO_TAGS, CNV_SOURCE_DEPTH, CNV_SOURCE_PAIR, CNV_SOURCE_SPLIT_READ
+from ugbio_cnv.multi_alignment_file import MultiAlignmentFile
 from ugbio_core.logger import logger
 
 CIGAR_PATTERN = re.compile(r"(\d+)([MIDNSHP=X])")
@@ -143,7 +144,7 @@ def split_read_junctions(
 
 
 def edge_junctions(
-    aln: pysam.AlignmentFile, chrom: str, start: int, end: int, svtype: str, p: RefineParams
+    aln: pysam.AlignmentFile | MultiAlignmentFile, chrom: str, start: int, end: int, svtype: str, p: RefineParams
 ) -> list[tuple[int, int]]:
     """Split-read junctions of the call's type from reads near either edge of [start, end)."""
     out, seen = [], set()
@@ -200,7 +201,7 @@ def best_junction_cluster(
 
 
 def pair_bounds(
-    aln: pysam.AlignmentFile, chrom: str, start: int, end: int, p: RefineParams
+    aln: pysam.AlignmentFile | MultiAlignmentFile, chrom: str, start: int, end: int, p: RefineParams
 ) -> tuple[int, int, int] | None:
     """Interval allowed by FR pairs with one read near the left edge and its mate near the right edge."""
     left_end, right_start = [], []
@@ -225,9 +226,9 @@ def pair_bounds(
 
 
 def _refine_contig(args: tuple) -> dict:
-    vcf, aln_path, reference, chrom, p = args
+    vcf, aln_paths, reference, chrom, p = args
     res = {}
-    with pysam.AlignmentFile(aln_path, reference_filename=reference) as aln, pysam.VariantFile(vcf) as v:
+    with MultiAlignmentFile(aln_paths, reference) as aln, pysam.VariantFile(vcf) as v:
         if chrom not in aln.references:
             return res
         for rec in v.fetch(chrom):
@@ -247,7 +248,7 @@ def _refine_contig(args: tuple) -> dict:
 
 def refine_cnv_breakpoints(
     input_vcf: str,
-    alignment: str,
+    alignment: str | list[str],
     reference: str,
     output_vcf: str,
     threads: int = 8,
@@ -260,8 +261,8 @@ def refine_cnv_breakpoints(
     ----------
     input_vcf : str
         CNV calls with unique IDs.
-    alignment : str
-        BAM / CRAM of the sample.
+    alignment : str | list[str]
+        BAM / CRAM of the sample, one or several files.
     reference : str
         Reference FASTA (for CRAM).
     output_vcf : str
@@ -334,7 +335,7 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
         prog="refine_cnv_breakpoints", description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter
     )
     parser.add_argument("--input-vcf", required=True, help="CNV calls (unique IDs)")
-    parser.add_argument("--alignment", required=True, help="Sample BAM / CRAM")
+    parser.add_argument("--alignment", required=True, nargs="+", help="Sample BAM / CRAM, one or several files")
     parser.add_argument("--reference-fasta", required=True, help="Reference FASTA")
     parser.add_argument("--output-vcf", required=True, help="Output .vcf.gz")
     parser.add_argument("--threads", type=int, default=8, help="Contigs processed in parallel")

@@ -11,6 +11,7 @@ refine_cnv_breakpoints -> filter_nested_cnv_candidates, then merge_cnv_sv with t
 calls, cnmops_cnv_candidates after the split-read candidates.
 """
 
+import zlib
 from pathlib import Path
 
 import pysam
@@ -21,6 +22,7 @@ from ugbio_cnv import (
     cnmops_candidates,
     collapse_cnv_calls,
     depth_cnv_caller,
+    pair_candidates,
 )
 from ugbio_cnv import split_read_candidates as src
 from ugbio_cnv.merge_cnv_sv import merge_cnv_sv_vcfs
@@ -42,7 +44,7 @@ def inputs(resources_dir):
     d = resources_dir / "depth_cnv"
     prefix = d / "HG002.chr19_49.4-51.4M"
     return {
-        "bam": str(prefix) + ".bam",
+        "bams": [str(prefix) + ".bam"],
         "q0": str(prefix) + ".q0.regions.bed.gz",
         "q20": str(prefix) + ".q20.regions.bed.gz",
         "sv": str(resources_dir / "gridss_sv_example.vcf.gz"),
@@ -75,7 +77,7 @@ def run_chain(inputs: dict, tmp_path: Path) -> str:
         [
             "split_read_cnv_candidates",
             "--alignment",
-            inputs["bam"],
+            *inputs["bams"],
             "--reference-fasta",
             inputs["fasta"],
             "--depth-vcf",
@@ -95,7 +97,7 @@ def run_chain(inputs: dict, tmp_path: Path) -> str:
     analyze_cnv_breakpoint_reads.main(
         [
             "--bam-file",
-            inputs["bam"],
+            *inputs["bams"],
             "--vcf-file",
             f"{t}/cand.vcf.gz",
             "--reference-fasta",
@@ -116,7 +118,7 @@ def run_chain(inputs: dict, tmp_path: Path) -> str:
             "--input-vcf",
             f"{t}/ann.vcf.gz",
             "--alignment",
-            inputs["bam"],
+            *inputs["bams"],
             "--reference-fasta",
             inputs["fasta"],
             "--output-vcf",
@@ -159,6 +161,43 @@ def test_depth_cnv_pipeline_finds_and_refines_the_deletions(inputs, tmp_path):
     assert sum(r.stop - r.start for r in dups) > 40_000
 
 
+def split_bam(bam: str, out_dir: Path, n: int = 2) -> list[str]:
+    """The reads of bam in n files; all the alignments of a fragment go to one file."""
+    paths = [str(out_dir / f"part{i}.bam") for i in range(n)]
+    with pysam.AlignmentFile(bam) as reads:
+        outs = [pysam.AlignmentFile(p, "wb", header=reads.header) for p in paths]
+        for r in reads:
+            outs[zlib.crc32(r.query_name.encode()) % n].write(r)
+        for out in outs:
+            out.close()
+    for p in paths:
+        pysam.index(p)
+    return paths
+
+
+def test_sample_split_over_two_files_gives_the_same_calls(inputs, tmp_path):
+    results = {}
+    for name in ("whole", "split"):
+        d = tmp_path / name
+        d.mkdir()
+        bams = split_bam(inputs["bams"][0], d) if name == "split" else inputs["bams"]
+        run_inputs = {**inputs, "bams": bams}
+        final = run_chain(run_inputs, d)
+        args = ["pair_cnv_candidates", "--alignment", *bams, "--reference-fasta", inputs["fasta"]]
+        args += ["--input-vcf", str(d / "cand.vcf.gz"), "--depth-mq0", inputs["q0"], "--depth-mq20", inputs["q20"]]
+        args += ["--annotation", inputs["annotation"], "--output-vcf", str(d / "pair.vcf.gz"), "--threads", "1"]
+        pair_candidates.run(args)
+        records = []
+        for vcf in (final, str(d / "pair.vcf.gz")):
+            with pysam.VariantFile(vcf) as v:
+                records.append([str(r) for r in v])
+        with pysam.AlignmentFile(str(d / "ev.sort.bam")) as b:
+            evidence = sorted((r.query_name, r.flag, r.reference_start, r.get_tag("RG")) for r in b)
+        results[name] = (*records, evidence)
+    assert results["split"] == results["whole"]
+    assert all(results["whole"])  # calls, pair candidates and evidence reads: none is empty
+
+
 def test_output_merges_with_sv_calls(inputs, tmp_path):
     final = run_chain(inputs, tmp_path)
     # FilterVCF writes the filter score to QUAL (--overwrite_qual_tag); emulate it so the merge can keep max QUAL
@@ -193,8 +232,6 @@ def test_output_merges_with_sv_calls(inputs, tmp_path):
 
 
 def test_pair_candidates_find_the_deletion_and_duplications_from_pairs(inputs, tmp_path):
-    from ugbio_cnv import pair_candidates
-
     t = str(tmp_path)
     depth_cnv_caller.run(
         ["call_depth_cnvs", "--depth-mq0", inputs["q0"], "--depth-mq20", inputs["q20"],
@@ -210,7 +247,7 @@ def test_pair_candidates_find_the_deletion_and_duplications_from_pairs(inputs, t
             if not (r.info["SVTYPE"] == "DEL" and r.start < TRUE_DEL[1] and r.stop > TRUE_DEL[0]):
                 vo.write(r)
     pysam.tabix_index(f"{t}/no_del.vcf.gz", preset="vcf", force=True)
-    args = [inputs["bam"], inputs["fasta"]]
+    args = [inputs["bams"], inputs["fasta"]]
     tracks = [inputs["q0"], inputs["q20"], inputs["annotation"]]
     n = pair_candidates.pair_cnv_candidates(*args, f"{t}/no_del.vcf.gz", *tracks, f"{t}/pair.vcf.gz", ["chr19"], 1)
     assert n >= 1

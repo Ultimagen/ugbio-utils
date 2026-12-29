@@ -25,6 +25,7 @@ from multiprocessing import Pool
 from statistics import median
 
 import pysam
+from ugbio_cnv.multi_alignment_file import MultiAlignmentFile
 from ugbio_core.dna_sequence_utils import CIGAR_OPS, get_reference_alignment_end, parse_cigar_string
 from ugbio_core.logger import logger
 
@@ -810,7 +811,7 @@ def _summarize_fragments(
 
 
 def _fetch_breakpoint_windows(
-    alignment_file: pysam.AlignmentFile, chrom: str, regions: tuple[int, int, int, int]
+    alignment_file: pysam.AlignmentFile | MultiAlignmentFile, chrom: str, regions: tuple[int, int, int, int]
 ) -> list[tuple[bool, list[pysam.AlignedSegment]]]:
     """
     (from_start_region, alignments) of the start and end breakpoint windows.
@@ -861,7 +862,7 @@ def _supplementary_alignments_of_supporting_reads(
 
 
 def _collect_fragments_from_region(
-    alignment_file: pysam.AlignmentFile,
+    alignment_file: pysam.AlignmentFile | MultiAlignmentFile,
     chrom: str,
     start: int,
     end: int,
@@ -921,7 +922,7 @@ def _collect_fragments_from_region(
 
 
 def analyze_interval_breakpoints(
-    alignment_file: pysam.AlignmentFile,
+    alignment_file: pysam.AlignmentFile | MultiAlignmentFile,
     chrom: str,
     start: int,
     end: int,
@@ -934,8 +935,8 @@ def analyze_interval_breakpoints(
 
     Parameters
     ----------
-    alignment_file : pysam.AlignmentFile
-        Open BAM/CRAM file
+    alignment_file : pysam.AlignmentFile | MultiAlignmentFile
+        Open BAM/CRAM file(s) of the sample
     chrom : str
         Chromosome name
     start : int
@@ -990,7 +991,7 @@ def _write_supporting_reads_to_bam(
 def _process_variants(
     vcf_in: pysam.VariantFile,
     vcf_out: pysam.VariantFile,
-    alignment_file: pysam.AlignmentFile,
+    alignment_file: pysam.AlignmentFile | MultiAlignmentFile,
     cushion: int,
     bam_out: pysam.AlignmentFile | None,
     min_pair_span: int = MIN_PAIR_SPAN,
@@ -1005,8 +1006,8 @@ def _process_variants(
         Input VCF file
     vcf_out : pysam.VariantFile
         Output VCF file
-    alignment_file : pysam.AlignmentFile
-        Alignment file for reading reads
+    alignment_file : pysam.AlignmentFile | MultiAlignmentFile
+        Alignment file(s) for reading reads
     cushion : int
         Number of bases to extend search around breakpoints
     bam_out : pysam.AlignmentFile | None
@@ -1047,7 +1048,7 @@ def _process_variants(
 
 
 def analyze_cnv_breakpoints(
-    bam_file: str,
+    bam_file: str | list[str],
     vcf_file: str,
     reference_fasta: str,
     cushion: int = 100,
@@ -1066,8 +1067,8 @@ def analyze_cnv_breakpoints(
 
     Parameters
     ----------
-    bam_file : str
-        Path to BAM or CRAM file
+    bam_file : str | list[str]
+        Path to the BAM or CRAM file of the sample, or to its several files
     vcf_file : str
         Path to VCF file with CNV variants
     cushion : int, optional
@@ -1101,7 +1102,7 @@ def analyze_cnv_breakpoints(
         )
         return
     logger.info(f"Discordant pairs: minimum span {min_pair_span}, minimum mapping quality {min_pair_mapping_quality}")
-    alignment_file = pysam.AlignmentFile(bam_file, "r", reference_filename=reference_fasta)
+    alignment_file = MultiAlignmentFile(bam_file, reference_fasta)
 
     # Open input VCF and add new INFO fields to header
     with pysam.VariantFile(vcf_file) as vcf_in:
@@ -1214,7 +1215,7 @@ def _merge_chunk_outputs(prefixes: list[str], output_file: str | None, output_ba
 
 
 def _analyze_cnv_breakpoints_in_chunks(
-    bam_file: str,
+    bam_file: str | list[str],
     vcf_file: str,
     reference_fasta: str,
     cushion: int,
@@ -1282,7 +1283,8 @@ def get_parser(parser: argparse.ArgumentParser | None = None) -> argparse.Argume
     parser.add_argument(
         "--bam-file",
         required=True,
-        help="Path to BAM or CRAM file",
+        nargs="+",
+        help="Path to the BAM or CRAM file(s) of the sample",
     )
     parser.add_argument(
         "--vcf-file",
