@@ -7,6 +7,7 @@ dependencies = [
     "pysam>=0.22.1,<0.24.0",
     "parasail>=1.3.4,<2.0.0",
     "biopython>=1.80",
+    "mappy>=2.24",
 ]
 description = "Ultima Genomics structural variant utils"
 authors = [
@@ -23,6 +24,7 @@ sv_check_read_quality = "ugbio_sv.check_read_quality:main"
 sv_annotate = "ugbio_sv.annotate:main"
 sv_convert = "ugbio_sv.convert:main"
 sv_link = "ugbio_sv.link:main"
+sv_rescue_reads = "ugbio_sv.rescue_reads:main"
 sv_add_calls = "ugbio_sv.add_calls:main"
 
 [tool.setuptools.package-data]
