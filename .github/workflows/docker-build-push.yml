@@ -65,6 +65,16 @@ on:
         required: false
         type: boolean
         default: false
+      cache-from:
+        description: "BuildKit cache import. Use 'none' to disable (default: type=gha)"
+        required: false
+        type: string
+        default: "type=gha"
+      cache-to:
+        description: "BuildKit cache export. Use 'none' to disable (default: type=gha,mode=max)"
+        required: false
+        type: string
+        default: "type=gha,mode=max"
       cve-policy:
         description: "CVE policy for the image scan: 'warn' flags findings only, 'block' does not publish the image on CRITICAL with a fix (default: warn)"
         required: false
@@ -251,6 +261,8 @@ jobs:
           image-tag: "${{ inputs.docker-tag || steps.set-tag.outputs.imageTag }}"
           ignore-unfixed: ${{ inputs.trivy-ignore-unfixed }}
           policy: ${{ inputs.cve-policy }}
+          cache-from: ${{ inputs.cache-from }}
+          cache-to: ${{ inputs.cache-to }}
           artifact-retention-days: "30"
 
       - name: Push image tags

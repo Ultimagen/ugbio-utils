@@ -42,6 +42,14 @@ inputs:
     description: "'warn' (default): only report findings. 'block': fail on a CRITICAL Dockerfile misconfiguration, a CRITICAL vulnerability that has a fix, or a CRITICAL vulnerability with a fix in a binary found by Grype (or no Grype results)"
     required: false
     default: "warn"
+  cache-from:
+    description: "BuildKit cache import (docker/build-push-action cache-from). Use 'none' to disable"
+    required: false
+    default: "type=gha"
+  cache-to:
+    description: "BuildKit cache export (docker/build-push-action cache-to). Use 'none' to disable; exporting a large image to the GitHub Actions cache can dominate the build time"
+    required: false
+    default: "type=gha,mode=max"
   ignore-unfixed:
     description: "Ignore unfixed vulnerabilities (default: false)"
     required: false
@@ -130,8 +138,8 @@ runs:
         load: true
         push: false
         tags: ${{ inputs.tags }}
-        cache-from: type=gha
-        cache-to: type=gha,mode=max
+        cache-from: ${{ inputs.cache-from != 'none' && inputs.cache-from || '' }}
+        cache-to: ${{ inputs.cache-to != 'none' && inputs.cache-to || '' }}
         secrets: |
           github_token=${{ inputs.github-token }}
         build-args: ${{ inputs.build-args }}
