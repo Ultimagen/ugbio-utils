@@ -27,6 +27,7 @@ stronger side's.
 |---|---|
 | `sv_annotate` | Annotate candidate calls with assembly support, reference coverage, homology, allele fraction and GRIDSS filters |
 | `sv_check_read_quality` | The chimeric read rate (PCT_CHIMERAS) of a CRAM/BAM, as JSON; fails above `--max_chimeric_rate` (the pipeline's read quality gate) |
+| `sv_merge_matches` | Merge the per-interval `sv_rematch -t` matches (single-end): best match per read, sorted by haplotype |
 | `sv_link` | Link breakends into events and apply the final germline filters (replaces GRIDSS `link_breakpoints.R`) |
 | `sv_convert` | Convert a linked (germline) or GRIPSS (somatic) VCF to DEL/INS/DUP/BND records (replaces GRIDSS `convert_vcf_format.R`) |
 
@@ -65,6 +66,13 @@ sv_annotate \
 `--processes N` splits the genome into chunks and counts each read once. With `--max_chimeric_rate` it exits with
 code 1 when the rate is above that value, after writing the JSON. The pipeline uses 0.10 for paired-end and 0.05
 for single-end reads.
+
+```bash
+sv_merge_matches --input chunk0.txt chunk1.txt --output sample.all_matches_by_hap.txt
+```
+
+`sv_merge_matches` streams the chunk files, which `sv_rematch` writes sorted by read name, and sorts the result by
+haplotype on disk, so its memory does not grow with the number of reads.
 
 ```bash
 sv_link --input sample.ann.vcf.gz --fulloutput sample_linked.vcf.gz --ref Homo_sapiens_assembly38.fasta --min_qual 300
