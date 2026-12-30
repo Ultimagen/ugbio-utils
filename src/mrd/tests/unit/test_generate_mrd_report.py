@@ -3,6 +3,7 @@ from pathlib import Path
 
 import numpy as np
 import pandas as pd
+import pysam
 import pytest
 import ugbio_mrd.generate_mrd_report as generate_mrd_report_module
 from ugbio_mrd.generate_mrd_report import (
@@ -335,6 +336,22 @@ def test_generate_mrd_report_with_multi_read_filter(output_path, resources_dir):
     qc_content = qc_html.read_text()
     assert "Multi-read" in qc_content or "multi-read" in qc_content.lower()
 
+    # The final matched signature VCF holds exactly the loci used for detection
+    final_vcf = Path(out_dir) / "multi_read_test.matched_signature.final.vcf.gz"
+    assert final_vcf.exists()
+    assert Path(f"{final_vcf}.tbi").exists()
+    detection_json = json.loads((Path(out_dir) / "multi_read_test.detection_result.json").read_text())
+    with pysam.VariantFile(str(final_vcf)) as vcf:
+        filters_meta = [r.value for r in vcf.header.records if r.key == "ugbio_mrd_signature_filters"]
+        n_final = sum(1 for _ in vcf)
+    with pysam.VariantFile(multi_read_inputs.matched_signature_vcf) as vcf:
+        n_input = sum(1 for _ in vcf)
+    assert n_final == detection_json["signature_size"]
+    assert 0 < n_final < n_input
+    assert len(filters_meta) == 1
+    assert "norm_coverage" in filters_meta[0]
+    assert "multi_read_locus" in filters_meta[0]
+
 
 def test_generate_mrd_report_multi_read_filter_skipped(output_path, mrd_report_inputs):
     """With the gate forced open, the matched signature is untouched and the skip is recorded."""
@@ -551,3 +568,29 @@ def test_read_funnel_excludes_control_only_loci(_funnel_frames_control_only_locu
     # 2 matched reads at matched loci; the read at control-only locus 900 is excluded.
     assert counts["Reads matching signature (contain variant)"] == 2
     assert counts["Read filters"] == 2
+
+
+def test_write_final_matched_signature_failure_is_not_fatal(output_path):
+    """The final signature VCF is optional: a failure is logged, does not raise, and leaves no stale output."""
+    inputs = MrdReportInputs(
+        intersected_featuremaps_parquet=[],
+        matched_signature_vcf=str(output_path / "missing.vcf.gz"),
+        control_signatures_vcf_files=None,
+        db_control_signatures_vcf_files=None,
+        coverage_bed=None,
+        output_dir=str(output_path),
+        output_basename="missing",
+        featuremap_file=None,
+        srsnv_metadata_json=None,
+    )
+    df_final = pd.DataFrame({"chrom": ["chr1"], "pos": [1], "vcf_record_index": [0]}).set_index(["chrom", "pos"])
+    # Output left over from a previous run must not survive a failed write
+    stale_vcf = output_path / "missing.matched_signature.final.vcf.gz"
+    stale_vcf.write_text("stale")
+    Path(f"{stale_vcf}.tbi").write_text("stale")
+
+    result = generate_mrd_report_module._write_final_matched_signature(inputs, df_final, filters=())
+
+    assert result is None
+    assert not stale_vcf.exists()
+    assert not Path(f"{stale_vcf}.tbi").exists()
