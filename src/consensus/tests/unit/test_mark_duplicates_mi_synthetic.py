@@ -239,8 +239,8 @@ def test_slash_suffix_on_mate_names_is_stripped_when_pairing(tmp_path):
 
 def test_strip_run_id_drops_the_prefix_from_mi_and_cs(tmp_path):
     recs = flatten(
-        pair("606174-bbb", "chr1", 1000, 1200, UMI_A, UMI_B),
-        pair("606174-aaa", "chr1", 1000, 1200, UMI_A, UMI_B),
+        pair("000000-bbb", "chr1", 1000, 1200, UMI_A, UMI_B),
+        pair("000000-aaa", "chr1", 1000, 1200, UMI_A, UMI_B),
     )
     got = marked(run(tmp_path, recs, "--use-umi", "--strip-run-id"))
     assert {(v["MI"], v["CS"]) for v in got.values()} == {("aaa", "aaa")}
@@ -1509,22 +1509,22 @@ def test_cram_in_and_out_with_a_reference_matches_the_bam_run(tmp_path, dataset_
 @needs_samtools
 def test_sharded_strips_run_ids_mate_suffixes_and_stale_mi_like_whole_file(tmp_path):
     recs = []
-    for stem in ("606174-b", "606174-a"):
+    for stem in ("000000-b", "000000-a"):
         r1, r2 = pair(stem, "chr1", 1000, 1200, UMI_A, UMI_B)
         r1.query_name, r2.query_name = f"{stem}/1", f"{stem}/2"
         recs += [r1, r2]
-    recs += pair("606174-solo", "chr1", 5000, 5200, UMI_A, UMI_B, tags={"MI": "stale", "CS": "stale"})
+    recs += pair("000000-solo", "chr1", 5000, 5200, UMI_A, UMI_B, tags={"MI": "stale", "CS": "stale"})
     inp = build_bam(tmp_path / "in.bam", recs)
     whole, sharded = tmp_path / "whole.bam", tmp_path / "sharded.bam"
     cli(inp, "--use-umi", "--strip-run-id", out=whole)
     cli(inp, "--use-umi", "--strip-run-id", "--jobs", "2", "--shard-size", "3000", out=sharded)
     assert snapshot(sharded) == snapshot(whole)
     assert {(s[0], *s[5:8]) for s in snapshot(sharded)} == {
-        ("606174-a/1", "a", 2, "a"),
-        ("606174-a/2", "a", 2, "a"),
-        ("606174-b/1", "a", 2, "a"),
-        ("606174-b/2", "a", 2, "a"),
-        ("606174-solo", None, 1, "solo"),
+        ("000000-a/1", "a", 2, "a"),
+        ("000000-a/2", "a", 2, "a"),
+        ("000000-b/1", "a", 2, "a"),
+        ("000000-b/2", "a", 2, "a"),
+        ("000000-solo", None, 1, "solo"),
     }
 
 

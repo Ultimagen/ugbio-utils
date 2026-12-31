@@ -2,7 +2,7 @@
 """
 Tests for mark_duplicates_mi.py, focused on the CS cross-strand duplex tag (BIOIN-3068).
 
-The fixture is a pair of files hand-picked from 606174 / L15806 / Z0229 (xGen v2 PE):
+The fixture is a pair of files hand-picked from an xGen v2 PE library:
 
     resources/cs_family_input.bam  -- input, already MI/DS-marked upstream by sorter, no CS
     resources/cs_family.bam        -- the expected output of `--use-umi`
@@ -11,10 +11,10 @@ They hold one duplex molecule at chr1:6181255, 64 pairs / 128 records, split by 
 UMI part of the dedup key into two per-strand MI families whose (u5, u3) pairs are exact
 mutual reverses -- the signature CS exists to normalise:
 
-    MI 606174-0567298634  45 pairs  F1R2  u5=CGGCTAAT u3=TTGCAGAC  DS=45
-    MI 606174-0083386786  19 pairs  F2R1  u5=TTGCAGAC u3=CGGCTAAT  DS=19
+    MI 000000-0567298634  45 pairs  F1R2  u5=CGGCTAAT u3=TTGCAGAC  DS=45
+    MI 000000-0083386786  19 pairs  F2R1  u5=TTGCAGAC u3=CGGCTAAT  DS=19
 
-and CS = 606174-0083386786 (the lexicographically smaller MI) on all 128 records.
+and CS = 000000-0083386786 (the lexicographically smaller MI) on all 128 records.
 
 Run with:  pytest src/consensus/tests/unit
 """
@@ -112,7 +112,7 @@ def test_without_use_umi_there_is_no_cs(tmp_path):
     tags = read_tags(out)
     assert len(tags) == 128
     assert {t[TAGS.index("CS")] for t in tags.values()} == {None}
-    assert {t[TAGS.index("MI")] for t in tags.values()} == {"606174-0083386786"}
+    assert {t[TAGS.index("MI")] for t in tags.values()} == {"000000-0083386786"}
     assert {t[TAGS.index("DS")] for t in tags.values()} == {64}
 
 
@@ -154,7 +154,7 @@ def test_cluster_with_no_partner_gets_cs_equal_to_its_own_mi(tmp_path):
         pysam.AlignmentFile(str(one_strand), "wb", header=src.header) as dst,
     ):
         for read in src:
-            if read.has_tag("MI") and read.get_tag("MI") == "606174-0567298634":
+            if read.has_tag("MI") and read.get_tag("MI") == "000000-0567298634":
                 dst.write(read)
                 kept += 1
     assert kept == 90, kept  # the 45-pair F1R2 cluster
@@ -166,7 +166,7 @@ def test_cluster_with_no_partner_gets_cs_equal_to_its_own_mi(tmp_path):
     for key, vals in tags.items():
         mi, ds, cs = vals[0], vals[1], vals[2]
         assert ds == 45
-        assert cs == mi == "606174-0567298634", f"{key}: MI={mi} CS={cs}"
+        assert cs == mi == "000000-0567298634", f"{key}: MI={mi} CS={cs}"
 
 
 # --- assign_cs unit tests: the cross-strand rule itself -----------------------------
@@ -323,7 +323,7 @@ def test_pair_key_takes_the_fragment_ends_from_the_5_prime_ends(r1, r2, expected
 # this tool already does for MI. The fixture's two MI families are one F1R2 (45 pairs)
 # and one F2R1 (19 pairs) cluster.
 
-PO_BY_MI = {"606174-0567298634": "F1R2", "606174-0083386786": "F2R1"}
+PO_BY_MI = {"000000-0567298634": "F1R2", "000000-0083386786": "F2R1"}
 
 
 def read_po(path, tag="po"):

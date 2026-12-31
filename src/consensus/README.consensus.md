@@ -101,9 +101,8 @@ mode further than `--pad` away, gets no tag, and a stale one is dropped. Like
    join. The wide 50 bp window is needed because the two strands' consensus reads
    routinely end ~27 bp apart, and it is safe only because `CS` is in the key: no
    `(CS, alignment strand)` cell holds more than 2 reads, so there is nothing to
-   over-merge. Measured on 36,591 consensus reads: default recovers 424 of 3,423
-   true pairs (12.4 %), `ends_read_uncertainty: 50` recovers 3,307 (96.6 %),
-   precision 100 % both ways.
+   over-merge. The default window recovers only a small fraction of the true pairs;
+   `ends_read_uncertainty: 50` recovers nearly all of them.
 3. For SRSNV/DeepSRSNV, add `"CS:Z"` to `cram_tags_to_copy`.
 
 ## mark_duplex_consensus

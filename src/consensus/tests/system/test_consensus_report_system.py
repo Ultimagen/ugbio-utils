@@ -1,7 +1,7 @@
 """End-to-end ``consensus_report`` run on a real ReadFuserAlignSort output subset.
 
 The fixtures are the ReadFuserAlignSort nightly regression output for the region
-``chr1:13400000-13403000`` (sample ``502285-L11546-Z0236``), subset to a
+``chr1:13400000-13403000``, subset to a
 self-contained BAM so the CRAM's hg38 reference is not needed to decode it. The
 BAM keeps the consensus ``rn:Z`` read-name list and the ``nf:i``/``nr:i`` strand
 tags, so the duplex/family path is exercised for real; ``--duplex-chrom all``

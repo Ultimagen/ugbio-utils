@@ -65,10 +65,10 @@ POSITION_KEY_LEN = 3
 # Default is 0 (exact boundary match) so that --use-umi output is unchanged unless asked.
 DEFAULT_POSITION_TOLERANCE = 0
 
-# Default mate-search window for sharded mode. Measured on 606174-L15806-Z0229
-# (xGen pan-cancer, PE): 99.05% of pairs span <400 bp, 99.81% <500 bp, 99.90% <20 kb.
-# 2 kb is well past the real fragment distribution; the remaining 0.1% are chimeric
-# pairs, which the padded window cannot pair up (see "Sharded execution").
+# Default mate-search window for sharded mode. On PE targeted-capture libraries almost
+# all pairs span <500 bp, so 2 kb is well past the real fragment distribution; the rare
+# longer ones are chimeric pairs, which the padded window cannot pair up (see
+# "Sharded execution").
 MAX_MATE_DISTANCE = 2_000
 DEFAULT_SHARD_SIZE = 10_000_000
 # Safety valve only: with --regions the shards are the BED intervals themselves, and a
@@ -278,12 +278,11 @@ def _r1_is_reverse(r1: tuple, r2: tuple) -> bool:
     True when the pair is F2R1 rather than F1R2, i.e. R1 is the strand read in reverse.
 
     This is the FLAG bit, not "R1 starts to the right of R2", which looks equivalent and
-    is not: on this library the two disagree for 10.5 % of pairs (94,030 of 899,185 in the
-    first 2 M records of 606174-L15806-Z0229), 77,591 of them F2R1 pairs, and 65,199 with
-    both mates starting at the *same* position. Fragments shorter than the read length
+    is not: the two disagree for roughly a tenth of pairs, mostly F2R1, often with both
+    mates starting at the *same* position. Fragments shorter than the read length
     dovetail, so the reverse mate can start at or before the forward one. A variant of
-    assign_cs that used the positional proxy was measured, and lost 5,815 of the 55,884
-    cross-strand links this version finds.
+    assign_cs that used the positional proxy lost about a tenth of the cross-strand
+    links this version finds.
 
     Only assign_cs uses this. It is a property of the *pair*, not of the cluster: two
     pairs can share a dedup key and disagree here, because the key records
@@ -429,10 +428,9 @@ def assign_cs(
 
     The orientation term is not redundant, and measuring is what settled it. Dropping it
     -- i.e. grouping on `tuple(sorted((u5, u3)))`, which is simpler and needs no `orient`
-    argument -- linked 508 further pairs of clusters on a 12.7 M-record 606174 CRAM, and
-    416 of those 508 had *both* clusters on the same strand (278 FF, 138 RR), against a
-    100.0 % FR composition (55,884 / 55,884) for the links the orientation-aware rule
-    finds. A duplex molecule's two strands cannot share an orientation, so those are
+    argument -- links further pairs of clusters, most of which have *both* clusters on the
+    same strand, whereas the links the orientation-aware rule finds are all FR.
+    A duplex molecule's two strands cannot share an orientation, so those are
     coincidences, not molecules -- and they are common because a library draws its UMIs
     from a fixed set of ~32, which makes an (A, B) / (B, A) collision at one position
     unremarkable.
@@ -809,12 +807,10 @@ def write_with_mi(  # noqa: PLR0913
 # joining a cluster. This holds even when one padded window happens to contain both mates,
 # because the shard that emits the other mate may not, and the two mates of a pair must
 # never be tagged differently. That only changes the output if two such far-apart pairs share a
-# key, since a lone pair is a DS=1 singleton in whole-file mode too. Measured on
-# 606174-L15806-Z0229 against whole-file output over the same reads: at pad=20 kb, 4
-# clusters / 58 of 13,886,714 reads (0.0004%); at the pad=2 kb default with the panel
-# BED as shards, 32 clusters / 416 of 12,670,749 reads (0.003%). Every one of those 208
-# pairs spans 6.3-6.6 kb, i.e. far outside the fragment distribution -- chimeric pairs
-# that the consensus caller would not fuse anyway.
+# key, since a lone pair is a DS=1 singleton in whole-file mode too. Against whole-file
+# output over the same reads, only a few reads in 100,000 differ, all from pairs spanning
+# several kb, i.e. far outside the fragment distribution -- chimeric pairs that the
+# consensus caller would not fuse anyway.
 #
 # A second difference when --regions is given: shard k emits the reads that overlap it and
 # start at or after shard k-1's end, so a read reaching into an interval from upstream is
@@ -867,8 +863,8 @@ def build_shards(
 
     With --regions the shards ARE the target intervals. Slicing a targeted panel on a
     fixed bp grid instead is hopeless: coverage spans four orders of magnitude between
-    on- and off-target, so on 606174 a single 2 Mb shard held 12.67 M of 13.9 M reads
-    and the parallel run was no faster than the serial one. One shard per target gives
+    on- and off-target, so a single 2 Mb shard can hold most of the reads, leaving the
+    parallel run no faster than the serial one. One shard per target gives
     ~1000 tasks whose cost tracks their read count, which a dynamically scheduled pool
     can actually balance.
     """
