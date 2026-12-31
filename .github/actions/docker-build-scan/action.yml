@@ -352,7 +352,8 @@ runs:
         # refer to must be present (and so was verified and searched above).
         find_member() { grep -m 1 -x -e "$1" -e "./$1" "${members}"; }
         refs() { local name; name=$(find_member "$1") && member_stream "${name}" | jq -er "$2"; }
-        if ! queue=$(refs index.json '.manifests[].digest'); then
+        # jq 1.6 exits 0 on empty input, so an empty result is checked too
+        if ! queue=$(refs index.json '.manifests[].digest') || [ -z "${queue}" ]; then
           echo "::error::Could not read the image index"
           errors=$((errors + 1))
         fi
