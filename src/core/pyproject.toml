@@ -60,6 +60,8 @@ convert_h5_to_json = "ugbio_core.convert_h5_to_json:main"
 collect_existing_metrics = "ugbio_core.collect_existing_metrics:main"
 generate_report = "ugbio_core.reports.report_utils:main"
 calculate_library_complexity = "ugbio_core.calculate_library_complexity:main"
+restore_ug_tags = "ugbio_core.restore_ug_tags:main"
+split_reads_for_alignment = "ugbio_core.split_reads_for_alignment:main"
 
 [tool.setuptools.package-data]
 "*" = [
