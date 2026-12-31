@@ -308,7 +308,13 @@ runs:
         while IFS= read -r member; do
           # No -q and no pipefail: grep reads the whole stream, so an early match cannot turn into a SIGPIPE status.
           # The three statuses are read explicitly instead.
-          member_stream "${member}" | zcat -f | grep -aF -f "${patterns}" > /dev/null
+          # OCI layers may also be zstd, which 'zcat -f' passes through unread with status 0: choose by the magic
+          # bytes (a zstd frame, or a skippable frame that may precede one). A failed read here shows up again below.
+          case "$(member_stream "${member}" 2> /dev/null | head -c 4 | od -An -tx1 | tr -d ' \n')" in
+            28b52ffd | 5?2a4d18) decompress=(zstd -dcq) ;;
+            *) decompress=(zcat -f) ;;
+          esac
+          member_stream "${member}" | "${decompress[@]}" | grep -aF -f "${patterns}" > /dev/null
           status=("${PIPESTATUS[@]}")
           searched=$((searched + 1))
           if [ "${status[2]}" = 0 ]; then
