@@ -31,7 +31,6 @@ duplicates of a call.
 import argparse
 import sys
 from dataclasses import dataclass
-from multiprocessing import Pool
 
 import numpy as np
 import pandas as pd
@@ -47,6 +46,7 @@ from ugbio_cnv.cnv_candidate_utils import (
 )
 from ugbio_cnv.cnv_vcf_consts import CNV_SOURCE_PAIR
 from ugbio_cnv.depth_cnv_caller import read_sex_chromosomes
+from ugbio_cnv.worker_pool import map_in_processes
 from ugbio_core.logger import logger
 
 
@@ -93,8 +93,7 @@ def stream_pairs(alignment: str, reference: str, contigs: list[str], p: PairPara
 
     One process per contig (threads in parallel). Mates on opposite strands only: same-strand pairs are inversion-like.
     """
-    with Pool(max(1, threads)) as pool:
-        parts = pool.map(_contig_pairs, [(alignment, reference, c, p) for c in contigs])
+    parts = map_in_processes(_contig_pairs, [(alignment, reference, c, p) for c in contigs], threads)
     rows = [r for part in parts for r in part]
     return pd.DataFrame(rows, columns=["chrom", "left_start", "left_end", "right_start", "right_end", "svtype"])
 

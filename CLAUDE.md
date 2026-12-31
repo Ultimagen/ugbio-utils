@@ -334,6 +334,7 @@ gh run view <run-id>
 - `merge_cnv_sv.py` - Merge CNV calls with SV (GRIDSS) calls (combines the VCFs: headers, source tags; then collapses)
 - `process_cnvs.py`, `add_cipos.py` - Process CNV calls from cn.mops / FREEC to VCF; add CIPOS (cn.mops workflows)
 - `bicseq2_post_processing.py`, `annotate_FREEC_segments.py` - Post-processing
+- `worker_pool.py` - `map_in_processes`: use it instead of `multiprocessing.Pool`, which hangs forever when a worker is killed (out of memory)
 - `depth_cnv_caller.py`, `split_read_candidates.py`, `pair_candidates.py`, `cnmops_candidates.py`, `cnv_candidate_utils.py`, `breakpoint_refinement.py`, `depth_annotation.py` - Cohort-free depth CNV caller (100 bp mosdepth depth, weighted PELT, one call per event, split-read candidates, breakpoint refinement); filtered by FilterVCF with a `cnv` model (features: `ugbio_filtering.transformers.CNV_INFO_FIELDS`), then `collapse_cnv_calls.py` merges overlapping PASS calls of the same type
 
 **Entry Points:** 21

@@ -57,6 +57,76 @@ def candidates(rows: list[tuple]) -> pd.DataFrame:
     )
 
 
+def _split_read_bam(path: str, reads: list[tuple]) -> str:
+    """BAM of split reads (name, ((start, cigar) of the primary alignment, (start, cigar) of the supplementary))."""
+    header = pysam.AlignmentHeader.from_dict({"HD": {"SO": "coordinate"}, "SQ": [{"SN": "chr1", "LN": 5_000_000}]})
+    records = []
+    for name, primary, supplementary in reads:
+        for (start, cigar), flag in ((primary, 0), (supplementary, 0x800)):
+            r = pysam.AlignedSegment(header)
+            r.query_name, r.flag, r.reference_id, r.reference_start = name, flag, 0, start
+            r.mapping_quality, r.cigarstring, r.query_sequence = 60, cigar, "A" * 200
+            records.append(r)
+    with pysam.AlignmentFile(path, "wb", header=header) as out:
+        for r in sorted(records, key=lambda x: x.reference_start):
+            out.write(r)
+    pysam.index(path)
+    return path
+
+
+class TestStreamJunctions:
+    def test_windows_give_the_same_junctions_as_the_whole_contig(self, tmp_path, monkeypatch):
+        """Each junction is found once, whichever windows its two pieces are in."""
+        fasta = tmp_path / "ref.fa"
+        fasta.write_text(">chr1\n" + "A" * 100 + "\n")
+        bam = _split_read_bam(
+            str(tmp_path / "s.bam"),
+            [
+                (name, (first, "100M100S"), (second, "100S100M"))
+                for name, first, second in (
+                    ("same_window", 10_000, 12_000),
+                    ("supp_overlaps_window_edge", 95_000, 99_950),
+                    ("next_window", 199_000, 201_000),
+                    ("dup_across_windows", 420_000, 310_000),
+                    ("many_windows_apart", 1_000_000, 1_990_000),
+                    ("too_long", 1_000_000, 2_100_101),
+                    ("too_short", 50_000, 50_300),
+                )
+            ],
+        )
+        expected = [
+            ("chr1", 10_100, 12_000, "DEL"),
+            ("chr1", 95_100, 99_950, "DEL"),
+            ("chr1", 199_100, 201_000, "DEL"),
+            ("chr1", 310_000, 420_100, "DUP"),
+            ("chr1", 1_000_100, 1_990_000, "DEL"),
+        ]
+        for window in (100_000, 10_000_000):
+            monkeypatch.setattr(src, "WINDOW_SIZE", window)
+            j = src.stream_junctions(bam, str(fasta), ["chr1"], cu.CandidateParams(), threads=2)
+            assert sorted(j[["chrom", "start", "end", "svtype"]].itertuples(index=False, name=None)) == expected
+            assert (j["len"] == j["end"] - j["start"]).all()
+
+    @pytest.mark.parametrize(
+        ("primary", "supplementary", "junction"),
+        [
+            # the supplementary alignment starts in the first window and ends 20 kb into the second one
+            ((1_119_998, "100S100M"), (99_999, "50M20000D50M100S"), (120_099, 1_119_998, "DEL")),
+            # the primary alignment starts 1.02 Mb before the supplementary one, and ends 1 Mb before it
+            ((1_000_000, "50M20000D50M100S"), (2_020_000, "100S100M"), (1_020_100, 2_020_000, "DEL")),
+        ],
+    )
+    def test_alignment_with_a_long_deletion(self, tmp_path, monkeypatch, primary, supplementary, junction):
+        """A junction of almost max_len is found although one of its alignments spans 20 kb of the reference."""
+        fasta = tmp_path / "ref.fa"
+        fasta.write_text(">chr1\n" + "A" * 100 + "\n")
+        bam = _split_read_bam(str(tmp_path / "s.bam"), [("r", primary, supplementary)])
+        for window in (100_000, 10_000_000):
+            monkeypatch.setattr(src, "WINDOW_SIZE", window)
+            j = src.stream_junctions(bam, str(fasta), ["chr1"], cu.CandidateParams(), threads=1)
+            assert list(j[["start", "end", "svtype"]].itertuples(index=False, name=None)) == [junction]
+
+
 class TestClustering:
     def test_cluster_and_minimum_reads(self):
         j = pd.DataFrame(
