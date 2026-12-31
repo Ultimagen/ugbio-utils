@@ -223,6 +223,16 @@ class TestHeader:
         assert lines[9:] == ["@CO\tinput comment"]
         assert renamed == {"samtools": "samtools.in"}
 
+    @pytest.mark.parametrize("kept_first", [True, False])
+    def test_new_program_id_is_not_another_input_id(self, ref_dict, kept_first):
+        programs = ["@PG\tID:samtools.in\tPN:samtools\n", "@PG\tID:samtools\tPN:samtools\tPP:samtools.in\n"]
+        input_header = "@RG\tID:rg1\n" + "".join(programs if kept_first else programs[::-1])
+        text, renamed = build_header(ALIGNED_HEADER, input_header, ref_dict)
+        ids = [line.split("\t")[1] for line in text.splitlines() if line.startswith("@PG")]
+        assert len(ids) == len(set(ids))
+        assert renamed == {"samtools": "samtools.in1"}
+        assert "@PG\tID:samtools.in1\tPN:samtools\tPP:samtools.in\n" in text
+
     def test_renamed_program_ids_stay_unique(self, ref_dict):
         input_header = (
             "@RG\tID:rg1\n"

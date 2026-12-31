@@ -86,13 +86,15 @@ def _read_group_lines(input_text: str, aligned_text: str) -> list[str]:
 def _rename_colliding_programs(input_lines: list[str], used_ids: set[str | None]) -> tuple[list[str], dict[str, str]]:
     """Rename the input @PG IDs that the aligned BAM also uses (x -> x.in, x.in1, ...), including in PP."""
     renamed: dict[str, str] = {}
-    for line in input_lines:
-        program_id = _header_field(line, "ID")
-        if program_id in used_ids or program_id in renamed.values():
+    input_ids = [_header_field(line, "ID") for line in input_lines]
+    taken_ids = used_ids.union(input_ids)  # a new ID must also differ from the input IDs that are kept
+    for program_id in input_ids:
+        if program_id in used_ids:
             new_id, i = f"{program_id}.in", 1
-            while new_id in used_ids or new_id in renamed.values():
+            while new_id in taken_ids:
                 new_id, i = f"{program_id}.in{i}", i + 1
             renamed[program_id] = new_id
+            taken_ids.add(new_id)
     lines = [
         "\t".join(
             field[:3] + renamed[field[3:]] if field[:3] in ("ID:", "PP:") and field[3:] in renamed else field
