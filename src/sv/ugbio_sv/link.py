@@ -4,7 +4,7 @@
    interval, and set REF to the reference base at the new position.
 2. Filter each call: af (allele fraction TAF below 0.005), imprecise, LongPolyC (a single breakend with 16 C or
    16 G in its inserted bases), strand_bias (a DEL/DUP shorter than 1000 bp with more than 95% of its supporting
-   reads on one strand) and cohortMinSize (DEL/DUP/INS shorter than 30 bp).
+   reads on one strand) and cohortMinSize (DEL/DUP/INS shorter than --min_event_size, default 30 bp).
 3. Find the links between calls: a shared assembly contig (asm), an insertion made of two single breakends
    (bebeins) or of a breakpoint and a single breakend (bpbeins), a simple inversion (inv), a double strand break
    (dsb), and equivalent calls (eqv: the same sequence at the same place).
@@ -206,10 +206,12 @@ class Linker:
         records: list[pysam.VariantRecord],
         reference: pysam.FastaFile,
         min_qual: float = MIN_QUAL,
+        min_event_size: int = MIN_EVENT_SIZE,
     ):
         self.header = header
         self.reference = reference
         self.min_qual = min_qual
+        self.min_event_size = min_event_size
         check_breakends(records)
         names = {r.id for r in records}
         # hard filter unpaired breakpoints
@@ -279,7 +281,7 @@ class Linker:
 
     def breakend_filters(self, singles: list[BreakendRange]) -> None:
         """TAF and the filters of single breakends: af, imprecise, LongPolyC (16 C or 16 G in the inserted bases) and
-        cohortMinSize (fewer than MIN_EVENT_SIZE inserted bases)."""
+        cohortMinSize (fewer than min_event_size inserted bases)."""
         for b in singles:
             rec = self.records[b.rec]
             af = self._af(rec, "BVF", include_ref_pair=True)
@@ -291,13 +293,13 @@ class Linker:
                 f.append("imprecise")
             if "C" * 16 in b.ins_seq or "G" * 16 in b.ins_seq:
                 f.append("LongPolyC")
-            if len(b.ins_seq) < MIN_EVENT_SIZE:
+            if len(b.ins_seq) < self.min_event_size:
                 f.append("cohortMinSize")
             self.filters[rec.id] = f
 
     def breakpoint_filters(self, breakpoints: list[BreakendRange]) -> None:
         """TAF (this side, partner side) and the filters of breakpoints: strand_bias (short DEL/DUP with a strand bias
-        above MAX_ALLOWABLE_SHORT_EVENT_STRAND_BIAS) and cohortMinSize (DEL/DUP/INS shorter than MIN_EVENT_SIZE).
+        above MAX_ALLOWABLE_SHORT_EVENT_STRAND_BIAS) and cohortMinSize (DEL/DUP/INS shorter than min_event_size).
         REFPAIR is left out of the AF of short DEL/DUP."""
         by_name = {b.name: b for b in breakpoints}
         af = {}
@@ -314,7 +316,7 @@ class Linker:
                 f.append("strand_bias")
             event = _gridss_event_type(b, p)
             svlen = abs(b.start - p.start) + len(b.ins_seq) + (-1 if event in ("DEL", "INS") else 1)
-            if event in ("DEL", "DUP", "INS") and svlen < MIN_EVENT_SIZE:
+            if event in ("DEL", "DUP", "INS") and svlen < self.min_event_size:
                 f.append("cohortMinSize")
             self.filters[rec.id] = f
 
@@ -620,7 +622,7 @@ def run(args: argparse.Namespace) -> str:
     with pysam.VariantFile(args.input) as vcf:
         header, records = vcf.header, list(vcf)
     reference = pysam.FastaFile(args.ref)
-    linker = Linker(header, records, reference, args.min_qual)
+    linker = Linker(header, records, reference, args.min_qual, args.min_event_size)
     out = linker.run()
     path = write_vcf(args.fulloutput, header, out)
     logger.info("%d records written to %s", len(out), path)
@@ -638,6 +640,13 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         default=MIN_QUAL,
         help="Minimum QUAL of the final filter; calls below it get FILTER qual unless rescued by a link "
         "(single breakends: x1000/350). Default %(default)s",
+    )
+    p.add_argument(
+        "--min_event_size",
+        type=int,
+        default=MIN_EVENT_SIZE,
+        help="DEL/DUP/INS shorter than this (single breakends: fewer inserted bases) get FILTER cohortMinSize. "
+        "Default %(default)s",
     )
     return p.parse_args(argv)
 

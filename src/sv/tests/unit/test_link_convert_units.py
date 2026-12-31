@@ -231,3 +231,80 @@ def test_align_breakpoint_with_colon_in_partner_contig(reference):
 @pytest.mark.parametrize("alt", ["ACGTAC[chr1:1001[", "ACGTAC[chrUn_KI270742v1:1001[", "]HLA-A*01:01:01:1001]ACGTAC"])
 def test_convert_insertion_alt_drops_any_partner_location(alt):
     assert convert._insertion(alt)[0] == "ACGTAC"
+
+
+def test_convert_types_a_net_loss_delins_as_deletion(tmp_path, reference):
+    """A delins whose inserted bases are at least half the net change (simple type INS) is written as a DEL with the
+    deleted bases in REF and the inserted ones in ALT; a pure insertion stays an INS."""
+    inserted = "ACGT" * 8  # 32 bases replace 80: net -48
+    insertion = "CGTA" * 10
+    vcf = tmp_path / "linked.vcf"
+    vcf.write_text(
+        "\n".join(
+            [
+                *HEADER,
+                *(
+                    "\t".join(r.split())
+                    for r in (
+                        f"chr1 1000 do A A{inserted}[chr1:1081[ 100 PASS MATEID=dh;SVTYPE=BND",
+                        f"chr1 1081 dh A ]chr1:1000]{inserted}A 100 PASS MATEID=do;SVTYPE=BND",
+                        f"chr1 5000 io A A{insertion}[chr1:5001[ 100 PASS MATEID=ih;SVTYPE=BND",
+                        f"chr1 5001 ih A ]chr1:5000]{insertion}A 100 PASS MATEID=io;SVTYPE=BND",
+                    )
+                ),
+            ]
+        )
+        + "\n"
+    )
+    out = str(tmp_path / "converted.vcf")
+    convert.run(
+        convert.parse_args(["--input_vcf", str(vcf), "--output_vcf", out, "--reference", reference.filename.decode()])
+    )
+    with pysam.VariantFile(out) as converted:
+        recs = {r.id: r for r in converted}
+    assert set(recs) == {"do", "io"}
+    delins = recs["do"]
+    assert (delins.info["SVTYPE"], delins.info["SVLEN"]) == ("DEL", (-48,))
+    assert delins.ref == "A" * 81
+    assert delins.alts == ("A" + inserted,)
+    assert delins.stop == 1080
+    assert (recs["io"].info["SVTYPE"], recs["io"].info["SVLEN"]) == ("INS", (40,))
+
+
+def _min_size_vcf(tmp_path):
+    """A 25 bp deletion as a breakpoint, with the FORMAT and INFO fields that the filters read."""
+    vcf = tmp_path / "deletion.vcf"
+    header = [
+        *HEADER[:-1],
+        '##INFO=<ID=TAF,Number=.,Type=Float,Description="x">',
+        '##INFO=<ID=SB,Number=1,Type=Float,Description="x">',
+        *(f'##FORMAT=<ID={k},Number=1,Type=Integer,Description="x">' for k in ("VF", "REF", "REFPAIR")),
+        HEADER[-1] + "\tFORMAT\ts1",
+    ]
+    records = (
+        "chr1 1000 do A A[chr1:1026[ 500 PASS MATEID=dh;SVTYPE=BND VF:REF:REFPAIR 10:10:0",
+        "chr1 1026 dh A ]chr1:1000]A 500 PASS MATEID=do;SVTYPE=BND VF:REF:REFPAIR 10:10:0",
+    )
+    vcf.write_text("\n".join([*header, *("\t".join(r.split()) for r in records)]) + "\n")
+    return str(vcf)
+
+
+@pytest.mark.parametrize(("min_event_size", "filtered"), [(None, True), (20, False)])
+def test_link_min_event_size(tmp_path, reference, min_event_size, filtered):
+    """A 25 bp deletion is below the default minimum event size (30): FILTER cohortMinSize, not with 20."""
+    with pysam.VariantFile(_min_size_vcf(tmp_path)) as vcf:
+        recs = list(vcf)
+    args = () if min_event_size is None else (min_event_size,)
+    linker = link.Linker(vcf.header, recs, reference, 300, *args)
+    linker.breakpoint_filters(breakpoint_breakends(linker.records))
+    assert ("cohortMinSize" in linker.filters["do"]) is filtered
+
+
+@pytest.mark.parametrize(("extra", "kept"), [((), False), (("--min_event_size", "20"), True)])
+def test_convert_min_event_size(tmp_path, reference, extra, kept):
+    """sv_convert removes events shorter than --min_event_size (default 30)."""
+    out = str(tmp_path / "converted.vcf")
+    args = ["--input_vcf", _min_size_vcf(tmp_path), "--output_vcf", out, "--reference", reference.filename.decode()]
+    convert.run(convert.parse_args([*args, *extra]))
+    with pysam.VariantFile(out) as converted:
+        assert [r.id for r in converted] == (["do"] if kept else [])

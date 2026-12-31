@@ -29,6 +29,7 @@ stronger side's.
 | `sv_check_read_quality` | The chimeric read rate (PCT_CHIMERAS) of a CRAM/BAM, as JSON; fails above `--max_chimeric_rate` (the pipeline's read quality gate) |
 | `sv_link` | Link breakends into events and apply the final germline filters (replaces GRIDSS `link_breakpoints.R`) |
 | `sv_convert` | Convert a linked (germline) or GRIPSS (somatic) VCF to DEL/INS/DUP/BND records (replaces GRIDSS `convert_vcf_format.R`) |
+| `sv_rescue_reads` | Place the unmapped reads of assembled insertions on the reference, for read-to-haplotype matching |
 
 ## Installation
 
@@ -36,8 +37,8 @@ stronger side's.
 pip install ugbio-sv
 ```
 
-The SV pipeline runs it from the `ugbio_sv` docker image (Python 3.10 or later; it needs pysam, numpy, parasail and
-biopython).
+The SV pipeline runs it from the `ugbio_sv` docker image (Python 3.10 or later; it needs pysam, numpy, parasail,
+biopython and mappy).
 
 ## Usage
 
@@ -80,11 +81,26 @@ Compared with the R scripts, `sv_link` writes each FILTER once and never next to
 writes as `imprecise;PASS`, one side passing, is PASS), gives each linked insertion the summed QUAL of its own two
 sides, names the contig in the joined ALT of two linked single breakends on chrX/chrY, can number the equivalent
 links (`eqv<n>`) in another order and declares only the FILTERs it writes; `sv_convert` writes the same records and
-values. The VCFs are written with
+values, except that a deletion-insertion with a net loss, which R writes as an INS with a negative SVLEN, is a DEL
+with the deleted bases in REF and the inserted bases in ALT. The VCFs are written with
 pysam: empty `LOCAL_LINKED_BY` / `REMOTE_LINKED_BY` are left out, an INS END equal to POS is not written, floats have
 6 significant digits, and the input header lines are kept.
 
 They need no R or Bioconductor and run in seconds to a few minutes on a WGS sample.
+
+```bash
+sv_rescue_reads --input sample.cram --assembly sample.realigned_assembly.bam \
+    --reference Homo_sapiens_assembly38.fasta --output_bam sample.rescued.bam --threads 4
+```
+
+`sv_rescue_reads` aligns the unplaced unmapped reads of the input (minimap2, pairs as pairs, cheap long gaps) to the
+assembled haplotypes that carry an insertion of at least 50 bases or a soft clip of at least 30 bases. A read whose
+primary alignment overlaps a haplotype's novel sequence by at least 30 bases with MAPQ 20 or more is written on the
+reference, unpaired, through the haplotype's alignment (the novel bases are an insertion, or a soft clip at a read
+end), with the input read group and NM. Of a CRAM it copies only the header and the unplaced containers, by the byte
+offsets of the index (`--input_index`, default the input name + `.crai`). `--index_reference` also aligns to the
+reference (about 20 GB more memory for hg38). A 40x HG002 WGS: about 2.1 million unmapped reads, 16 thousand rescued,
+2 minutes and 1.6 GB.
 
 ## Output fields
 
