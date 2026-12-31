@@ -153,7 +153,7 @@ analyze_cnv_breakpoint_reads \
 ```
 
 - An everted (RF) pair is DUP evidence and an FR pair DEL evidence, if the pair starts in the start window and ends in the end window.
-- A pair must span at least `--min-pair-span` bases (template length, default 800). Its alignment must have MAPQ of at least `--min-pair-mapping-quality` (default 20).
+- A pair must span at least `--min-pair-span` bases (template length, default 800; `pair_cnv_candidates` has the same option, give both the same value). Its alignment must have MAPQ of at least `--min-pair-mapping-quality` (default 20).
 - With `--output-bam`, pair mates get read group `PAIR`, apart from the split reads (`DUP` / `DEL`).
 
 #### `merge_cnv_sv`
