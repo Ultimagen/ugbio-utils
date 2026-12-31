@@ -50,6 +50,10 @@ inputs:
     description: "BuildKit cache export (docker/build-push-action cache-to). Use 'none' to disable; exporting a large image to the GitHub Actions cache can dominate the build time"
     required: false
     default: "type=gha,mode=max"
+  direct-oci:
+    description: "'true': do not load the image into the runner's Docker. BuildKit writes an OCI layout directory (RUNNER_TEMP/image-oci), the scans read it, and the caller pushes that exact directory (e.g. with skopeo). Saves the load into the Docker daemon and the docker save"
+    required: false
+    default: "false"
   ignore-unfixed:
     description: "Ignore unfixed vulnerabilities (default: false)"
     required: false
@@ -135,15 +139,38 @@ runs:
         file: ${{ inputs.docker-file }}
         target: ${{ inputs.docker-target }}
         provenance: false
-        load: true
+        load: ${{ inputs.direct-oci != 'true' }}
         push: false
-        tags: ${{ inputs.tags }}
+        outputs: ${{ inputs.direct-oci == 'true' && format('type=oci,tar=false,dest={0}/image-oci', runner.temp) || '' }}
+        tags: ${{ inputs.direct-oci == 'true' && inputs.scan-ref || inputs.tags }}
         cache-from: ${{ inputs.cache-from != 'none' && inputs.cache-from || '' }}
         cache-to: ${{ inputs.cache-to != 'none' && inputs.cache-to || '' }}
         secrets: |
           github_token=${{ inputs.github-token }}
         build-args: ${{ inputs.build-args }}
         labels: ${{ inputs.labels }}
+
+    # Trivy, Syft and the token check each used to export the image from the Docker daemon (docker save
+    # is the dominant cost for a multi-GB image). Export once; all three read this archive.
+    # A shell redirect, not 'docker save -o', which is 2-3x slower.
+    - name: Export the image once for the scans
+      id: archive
+      if: steps.build.outcome == 'success'
+      shell: bash
+      env:
+        SCAN_REF: ${{ inputs.scan-ref }}
+        DIRECT_OCI: ${{ inputs.direct-oci }}
+      run: |
+        if [ "${DIRECT_OCI}" = true ]; then
+          # BuildKit already wrote the image; nothing to export
+          path="${RUNNER_TEMP}/image-oci"
+          du -sh "${path}"
+        else
+          path="${RUNNER_TEMP}/image.tar"
+          docker save "${SCAN_REF}" > "${path}"
+          ls -l "${path}"
+        fi
+        echo "path=${path}" >> "${GITHUB_OUTPUT}"
 
     - name: Run Trivy to scan built image
       id: trivy-image
@@ -155,7 +182,7 @@ runs:
         TRIVY_SECRET_CONFIG: ${{ github.action_path }}/trivy-secret.yaml
       with:
         scan-type: 'image'
-        image-ref: ${{ inputs.scan-ref }}
+        input: ${{ steps.archive.outputs.path }}
         vuln-type: 'os,library'
         severity: 'CRITICAL,HIGH'
         scanners: 'vuln,secret'
@@ -174,9 +201,11 @@ runs:
       env:
         SCAN_REF: ${{ inputs.scan-ref }}
         SYFT_IMAGE: ${{ inputs.syft-image }}
+        IMAGE_PATH: ${{ steps.archive.outputs.path }}
+        SYFT_SCHEME: ${{ inputs.direct-oci == 'true' && 'oci-dir' || 'docker-archive' }}
       run: |
-        docker run --rm -v /var/run/docker.sock:/var/run/docker.sock -v "${PWD}:/out" \
-          "${SYFT_IMAGE}" "docker:${SCAN_REF}" -q -o syft-json=/out/sbom.json
+        docker run --rm -v "${IMAGE_PATH}:/image:ro" -v "${PWD}:/out" \
+          "${SYFT_IMAGE}" "${SYFT_SCHEME}:/image" -q -o syft-json=/out/sbom.json
 
     - name: Date for the Grype database cache key
       id: grype-db-date
@@ -228,20 +257,131 @@ runs:
       env:
         TOKEN: ${{ inputs.github-token }}
         SCAN_REF: ${{ inputs.scan-ref }}
+        IMAGE_PATH: ${{ steps.archive.outputs.path }}
       run: |
         [ -n "${TOKEN}" ] || exit 0
+        # shell: bash runs with -e and pipefail. This script reads every exit status itself (grep exits 1 for
+        # "no match", and PIPESTATUS must be read after the pipeline), so neither may abort it half way.
+        set +e +o pipefail
+        archive="${IMAGE_PATH}"
+        summary_caution() { { echo ""; echo "### Build token check"; echo "> [!CAUTION]"; echo "> **$1; push blocked.**"; } >> "${GITHUB_STEP_SUMMARY}"; }
+
+        # Fail closed. Only "every member was read and searched, and grep found nothing" counts as clean:
+        # a missing, truncated or damaged archive, a failed extraction, a corrupt layer or a grep error must
+        # never read as "token not found".
+        members=$(mktemp -p "${RUNNER_TEMP}")
+        patterns=$(mktemp -p "${RUNNER_TEMP}")
+        trap 'rm -f "${members}" "${patterns}"' EXIT
+        if [ -z "${archive}" ] || [ ! -e "${archive}" ]; then
+          echo "::error::Image archive missing; cannot check for the build token"
+          summary_caution "The image archive is missing"
+          exit 1
+        fi
+        if [ -d "${archive}" ]; then
+          # %P: path relative to the start directory; the subshell's status is find's own
+          (cd "${archive}" && find . -type f -printf '%P\n') > "${members}"
+          list_rc=$?
+          member_stream() { cat "${archive}/$1"; }
+        else
+          tar -tf "${archive}" > "${members}.all" && grep -v '/$' "${members}.all" > "${members}"
+          list_rc=$?
+          rm -f "${members}.all"
+          member_stream() { tar -xOf "${archive}" -- "$1"; }
+        fi
+        if [ "${list_rc}" != 0 ] || [ "$(wc -l < "${members}")" -lt 2 ]; then
+          echo "::error::Could not list the image archive (status ${list_rc}, $(wc -l < "${members}") members); cannot check for the build token"
+          summary_caution "The image archive could not be read"
+          exit 1
+        fi
+
         encoded=$(printf 'x-access-token:%s' "${TOKEN}" | base64 -w0)
-        dir=$(mktemp -d -p "${RUNNER_TEMP}")
-        docker save "${SCAN_REF}" | tar -xf - -C "${dir}"
+        { printf '%s\n' "${TOKEN}"; printf '%s\n' "${encoded}"; } > "${patterns}"
+        if [ -z "${encoded}" ] || [ ! -s "${patterns}" ]; then
+          echo "::error::Could not prepare the token patterns"
+          summary_caution "The token check could not be prepared"
+          exit 1
+        fi
+
         found=0
-        for layer in $(find "${dir}" -type f); do
-          if zcat -f "${layer}" | grep -aF -e "${TOKEN}" -e "${encoded}" > /dev/null; then
-            echo "::error::Build token found in image layer ${layer#"${dir}"/}"
-            found_layers+="- \`${layer#"${dir}"/}\`"$'\n'
+        errors=0
+        searched=0
+        verified=0
+        while IFS= read -r member; do
+          # A truncated or altered uncompressed layer still reads cleanly. Layers and configs are stored under
+          # their SHA-256 digest, so compare each with its name. Anything else that is not known image metadata
+          # cannot be verified, and fails the check.
+          case "${member#./}" in
+            blobs/sha256/*)
+              digest=$(member_stream "${member}" | sha256sum | cut -d ' ' -f 1)
+              if [ "${digest}" = "${member##*/}" ]; then
+                verified=$((verified + 1))
+              else
+                echo "::error::${member} does not match its digest (got ${digest}); it is damaged or incomplete"
+                errors=$((errors + 1))
+              fi
+              ;;
+            index.json | manifest.json | oci-layout | repositories) ;;
+            *)
+              echo "::error::Cannot verify ${member}: not a SHA-256 blob or known image metadata"
+              errors=$((errors + 1))
+              ;;
+          esac
+          # No -q and no pipefail: grep reads the whole stream, so an early match cannot turn into a SIGPIPE status.
+          # The three statuses are read explicitly instead.
+          # OCI layers may also be zstd, which 'zcat -f' passes through unread with status 0: choose by the magic
+          # bytes (a zstd frame, or a skippable frame that may precede one). A failed read here shows up again below.
+          case "$(member_stream "${member}" 2> /dev/null | head -c 4 | od -An -tx1 | tr -d ' \n')" in
+            28b52ffd | 5?2a4d18) decompress=(zstd -dcq) ;;
+            *) decompress=(zcat -f) ;;
+          esac
+          member_stream "${member}" | "${decompress[@]}" | grep -aF -f "${patterns}" > /dev/null
+          status=("${PIPESTATUS[@]}")
+          searched=$((searched + 1))
+          if [ "${status[2]}" = 0 ]; then
+            echo "::error::Build token found in image layer ${member}"
+            found_layers+="- \`${member}\`"$'\n'
             found=1
+          elif [ "${status[2]}" = 1 ] && [ "${status[0]}" = 0 ] && [ "${status[1]}" = 0 ]; then
+            : # read, decompressed and searched; no match
+          else
+            echo "::error::Could not search ${member} (read ${status[0]}, decompress ${status[1]}, search ${status[2]})"
+            errors=$((errors + 1))
           fi
+        done < "${members}"
+        # A file that is missing altogether is never searched: everything that index.json and the manifests
+        # refer to must be present (and so was verified and searched above).
+        find_member() { grep -m 1 -x -e "$1" -e "./$1" "${members}"; }
+        refs() { local name; name=$(find_member "$1") && member_stream "${name}" | jq -er "$2"; }
+        # jq 1.6 exits 0 on empty input, so an empty result is checked too
+        if ! queue=$(refs index.json '.manifests[].digest') || [ -z "${queue}" ]; then
+          echo "::error::Could not read the image index"
+          errors=$((errors + 1))
+        fi
+        while [ -n "${queue}" ]; do
+          digest=${queue%%$'\n'*}
+          queue=${queue#"${digest}"}
+          queue=${queue#$'\n'}
+          # An index lists further manifests; a manifest lists its config and layers
+          if ! nested=$(refs "blobs/sha256/${digest#sha256:}" '(.manifests // empty | .[] | "manifest \(.digest)"), (.config // empty | "blob \(.digest)"), (.layers // empty | .[] | "blob \(.digest)")'); then
+            echo "::error::Manifest ${digest} is missing or unreadable"
+            errors=$((errors + 1))
+            continue
+          fi
+          while read -r kind child; do
+            if [ "${kind}" = manifest ]; then
+              queue+="${queue:+$'\n'}${child}"
+            elif ! find_member "blobs/sha256/${child#sha256:}" > /dev/null; then
+              echo "::error::The image refers to ${child}, which is missing"
+              errors=$((errors + 1))
+            fi
+          done <<< "${nested}"
         done
-        rm -rf "${dir}"
+        echo "Searched ${searched} archive file(s), ${verified} verified against their digest; ${errors} error(s)"
+
+        if [ "${errors}" != 0 ] || [ "${verified}" = 0 ]; then
+          summary_caution "The image could not be fully verified and searched for the build token (${errors} error(s))"
+          exit 1
+        fi
         {
           echo ""
           echo "### Build token check"
@@ -293,3 +433,9 @@ runs:
           --image "${SCAN_REF}" \
           --policy "${{ inputs.policy }}" \
           --github-step-summary "$GITHUB_STEP_SUMMARY"
+
+    - name: Remove the image archive
+      if: always()
+      shell: bash
+      # image-oci (direct-oci) is pushed by the caller afterwards, which removes it
+      run: rm -f "${RUNNER_TEMP}/image.tar"
