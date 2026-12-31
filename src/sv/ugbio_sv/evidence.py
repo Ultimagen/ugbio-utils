@@ -294,7 +294,7 @@ class Evidence:
 class ReadContext:
     """Per-record derived values shared by all evidence created from a record."""
 
-    __slots__ = ("record", "tid", "pos", "cigar", "seq", "negative", "read_len", "name")
+    __slots__ = ("record", "tid", "pos", "cigar", "seq", "negative", "read_len", "name", "support")
 
     def __init__(self, record: pysam.AlignedSegment):
         if any(op == HARD for op, _ in record.cigartuples):
@@ -308,6 +308,7 @@ class ReadContext:
         self.negative = record.is_reverse
         self.read_len = len(self.seq)
         self.name = record.query_name
+        self.support: AssemblySupport | None = None  # set by the first evidence of the record
 
 
 class EvidenceFactory:
@@ -417,6 +418,8 @@ class EvidenceFactory:
             location = location.clipped(self.ref.length(location.tid))
         record = ctx.record
         loc = location.local
+        if ctx.support is None:
+            ctx.support = AssemblySupport.from_record(record)
         strand = "-" if ctx.negative else "+"
         eid = f"{ctx.name}/{ctx.tid}:{ctx.pos}{strand}/{kind}{loc.direction}{side}"
         ev = Evidence(
@@ -436,7 +439,7 @@ class EvidenceFactory:
             record_pos=ctx.pos,
             record_cigar=ctx.cigar,
             local_ca_offset=end_clip(ctx.cigar) if ctx.negative else start_clip(ctx.cigar),
-            assembly=AssemblySupport.from_record(record),
+            assembly=ctx.support,
         )
         nominal_offset = local_end - 1 if loc.direction == FWD else local_start
         ev.contig_offset = self._contig_offset(ev, ctx, loc, nominal_offset)

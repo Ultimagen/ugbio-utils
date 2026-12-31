@@ -58,3 +58,20 @@ def test_deletion_span_floor_is_the_evidence_step_floor():
     from ugbio_cnv.analyze_cnv_breakpoint_reads import MIN_PAIR_SPAN
 
     assert pc.PairParams().min_span == MIN_PAIR_SPAN
+
+
+def test_min_pair_span_option_sets_the_pairs_selected(monkeypatch):
+    """--min-pair-span is the span floor of the deletion (FR) pairs; everted (duplication) pairs have none."""
+    fr, rf = 1 | 32 | 64, 1 | 16 | 64
+    reads = [("del900", fr, 900), ("del1500", fr, 1500), ("dup700", rf, 700)]
+    lines = [f"{n}\t{flag}\tchr1\t1000\t60\t100M\t=\t{900 + span}\t{span}" for n, flag, span in reads]
+    monkeypatch.setattr(pc, "samtools_lines", lambda *_args: iter(lines))
+    params = []
+    monkeypatch.setattr(pc, "pair_cnv_candidates", lambda *args: params.append(args[-1]))
+    argv = ["pair_cnv_candidates"]
+    for option in ("alignment", "reference-fasta", "input-vcf", "depth-mq0", "depth-mq20", "annotation", "output-vcf"):
+        argv += [f"--{option}", "x"]
+    pc.run(argv)
+    pc.run([*argv, "--min-pair-span", "1500"])
+    selected = [[(r[5], r[4] - r[1]) for r in pc._contig_pairs(("x", "x", "chr1", p))] for p in params]
+    assert selected == [[("DEL", 900), ("DEL", 1500), ("DUP", 700)], [("DEL", 1500), ("DUP", 700)]]

@@ -19,12 +19,12 @@ if TYPE_CHECKING:
 class Call:
     """A candidate breakend (``b`` suffix) or one side (``o``/``h``) of a breakpoint."""
 
-    record: pysam.VariantRecord
     id: str
     mate_id: str | None
     event: str | None
     score: float
     bs: Breakend | Breakpoint
+    homology: str = ""  # HOMSEQ of the candidate
     order: int = 0
     support: list[Evidence] = field(default_factory=list)
     owned: bool = True  # False: loaded only as an allocation competitor of the chunk's calls, not written

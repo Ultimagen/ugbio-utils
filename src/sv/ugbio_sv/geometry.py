@@ -14,6 +14,11 @@ from dataclasses import dataclass
 FWD = "f"
 BWD = "b"
 
+# Default --refpair_max_gap, the largest gap between the mates of a normal pair. REFPAIR leaves out the pairs with a
+# longer gap: chimeric pairs, and pairs that carry an event. AF leaves out REFPAIR for breakpoints shorter than this: a
+# pair spanning a short event looks normal whether or not it carries the variant
+REFPAIR_MAX_GAP = 1000
+
 # pysam CIGAR operation codes
 M, INS, DEL, REF_SKIP, SOFT, HARD, PAD, EQUAL, DIFF = range(9)
 _CIGAR_OP = {c: i for i, c in enumerate("MIDNSHP=X")}

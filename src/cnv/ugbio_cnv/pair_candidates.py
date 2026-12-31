@@ -5,11 +5,12 @@ pair_cnv_candidates:
   1. Per contig, in parallel, `samtools view -q 20 -F 0xF0C -f 0x1` streams the reads (no tags decoded) and the
      leftmost read of each pair with both mates mapped on the same chromosome and on opposite strands is kept,
      classified by the pair rule of the breakpoint evidence (analyze_cnv_breakpoint_reads.pair_svtype).
-     Forward read left, reverse mate right (FR) supports a deletion when the span (TLEN) is >= MIN_PAIR_SPAN, the
-     span floor of the breakpoint evidence (analyze_cnv_breakpoint_reads). Reverse read left, forward mate right
-     (RF, everted) supports a tandem duplication when the mate starts > min_rf_gap (50 bp) after the read: overlapping
-     short fragments also read RF, with the mates within ~50 bp. An everted pair lies inside the duplicated copy, so
-     its span is at most the duplication length and a span floor of 800 would miss the duplications below ~1 kb.
+     Forward read left, reverse mate right (FR) supports a deletion when the span (TLEN) is >= --min-pair-span, the
+     span floor of the breakpoint evidence (analyze_cnv_breakpoint_reads): give both tools the same value.
+     Reverse read left, forward mate right (RF, everted) supports a tandem duplication when the mate starts > min_rf_gap
+     (50 bp) after the read: overlapping short fragments also read RF, with the mates within ~50 bp. An everted pair
+     lies inside the duplicated copy, so its span is at most the duplication length and a span floor of 800 would miss
+     the duplications below ~1 kb.
   2. Pairs are clustered per chromosome and type when both the left reads' ends and the mates' starts agree within
      cluster_tol; clusters with >= min_pairs pairs and up to 1 Mb are kept. A deletion is the gap between the left
      reads' ends (90th percentile) and the mates' starts (10th percentile), the interval breakpoint refinement allows
@@ -183,6 +184,13 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
     parser.add_argument("--output-vcf", required=True, help="Output .vcf.gz")
     parser.add_argument("--contigs", nargs="+", default=None, help="Contigs (default: the contigs of the annotation)")
     parser.add_argument("--threads", type=int, default=8, help="Contigs processed in parallel")
+    parser.add_argument(
+        "--min-pair-span",
+        type=int,
+        default=MIN_PAIR_SPAN,
+        help="Minimum span (template length), in bases, of an FR read pair for it to support a deletion candidate; use "
+        "the analyze_cnv_breakpoint_reads value (default: %(default)s)",
+    )
     return parser.parse_args(argv)
 
 
@@ -198,6 +206,7 @@ def run(argv: list[str]):
         args.output_vcf,
         args.contigs,
         args.threads,
+        PairParams(min_span=args.min_pair_span),
     )
 
 

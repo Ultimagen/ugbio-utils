@@ -252,16 +252,41 @@ def _records(path):
         return [line.decode().rstrip("\n") for line in fh if not line.startswith(b"#")]
 
 
-def test_processes_give_the_single_process_records(tmp_path):
-    """Several events in several chunks: the merged records equal a single-process run, in the same order."""
-    s = make_synthetic(tmp_path, n_events=5)
-    one, three = tmp_path / "one.vcf", tmp_path / "three.vcf"
+@pytest.mark.parametrize("max_calls_per_chunk", [5000, 2])
+def test_processes_give_the_single_process_records(tmp_path, monkeypatch, max_calls_per_chunk):
+    """Several events in several chunks: the merged records equal a single-process run, in the same order. The number
+    of chunks follows the number of calls."""
+    monkeypatch.setattr(annotate, "CHUNKS_PER_PROCESS", 1)
+    monkeypatch.setattr(annotate, "MAX_CALLS_PER_CHUNK", max_calls_per_chunk)
+    s = make_synthetic(tmp_path, n_events=5, paired=True)
+    one, two = tmp_path / "one.vcf", tmp_path / "two.vcf"
     annotate.main(_argv(s, "--input", str(s["reads"]), "--output_vcf", str(one)))
-    annotate.main(_argv(s, "--input", str(s["reads"]), "--processes", "3", "--output_vcf", str(three)))
+    annotate.main(_argv(s, "--input", str(s["reads"]), "--processes", "2", "--output_vcf", str(two)))
     records = _records(one)
     assert len(records) == 10
     assert [r.split("\t")[2] for r in records] == [f"ev{k}{side}" for k in range(5) for side in "oh"]
-    assert _records(three) == records
+    assert _records(two) == records
+
+
+def test_no_calls_gives_a_header_only_vcf(synthetic):
+    s = synthetic
+    s["vcf"].write_text("".join(x for x in s["vcf"].open() if x.startswith("#")))
+    assert _annotate(s, "--processes", "2") == {}
+
+
+def test_each_window_is_read_once(tmp_path, monkeypatch):
+    """The coverage of each window with calls is read once, although only the last window stays in memory."""
+    windows = []
+    read_window = annotate.SampleCoverage._window
+
+    def spy(self, tid, first, last, fetch_start):
+        windows.append((tid, first, last))
+        return read_window(self, tid, first, last, fetch_start)
+
+    monkeypatch.setattr(annotate.SampleCoverage, "_window", spy)
+    _annotate(make_synthetic(tmp_path, n_events=5))
+    assert len(windows) == 5  # both sides of a 200 bp deletion share a window
+    assert windows == sorted(set(windows))
 
 
 @pytest.mark.parametrize("processes", ["1", "3"])
@@ -289,8 +314,52 @@ def test_paired_end_reference_pairs(tmp_path):
     for r in records:
         assert r.info["REF"] == r.samples[0]["REF"] == ref
         assert r.info["REFPAIR"] == r.samples[0]["REFPAIR"] == N_PAIR
-        # the 200 bp deletion is shorter than REFPAIR_MIN_EVENT_SIZE, so REFPAIR is left out of AF
+        # the 200 bp deletion is shorter than REFPAIR_MAX_GAP, so REFPAIR is left out of AF
         assert r.samples[0]["AF"][0] == pytest.approx(n_support / (n_support + ref), abs=1e-3)
+
+
+@pytest.mark.parametrize("gap", [annotate.REFPAIR_MAX_GAP, 1500])
+def test_discordant_pairs_are_not_reference_pairs(tmp_path, gap):
+    """REFPAIR counts forward-reverse pairs with up to refpair_max_gap between the mates, whatever the size of the
+    window they are read in."""
+    s = make_synthetic(tmp_path)
+    left_end = DEL_START - 50
+    with pysam.AlignmentFile(str(s["reads"])) as bam:
+        header, reads = bam.header, list(bam)
+    reverse, mate_reverse = 16, 32
+    for name, strands, mate_pos in (
+        ("normal", mate_reverse, left_end + gap),
+        ("far", mate_reverse, left_end + gap + 1),
+        ("FF", 0, left_end + 200),
+        ("RR", reverse | mate_reverse, left_end + 200),
+        ("RF", reverse, left_end + 200),
+    ):
+        reads.append(_record(header, name, 1 | 64 | strands, left_end - 99, "100M", "A" * 100, mate_pos=mate_pos))
+    _write_bam(s["reads"], header, reads)
+    for pad in (100, 2500):
+        windows = annotate.IntervalSet({0: [(DEL_START - pad, DEL_START + pad)]})
+        scan = annotate.SampleCoverage(
+            str(s["reads"]), str(s["fa"]), ["chr1"], windows, category=0, refpair_max_gap=gap
+        )
+        _, pairs = scan.spans(0, DEL_START, DEL_START)
+        scan.close()
+        assert [name for _, _, name in pairs] == ["normal"]
+
+
+@pytest.mark.parametrize("processes", ["1", "2"])
+def test_refpair_max_gap_option(tmp_path, processes):
+    """--refpair_max_gap sets which pairs REFPAIR counts and from which event size AF uses it."""
+    s = make_synthetic(tmp_path, paired=True)
+    support = N_SPLIT + N_INDEL
+    for max_gap in (DEL_END - DEL_START - 10, 5000):  # below and above the size of the deletion
+        records = _annotate(s, "--processes", processes, "--refpair_max_gap", str(max_gap)).values()
+        assert len(records) == 2
+        for r in records:
+            assert r.info["REFPAIR"] == N_PAIR
+            reference = N_REF + (N_PAIR if max_gap < DEL_END - DEL_START else 0)
+            assert r.samples[0]["AF"][0] == pytest.approx(support / (support + reference), abs=1e-3)
+        with pysam.VariantFile(str(s["out"])) as vcf:
+            assert f"at most {max_gap} bases apart" in vcf.header.info["REFPAIR"].description
 
 
 def _split_bam(path, parts):

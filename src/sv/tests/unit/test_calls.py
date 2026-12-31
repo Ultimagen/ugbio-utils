@@ -11,7 +11,7 @@ from ugbio_sv.geometry import BWD, FWD, Breakend, Breakpoint
 
 def _bp_call(cid, score, start, end):
     bp = Breakpoint(Breakend(0, BWD, start, start, end), Breakend(0, FWD, 100, 100, 100))
-    return Call(record=None, id=cid, mate_id=None, event=cid, score=score, bs=bp)
+    return Call(id=cid, mate_id=None, event=cid, score=score, bs=bp)
 
 
 def test_breakpoint_evidence_goes_to_the_highest_scoring_overlapping_call():
