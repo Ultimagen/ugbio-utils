@@ -23,6 +23,21 @@ RUN python -m build --outdir $OUT_DIR --wheel ./src/$MODULE_DIR
 # Install wheels — C extensions compile here, not in runtime
 RUN pip install ${OUT_DIR}/*.whl
 
+# featuremap-rs: Rust per-shard FeatureMap VCF -> filtered Parquet (src/featuremap/featuremap-rs, used with
+# `featuremap_to_dataframe --filtered-shards`). The toolchain and cmake (zlib-ng build of libz-sys, bundled htslib
+# 1.25 via hts-sys) stay in this stage; only the binary goes into the venv that is copied to the runtime image.
+# Built on this bookworm stage so it links against the runtime image's glibc.
+ARG RUST_TOOLCHAIN=1.97.1
+RUN apt-get update && apt-get install -y --no-install-recommends cmake && rm -rf /var/lib/apt/lists/*
+RUN wget -qO /tmp/rustup-init.sh https://sh.rustup.rs \
+    && sh /tmp/rustup-init.sh -y --no-modify-path --profile minimal --default-toolchain ${RUST_TOOLCHAIN} \
+    && rm /tmp/rustup-init.sh
+RUN $HOME/.cargo/bin/cargo build --release --locked \
+        --manifest-path ./src/$MODULE_DIR/featuremap-rs/Cargo.toml --target-dir /tmp/featuremap-rs-target \
+    && install -m 0755 /tmp/featuremap-rs-target/release/featuremap-rs /opt/venv/bin/featuremap-rs \
+    && rm -rf /tmp/featuremap-rs-target $HOME/.cargo/registry \
+    && /opt/venv/bin/featuremap-rs --version
+
 ##################################################################
 FROM $BASE_IMAGE
 
