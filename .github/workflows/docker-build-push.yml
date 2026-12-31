@@ -85,6 +85,11 @@ on:
         required: false
         type: string
         default: "warn"
+      trivy-timeout:
+        description: "Timeout of the Trivy scans (TRIVY_TIMEOUT, e.g. 15m). Trivy's own default of 5m is too short for the secret scan of large (GPU) images (default: 15m)"
+        required: false
+        type: string
+        default: "15m"
     outputs:
       image-digest:
         description: "Digest (sha256:...) of the pushed image"
@@ -116,6 +121,9 @@ env:
 jobs:
   build:
     runs-on: ${{ inputs.runner }}
+    env:
+      # Read by Trivy itself, so it applies to the scans inside docker-build-scan (pinned @main) as well
+      TRIVY_TIMEOUT: ${{ inputs.trivy-timeout }}
     outputs:
       image-digest: ${{ steps.push.outputs.image_digest }}
       source-sha: ${{ steps.provenance.outputs.source_sha }}
