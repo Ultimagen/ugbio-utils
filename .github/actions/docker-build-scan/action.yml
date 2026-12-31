@@ -348,6 +348,33 @@ runs:
             errors=$((errors + 1))
           fi
         done < "${members}"
+        # A file that is missing altogether is never searched: everything that index.json and the manifests
+        # refer to must be present (and so was verified and searched above).
+        find_member() { grep -m 1 -x -e "$1" -e "./$1" "${members}"; }
+        refs() { local name; name=$(find_member "$1") && member_stream "${name}" | jq -er "$2"; }
+        if ! queue=$(refs index.json '.manifests[].digest'); then
+          echo "::error::Could not read the image index"
+          errors=$((errors + 1))
+        fi
+        while [ -n "${queue}" ]; do
+          digest=${queue%%$'\n'*}
+          queue=${queue#"${digest}"}
+          queue=${queue#$'\n'}
+          # An index lists further manifests; a manifest lists its config and layers
+          if ! nested=$(refs "blobs/sha256/${digest#sha256:}" '(.manifests // empty | .[] | "manifest \(.digest)"), (.config // empty | "blob \(.digest)"), (.layers // empty | .[] | "blob \(.digest)")'); then
+            echo "::error::Manifest ${digest} is missing or unreadable"
+            errors=$((errors + 1))
+            continue
+          fi
+          while read -r kind child; do
+            if [ "${kind}" = manifest ]; then
+              queue+="${queue:+$'\n'}${child}"
+            elif ! find_member "blobs/sha256/${child#sha256:}" > /dev/null; then
+              echo "::error::The image refers to ${child}, which is missing"
+              errors=$((errors + 1))
+            fi
+          done <<< "${nested}"
+        done
         echo "Searched ${searched} archive file(s), ${verified} verified against their digest; ${errors} error(s)"
 
         if [ "${errors}" != 0 ] || [ "${verified}" = 0 ]; then
