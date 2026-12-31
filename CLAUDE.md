@@ -268,8 +268,9 @@ gh run view <run-id>
 - `reports/` - Jupyter-based report generation
 - `dna/`, `flow_format/`, `concordance/` - Specialized modules
 
-**Entry Points:** 7
+**Entry Points:** 9
 - Core processing: `annotate_contig`, `intersect_bed_regions`, `sorter_stats_to_mean_coverage`, `sorter_to_h5`, `convert_h5_to_json`, `collect_existing_metrics`, `generate_report`
+- Alignment with FASTQ-based aligners (TrimAlignSortMeth): `split_reads_for_alignment` (shards of an unaligned BAM/CRAM, mates kept together), `restore_ug_tags` (puts the Ultima tags and header back on bwameth / bwa-mem2 output)
 
 **Optional Extras:**
 - `[vcfbed]` - VCF processing (pybigwig, biopython, truvari, etc.)
