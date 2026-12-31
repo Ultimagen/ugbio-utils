@@ -111,8 +111,19 @@ def alt_contigs(assembly: str, min_insertion: int, min_clip: int) -> list[AltCon
     return out
 
 
-def _overlaps_novel(contig: AltContig, start: int, end: int, min_overlap: int) -> bool:
-    return any(min(end, novel_end) - max(start, novel_start) >= min_overlap for novel_start, novel_end in contig.novel)
+def _novel_overlap(contig: AltContig, start: int, cigar: list[tuple[int, int]]) -> int:
+    """Aligned read bases on the contig's novel sequence; ``cigar``: (length, op) pairs from contig position
+    ``start`` (a deletion from the contig covers no novel base)."""
+    overlap, position = 0, start
+    for length, op in cigar:
+        if op in ALIGNED:
+            overlap += sum(
+                max(0, min(position + length, novel_end) - max(position, novel_start))
+                for novel_start, novel_end in contig.novel
+            )
+        if op in (*ALIGNED, DELETION):
+            position += length
+    return overlap
 
 
 def _read_targets(
@@ -209,7 +220,7 @@ def _rescue_hit(hit, name, read_group, sequence, qualities, contigs, min_mapq, m
     if not hit.is_primary or hit.mapq < min_mapq or not hit.ctg.startswith(CONTIG_PREFIX):
         return None
     contig = contigs[hit.ctg]
-    if not _overlaps_novel(contig, hit.r_st, hit.r_en, min_overlap):
+    if _novel_overlap(contig, hit.r_st, hit.cigar) < min_overlap:
         return None
     reverse = hit.strand < 0
     sam_sequence = revcomp(sequence) if reverse else sequence
@@ -262,11 +273,13 @@ def unplaced_cram(path: str, index: str, output: str) -> None:
         source.close()
 
 
-def _unmapped_reads(path: str, reference: str, *, unplaced_only: bool):
+def _unmapped_reads(path: str, reference: str, *, unplaced_only: bool, index: str | None = None):
     """(name, [(sequence, qualities, read group)]) of the unplaced unmapped reads in their original orientation: the
     two mates of a pair together (read 1 first), any other read alone. ``unplaced_only``: ``path`` holds only them."""
     pending: dict[str, list] = {}
-    with pysam.AlignmentFile(path, reference_filename=reference, check_sq=False) as alignments:
+    with pysam.AlignmentFile(
+        path, reference_filename=reference, check_sq=False, index_filename=None if unplaced_only else index
+    ) as alignments:
         records = alignments.fetch(until_eof=True) if unplaced_only else alignments.fetch("*")
         for record in records:
             if record.reference_id >= 0:
@@ -313,9 +326,9 @@ def rescue(args: argparse.Namespace) -> int:
     return count
 
 
-def _batches(path: str, reference: str, *, unplaced_only: bool):
+def _batches(path: str, reference: str, *, unplaced_only: bool, index: str | None = None):
     batch = []
-    for item in _unmapped_reads(path, reference, unplaced_only=unplaced_only):
+    for item in _unmapped_reads(path, reference, unplaced_only=unplaced_only, index=index):
         batch.append(item)
         if len(batch) == BATCH:
             yield batch
@@ -358,7 +371,7 @@ def _align_and_write(args, contigs: list[AltContig], tmp: str, out: pysam.Alignm
     count = 0
     pending: deque = deque()
     with ThreadPoolExecutor(max_workers=args.threads) as pool:
-        for batch in _batches(reads, args.reference, unplaced_only=unplaced_only):
+        for batch in _batches(reads, args.reference, unplaced_only=unplaced_only, index=args.input_index):
             pending.append(pool.submit(_map_batch, aligner, batch, by_name, args.min_mapq, args.min_novel_overlap))
             if len(pending) > 2 * args.threads:
                 count += write(pending.popleft())

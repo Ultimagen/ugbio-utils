@@ -118,25 +118,32 @@ class Positions:
 
     def __init__(self, records: list[pysam.VariantRecord]):
         self.by_contig: dict[str, list[tuple[int, int]]] = defaultdict(list)  # (position, record index)
+        self.spans: dict[str, list[tuple[int, int, int]]] = defaultdict(list)  # (start, end, record index)
         for index, rec in enumerate(records):
             start, end = span(rec)
             self.by_contig[rec.chrom].extend(((start, index), (end, index)))
+            self.spans[rec.chrom].append((start, end, index))
         for v in self.by_contig.values():
             v.sort()
 
     def near(self, contig: str, start: int, end: int, distance: int) -> bool:
-        v = self.by_contig.get(contig, [])
-        i = bisect.bisect_left(v, (start - distance, -1))
-        return i < len(v) and v[i][0] <= end + distance
+        return bool(self.near_indices(contig, start, end, distance))
 
     def near_indices(self, contig: str, start: int, end: int, distance: int) -> set[int]:
-        """Indices of the records with a start or end within ``distance`` bp of [start, end]."""
+        """Indices of the records with a start or end within ``distance`` bp of [start, end], or that contain it."""
         v = self.by_contig.get(contig, [])
         out = set()
         for i in range(bisect.bisect_left(v, (start - distance, -1)), len(v)):
             if v[i][0] > end + distance:
                 break
             out.add(v[i][1])
+        # a call enclosing the window has no start or end in it; only a call longer than the window can enclose it
+        width = end - start + 2 * distance
+        out.update(
+            index
+            for span_start, span_end, index in self.spans.get(contig, [])
+            if span_end - span_start > width and span_start < start - distance and span_end > end + distance
+        )
         return out
 
 
@@ -221,10 +228,7 @@ def _passes(rec: pysam.VariantRecord) -> bool:
     return list(rec.filter.keys()) in ([], ["PASS"])
 
 
-def merged_header(main: pysam.VariantHeader, calls: pysam.VariantHeader) -> pysam.VariantHeader:
-    if list(main.samples) != list(calls.samples):
-        raise ValueError(f"samples differ: {list(main.samples)} vs {list(calls.samples)}")
-    header = main.copy()
+def _add_missing_declarations(header: pysam.VariantHeader, calls: pysam.VariantHeader) -> None:
     for key, meta in calls.info.items():
         if key not in header.info:
             header.info.add(key, meta.number, meta.type, meta.description)
@@ -234,6 +238,16 @@ def merged_header(main: pysam.VariantHeader, calls: pysam.VariantHeader) -> pysa
     for key in calls.filters:
         if key not in header.filters:
             header.filters.add(key, None, None, calls.filters[key].description)
+    for name, contig in calls.contigs.items():
+        if name not in header.contigs:
+            header.contigs.add(name, length=contig.length)
+
+
+def merged_header(main: pysam.VariantHeader, calls: pysam.VariantHeader) -> pysam.VariantHeader:
+    if list(main.samples) != list(calls.samples):
+        raise ValueError(f"samples differ: {list(main.samples)} vs {list(calls.samples)}")
+    header = main.copy()
+    _add_missing_declarations(header, calls)
     if ADDED_FLAG[0] not in header.info:
         header.info.add(*ADDED_FLAG)
     if REPLACED_FILTER[0] not in header.filters:

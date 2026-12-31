@@ -99,3 +99,44 @@ def test_replaces_partial_main_calls_of_a_larger_call(tmp_path):
     ]
     # above 1: no call replaces another
     assert result("--replace_min_prob", "2") == [(m, ["PASS"], False) for m in ("m1", "m2", "m3", "m4")]
+
+
+def test_a_call_inside_a_passing_call_is_not_added(tmp_path):
+    main = _write(
+        tmp_path / "main.vcf",
+        "chr1 1000 m1 A <DEL> 500 PASS SVTYPE=DEL;END=10000;SVLEN=-9000 GT 0/1",
+    )
+    calls = _write(
+        tmp_path / "calls.vcf",
+        # inside m1, more than 500 bp from both of its ends
+        "chr1 4000 c1 A <DEL> 3000 PASS SVTYPE=DEL;END=4500;SVLEN=-500 GT 0/1",
+        "chr1 40000 c2 A <DEL> 3000 PASS SVTYPE=DEL;END=40100;SVLEN=-100 GT 0/1",
+    )
+    out = str(tmp_path / "out.vcf.gz")
+    add_calls.run(add_calls.parse_args(["--input_vcf", main, "--calls", calls, "--output_vcf", out, "--model", "none"]))
+    with pysam.VariantFile(out) as vcf:
+        assert [r.id for r in vcf] == ["m1", "c2"]
+
+
+def test_contigs_of_added_calls_are_declared(tmp_path):
+    main = _write(tmp_path / "main.vcf")
+    calls_path = tmp_path / "calls.vcf"
+    calls_path.write_text(
+        "\n".join(
+            [
+                HEADER[0],
+                "##contig=<ID=chr1,length=100000>",
+                "##contig=<ID=chr2,length=50000>",
+                *HEADER[2:],
+                "\t".join("chr2 4000 c1 A <DEL> 3000 PASS SVTYPE=DEL;END=4100;SVLEN=-100 GT 0/1".split()),
+            ]
+        )
+        + "\n"
+    )
+    out = str(tmp_path / "out.vcf.gz")
+    add_calls.run(
+        add_calls.parse_args(["--input_vcf", main, "--calls", str(calls_path), "--output_vcf", out, "--model", "none"])
+    )
+    with pysam.VariantFile(out) as vcf:
+        assert vcf.header.contigs["chr2"].length == 50000
+        assert [(r.chrom, r.id) for r in vcf] == [("chr2", "c1")]

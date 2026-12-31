@@ -77,20 +77,33 @@ def _write_inputs(tmp_path):
     return reference, assembly, reads
 
 
-@pytest.mark.parametrize("cram", [False, True])
-def test_rescues_unmapped_reads_of_an_insertion(tmp_path, cram):
+def test_novel_overlap_counts_only_aligned_bases():
+    contig = AltContig("svrescue_0", "chr1", "", 0, ((0, 100), (1, 100), (0, 100)), [(100, 200)])
+    assert rescue_reads._novel_overlap(contig, 50, [(50, 0), (100, 2), (50, 0)]) == 0
+    assert rescue_reads._novel_overlap(contig, 120, [(80, 0)]) == 80
+
+
+@pytest.mark.parametrize("kind", ["bam", "bam_index_elsewhere", "cram"])
+def test_rescues_unmapped_reads_of_an_insertion(tmp_path, kind):
     reference, assembly, reads = _write_inputs(tmp_path)
-    if cram:
+    extra = []
+    if kind == "cram":
         reads_cram = tmp_path / "reads.cram"
         pysam.view("-C", "-T", str(reference), "-o", str(reads_cram), str(reads), catch_stdout=False)
         pysam.index(str(reads_cram))
         reads = reads_cram
+    elif kind == "bam_index_elsewhere":
+        (tmp_path / "index").mkdir()
+        index = tmp_path / "index" / "reads.index.bai"
+        (tmp_path / "reads.bam.bai").rename(index)
+        extra = ["--input_index", str(index)]
     output = tmp_path / "rescued.bam"
     count = rescue_reads.rescue(
         rescue_reads.parse_args(
             [
                 *("--input", str(reads), "--assembly", str(assembly), "--reference", str(reference)),
                 *("--output_bam", str(output), "--threads", "2", "--tmp_dir", str(tmp_path)),
+                *extra,
             ]
         )
     )
