@@ -40,7 +40,7 @@ from ugbio_sv.breakpoints import (
     single_breakends,
     write_vcf,
 )
-from ugbio_sv.geometry import REF_SKIP, parse_cigar, ref_length
+from ugbio_sv.geometry import REF_SKIP, REFPAIR_MAX_GAP, parse_cigar, ref_length
 
 logger = logging.getLogger("sv_link")
 
@@ -64,7 +64,7 @@ NEW_INFO = (
         ".",
         "Float",
         "Allele fraction of the sample: VF / (VF + REF + REFPAIR), BVF for single breakends, without REFPAIR for "
-        "DEL/DUP shorter than 1000 bp; this side and partner side for breakpoints",
+        "DEL/DUP shorter than {refpair_max_gap} bp; this side and partner side for breakpoints",
     ),
     ("LOCAL_LINKED_BY", ".", "String", "Breakend linking information"),
     ("REMOTE_LINKED_BY", ".", "String", "Partner breakend linking information"),
@@ -206,10 +206,12 @@ class Linker:
         records: list[pysam.VariantRecord],
         reference: pysam.FastaFile,
         min_qual: float = MIN_QUAL,
+        refpair_max_gap: int = REFPAIR_MAX_GAP,
     ):
         self.header = header
         self.reference = reference
         self.min_qual = min_qual
+        self.refpair_max_gap = refpair_max_gap
         check_breakends(records)
         names = {r.id for r in records}
         # hard filter unpaired breakpoints
@@ -298,19 +300,21 @@ class Linker:
     def breakpoint_filters(self, breakpoints: list[BreakendRange]) -> None:
         """TAF (this side, partner side) and the filters of breakpoints: strand_bias (short DEL/DUP with a strand bias
         above MAX_ALLOWABLE_SHORT_EVENT_STRAND_BIAS) and cohortMinSize (DEL/DUP/INS shorter than MIN_EVENT_SIZE).
-        REFPAIR is left out of the AF of short DEL/DUP."""
+        REFPAIR is left out of the AF of a DEL/DUP shorter than ``refpair_max_gap``."""
         by_name = {b.name: b for b in breakpoints}
         af = {}
         for b in breakpoints:
             p = by_name[b.partner]
-            af[b.name] = round(self._af(self.records[b.rec], "VF", include_ref_pair=not _is_short_deldup(b, p)), 5)
+            short = _is_short_deldup(b, p, self.refpair_max_gap)
+            af[b.name] = round(self._af(self.records[b.rec], "VF", include_ref_pair=not short), 5)
         for b in breakpoints:
             rec = self.records[b.rec]
             p = by_name[b.partner]
             rec.info["TAF"] = (af[b.name], af[b.partner])
             f = []
             sb = rec.info.get("SB")
-            if sb is not None and _is_short_deldup(b, p) and max(sb, 1 - sb) > MAX_ALLOWABLE_SHORT_EVENT_STRAND_BIAS:
+            short = _is_short_deldup(b, p, SHORT_EVENT_SIZE_THRESHOLD)
+            if sb is not None and short and max(sb, 1 - sb) > MAX_ALLOWABLE_SHORT_EVENT_STRAND_BIAS:
                 f.append("strand_bias")
             event = _gridss_event_type(b, p)
             svlen = abs(b.start - p.start) + len(b.ins_seq) + (-1 if event in ("DEL", "INS") else 1)
@@ -495,7 +499,7 @@ class Linker:
         self.align_breakpoints()
         for key, number, typ, description in NEW_INFO:
             if key not in header.info:
-                header.info.add(key, number, typ, description)
+                header.info.add(key, number, typ, description.format(refpair_max_gap=self.refpair_max_gap))
         for key, description in NEW_FILTERS:
             if key not in header.filters:
                 header.filters.add(key, None, None, description)
@@ -598,9 +602,9 @@ def _shift_info(rec: pysam.VariantRecord, key: str, adjust: int | None) -> None:
     rec.info[key] = tuple(v - adjust for v in values)
 
 
-def _is_short_deldup(b: BreakendRange, p: BreakendRange) -> bool:
-    """Whether a breakpoint is a DEL or DUP (opposite strands, same contig) shorter than SHORT_EVENT_SIZE_THRESHOLD."""
-    return b.strand != p.strand and b.chrom == p.chrom and abs(b.start - p.start) < SHORT_EVENT_SIZE_THRESHOLD
+def _is_short_deldup(b: BreakendRange, p: BreakendRange, size: int) -> bool:
+    """Whether a breakpoint is a DEL or DUP (opposite strands, same contig) shorter than ``size``."""
+    return b.strand != p.strand and b.chrom == p.chrom and abs(b.start - p.start) < size
 
 
 def _gridss_event_type(b: BreakendRange, p: BreakendRange) -> str:
@@ -620,7 +624,7 @@ def run(args: argparse.Namespace) -> str:
     with pysam.VariantFile(args.input) as vcf:
         header, records = vcf.header, list(vcf)
     reference = pysam.FastaFile(args.ref)
-    linker = Linker(header, records, reference, args.min_qual)
+    linker = Linker(header, records, reference, args.min_qual, args.refpair_max_gap)
     out = linker.run()
     path = write_vcf(args.fulloutput, header, out)
     logger.info("%d records written to %s", len(out), path)
@@ -638,6 +642,13 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         default=MIN_QUAL,
         help="Minimum QUAL of the final filter; calls below it get FILTER qual unless rescued by a link "
         "(single breakends: x1000/350). Default %(default)s",
+    )
+    p.add_argument(
+        "--refpair_max_gap",
+        type=int,
+        default=REFPAIR_MAX_GAP,
+        help="The allele fraction leaves out REFPAIR for a DEL/DUP shorter than this; use the sv_annotate value. "
+        "Default %(default)s",
     )
     return p.parse_args(argv)
 

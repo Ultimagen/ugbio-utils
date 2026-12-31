@@ -21,6 +21,7 @@ from pathlib import Path
 import pysam
 import pytest
 from ugbio_sv import convert, link
+from ugbio_sv.breakpoints import breakpoint_breakends
 
 RES = Path(__file__).parent.parent / "resources" / "sv_link_fixture"
 GRIPSS = Path(__file__).parent.parent / "resources" / "sv_convert_gripss_fixture"
@@ -115,3 +116,36 @@ def test_sv_convert_gripss_matches_r(tmp_path):
     assert any(len(r[3]) > 1 for r in r_records)  # short DEL: REF from the reference
     assert records == r_records
     assert header == r_header
+
+
+@pytest.mark.parametrize("max_gap", [None, 0, 100, 10**9])
+def test_sv_link_refpair_max_gap(tmp_path, reference, max_gap):
+    """TAF counts REFPAIR for a DEL/DUP of at least --refpair_max_gap (default 1000) and for every other breakpoint."""
+    annotated, out = tmp_path / "annotated.vcf", tmp_path / "linked.vcf"
+    refpair = 10
+    with (
+        pysam.VariantFile(str(RES / "fixture.ann.vcf.gz")) as vcf,
+        pysam.VariantFile(str(annotated), "w", header=vcf.header) as edited,
+    ):
+        for rec in vcf:  # the fixture is single-end: REFPAIR is 0
+            rec.samples[0]["REFPAIR"] = refpair
+            edited.write(rec)
+    option = [] if max_gap is None else ["--refpair_max_gap", str(max_gap)]
+    link.main(["--input", str(annotated), "--fulloutput", str(out), "--ref", str(reference), *option])
+    limit = 1000 if max_gap is None else max_gap
+    with pysam.VariantFile(str(out)) as vcf:
+        assert f"shorter than {limit} bp" in vcf.header.info["TAF"].description
+        breakpoints = {b.name: b for b in breakpoint_breakends(list(vcf))}
+    n_short = 0
+    with pysam.VariantFile(str(out)) as vcf:
+        for rec in vcf:
+            b = breakpoints.get(rec.id)
+            if b is None or "NNNN" in rec.alts[0]:  # joined insertions keep the TAF of their single breakends
+                continue
+            p = breakpoints[b.partner]
+            short = b.chrom == p.chrom and b.strand != p.strand and abs(b.start - p.start) < limit
+            n_short += short
+            sample = rec.samples[0]
+            depth = sample["VF"] + sample["REF"] + (0 if short else refpair)
+            assert rec.info["TAF"][0] == pytest.approx(sample["VF"] / depth if depth else 0, abs=1e-4)
+    assert (n_short > 0) == (limit > 0)

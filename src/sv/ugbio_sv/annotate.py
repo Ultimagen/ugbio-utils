@@ -49,6 +49,7 @@ from ugbio_sv.evidence import Config, Evidence, EvidenceFactory, ReferenceCache
 from ugbio_sv.geometry import (
     BWD,
     FWD,
+    REFPAIR_MAX_GAP,
     Breakend,
     Breakpoint,
     aligned_blocks,
@@ -59,15 +60,9 @@ MAX_CALLS_PER_CHUNK = 5000
 logger = logging.getLogger("sv_annotate")
 
 READ_WINDOW_PAD = 50
-# a pair spanning a break is found from its left read, up to this many bases before the break; a supporting pair
-# further away is still counted through the supporting fragments
-PAIR_PAD = 2000
-# AF leaves out the spanning pairs for breakpoints shorter than this: a pair spanning a short event looks normal
-# whether or not it carries the variant (sv_link uses the same size)
-REFPAIR_MIN_EVENT_SIZE = 1000
-# REFPAIR leaves out the pairs with a longer gap between the mates: chimeric pairs, and pairs that carry an event for
-# which AF uses REFPAIR. Must be below PAIR_PAD, so that REFPAIR does not depend on the size of the merged windows
-REFPAIR_MAX_GAP = REFPAIR_MIN_EVENT_SIZE
+# a pair spanning a break is found from its left read, up to refpair_max_gap + this many bases before the break: the
+# margin is for calls whose position moves after the windows are set
+PAIR_PAD_MARGIN = 1000
 TWO_BASE_BREAK_WIDTH = 2
 
 
@@ -179,11 +174,13 @@ class SampleCoverage:
         *,
         category: int,
         filter_duplicates: bool = True,
+        refpair_max_gap: int = REFPAIR_MAX_GAP,
     ):
         self.category = category  # sample column
         self._names = names
         self._windows = windows
         self._filter_duplicates = filter_duplicates
+        self._refpair_max_gap = refpair_max_gap
         self._current: tuple | None = None  # the last window: (tid, start, end, reads, pairs)
         self._bam = pysam.AlignmentFile(path, reference_filename=reference)
         check_contig_order(path, self._bam.references, names)
@@ -192,7 +189,7 @@ class SampleCoverage:
         """One window ``first``..``last`` read from ``fetch_start``: the reads (start, end, name) and the pairs (gap
         start, gap end, name). Every mapped non-duplicate record counts, secondary and supplementary too; a pair
         counts once, from its left read, when it looks normal: the left read is forward and the right one reverse, with
-        a gap of at most REFPAIR_MAX_GAP."""
+        a gap of at most ``refpair_max_gap``."""
         reads, pairs = [], []
         for read in self._bam.fetch(self._names[tid], fetch_start, last):
             if read.is_unmapped or (self._filter_duplicates and read.is_duplicate):
@@ -202,7 +199,7 @@ class SampleCoverage:
             if read.is_paired and not read.mate_is_unmapped and read.next_reference_id == read.reference_id:
                 mate = read.next_reference_start + 1
                 forward_reverse = not read.is_reverse and read.mate_is_reverse
-                if forward_reverse and re_ < mate <= re_ + REFPAIR_MAX_GAP:
+                if forward_reverse and re_ < mate <= re_ + self._refpair_max_gap:
                     pairs.append((re_, mate, name))
         return (tid, first, last, _spans(reads), _spans(pairs))
 
@@ -210,8 +207,8 @@ class SampleCoverage:
         """The window that contains positions ``first``..``last``, read from the file unless it is the last one."""
         window = self._windows.find(tid, first, last)
         if window is None:  # a span outside the windows (e.g. a call whose CI grew after the position update)
-            # pairs spanning the window start up to PAIR_PAD before it
-            return self._window(tid, first, last, max(0, first - 1 - PAIR_PAD))
+            # pairs spanning the window start before it
+            return self._window(tid, first, last, max(0, first - 1 - self._refpair_max_gap - PAIR_PAD_MARGIN))
         if self._current is None or self._current[:3] != (tid, *window):
             self._current = None  # release it before the next one is read
             self._current = self._window(tid, *window, window[0] - 1)
@@ -658,12 +655,12 @@ def _sw_overhang(query: str, target: str, tail: int) -> int:
     return max(0, tail - (len(query) - 1 - r.end_query))
 
 
-def annotate_allele_fraction(ann: Annotation) -> None:
+def annotate_allele_fraction(ann: Annotation, refpair_max_gap: int = REFPAIR_MAX_GAP) -> None:
     """AF per sample: variant fragments / (variant fragments + REF + REFPAIR), without REFPAIR for breakpoints smaller
-    than REFPAIR_MIN_EVENT_SIZE."""
+    than ``refpair_max_gap``."""
     bp = isinstance(ann.bs, Breakpoint)
     size = ann.bs.event_size() if bp else None
-    ignore_rp = size is not None and size < REFPAIR_MIN_EVENT_SIZE
+    ignore_rp = size is not None and size < refpair_max_gap
     for f in ann.fmt:
         var = f["VF" if bp else "BVF"]
         ref = f["REF"] + (0 if ignore_rp else f["REFPAIR"])
@@ -699,11 +696,11 @@ HEADER_FIELDS = {
 DEPTH_FIELDS = {
     "REF": "Fragments with a read mapped across this breakend that do not support the call",
     "REFPAIR": "Read pairs with mates on both sides of this breakend, in forward-reverse orientation and at most "
-    f"{REFPAIR_MAX_GAP} bases apart, that do not support the call and have no read across it",
+    "{refpair_max_gap} bases apart, that do not support the call and have no read across it",
 }
 
 
-def build_header(template: pysam.VariantHeader) -> pysam.VariantHeader:
+def build_header(template: pysam.VariantHeader, refpair_max_gap: int = REFPAIR_MAX_GAP) -> pysam.VariantHeader:
     """The output header: the contigs and the INFO/FORMAT/FILTER definitions of HEADER_FIELDS from the candidate VCF
     (REF / REFPAIR from DEPTH_FIELDS), and its samples. Raises when the candidate VCF lacks a definition."""
     fields = {(kind, key) for kind, keys in HEADER_FIELDS.items() for key in keys.split()}
@@ -712,7 +709,8 @@ def build_header(template: pysam.VariantHeader) -> pysam.VariantHeader:
         key = (rec.type, rec.get("ID"))
         if rec.type in {"INFO", "FORMAT"} and key[1] in DEPTH_FIELDS:
             fields.discard(key)
-            header.add_line(f'##{rec.type}=<ID={key[1]},Number=1,Type=Integer,Description="{DEPTH_FIELDS[key[1]]}">')
+            description = DEPTH_FIELDS[key[1]].format(refpair_max_gap=refpair_max_gap)
+            header.add_line(f'##{rec.type}=<ID={key[1]},Number=1,Type=Integer,Description="{description}">')
         elif rec.type in {"CONTIG", "GENERIC"} or key in fields:
             header.add_record(rec)
             fields.discard(key)
@@ -777,9 +775,9 @@ def write_record(  # noqa: C901, PLR0912
 
 
 # ---------------------------------------------------------------------------------------------- main
-def window_pad(config: Config) -> int:
+def window_pad(config: Config, refpair_max_gap: int) -> int:
     """The bases around a call in which its evidence and fragment depth are read."""
-    return config.breakend_margin + READ_WINDOW_PAD + PAIR_PAD
+    return config.breakend_margin + READ_WINDOW_PAD + refpair_max_gap + PAIR_PAD_MARGIN
 
 
 def run(args: argparse.Namespace) -> None:
@@ -787,7 +785,7 @@ def run(args: argparse.Namespace) -> None:
     with pysam.FastaFile(args.reference) as fasta:
         tid_of = {n: i for i, n in enumerate(fasta.references)}
     calls = load_calls(args.input_vcf, tid_of)
-    annotate_calls(args, calls, call_windows(calls, window_pad(Config())))
+    annotate_calls(args, calls, call_windows(calls, window_pad(Config(), args.refpair_max_gap)))
 
 
 def annotate_calls(args: argparse.Namespace, calls: list[Call], windows: IntervalSet) -> None:
@@ -801,7 +799,7 @@ def annotate_calls(args: argparse.Namespace, calls: list[Call], windows: Interva
     blacklist = IntervalSet.from_bed(args.blacklist, tid_of) if args.blacklist else IntervalSet()
     with pysam.VariantFile(args.input_vcf) as template:
         categories = sample_categories(template.header, args.input, args.reference)
-        header = build_header(template.header)
+        header = build_header(template.header, args.refpair_max_gap)
     logger.info("%d candidate calls (%d owned)", len(calls), sum(c.owned for c in calls))
 
     # assembly evidence
@@ -828,13 +826,19 @@ def annotate_calls(args: argparse.Namespace, calls: list[Call], windows: Interva
     annotations.sort(key=lambda a: (a.bs.local.tid, a.bs.local.nominal, a.call.order))
     scans = [
         SampleCoverage(
-            path, args.reference, names, windows, category=category, filter_duplicates=config.filter_duplicates
+            path,
+            args.reference,
+            names,
+            windows,
+            category=category,
+            filter_duplicates=config.filter_duplicates,
+            refpair_max_gap=args.refpair_max_gap,
         )
         for path, category in zip(args.input, categories, strict=True)
     ]
     for ann in annotations:
         annotate_reference_coverage(ann, scans)
-        annotate_allele_fraction(ann)
+        annotate_allele_fraction(ann, args.refpair_max_gap)
     for scan in scans:
         scan.close()
 
@@ -856,6 +860,14 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     p.add_argument("--output_vcf", required=True, help="Output VCF (.vcf.gz: bgzip-compressed, with a .tbi index)")
     p.add_argument("--blacklist", help="BED of regions to ignore evidence from")
     p.add_argument("--processes", type=int, default=1, help="annotate genome chunks in this many processes")
+    p.add_argument(
+        "--refpair_max_gap",
+        type=int,
+        default=REFPAIR_MAX_GAP,
+        help="Largest gap (bases) between the mates of a normal read pair. REFPAIR counts only pairs up to it, and AF "
+        "leaves out REFPAIR for events shorter than it. Raise it for libraries with long fragments, in sv_link too. "
+        "Default %(default)s",
+    )
     return p.parse_args(argv)
 
 
@@ -924,7 +936,7 @@ def run_parallel(args: argparse.Namespace) -> None:
     calls = load_calls(args.input_vcf, tid_of)
     order = {c.id: c.order for c in calls}
     n_chunks = max(CHUNKS_PER_PROCESS * args.processes, math.ceil(len(calls) / MAX_CALLS_PER_CHUNK))
-    chunks = split_calls(calls, n_chunks, window_pad(Config()))
+    chunks = split_calls(calls, n_chunks, window_pad(Config(), args.refpair_max_gap))
     logger.info("%d calls in %d chunks over %d processes", len(calls), len(chunks), args.processes)
     with tempfile.TemporaryDirectory(
         prefix="sv_annotate.", dir=os.path.dirname(os.path.abspath(args.output_vcf))

@@ -314,15 +314,16 @@ def test_paired_end_reference_pairs(tmp_path):
     for r in records:
         assert r.info["REF"] == r.samples[0]["REF"] == ref
         assert r.info["REFPAIR"] == r.samples[0]["REFPAIR"] == N_PAIR
-        # the 200 bp deletion is shorter than REFPAIR_MIN_EVENT_SIZE, so REFPAIR is left out of AF
+        # the 200 bp deletion is shorter than REFPAIR_MAX_GAP, so REFPAIR is left out of AF
         assert r.samples[0]["AF"][0] == pytest.approx(n_support / (n_support + ref), abs=1e-3)
 
 
-def test_discordant_pairs_are_not_reference_pairs(tmp_path):
-    """REFPAIR counts forward-reverse pairs with up to REFPAIR_MAX_GAP between the mates, whatever the size of the
+@pytest.mark.parametrize("gap", [annotate.REFPAIR_MAX_GAP, 1500])
+def test_discordant_pairs_are_not_reference_pairs(tmp_path, gap):
+    """REFPAIR counts forward-reverse pairs with up to refpair_max_gap between the mates, whatever the size of the
     window they are read in."""
     s = make_synthetic(tmp_path)
-    left_end, gap = DEL_START - 50, annotate.REFPAIR_MAX_GAP
+    left_end = DEL_START - 50
     with pysam.AlignmentFile(str(s["reads"])) as bam:
         header, reads = bam.header, list(bam)
     reverse, mate_reverse = 16, 32
@@ -337,10 +338,28 @@ def test_discordant_pairs_are_not_reference_pairs(tmp_path):
     _write_bam(s["reads"], header, reads)
     for pad in (100, 2500):
         windows = annotate.IntervalSet({0: [(DEL_START - pad, DEL_START + pad)]})
-        scan = annotate.SampleCoverage(str(s["reads"]), str(s["fa"]), ["chr1"], windows, category=0)
+        scan = annotate.SampleCoverage(
+            str(s["reads"]), str(s["fa"]), ["chr1"], windows, category=0, refpair_max_gap=gap
+        )
         _, pairs = scan.spans(0, DEL_START, DEL_START)
         scan.close()
         assert [name for _, _, name in pairs] == ["normal"]
+
+
+@pytest.mark.parametrize("processes", ["1", "2"])
+def test_refpair_max_gap_option(tmp_path, processes):
+    """--refpair_max_gap sets which pairs REFPAIR counts and from which event size AF uses it."""
+    s = make_synthetic(tmp_path, paired=True)
+    support = N_SPLIT + N_INDEL
+    for max_gap in (DEL_END - DEL_START - 10, 5000):  # below and above the size of the deletion
+        records = _annotate(s, "--processes", processes, "--refpair_max_gap", str(max_gap)).values()
+        assert len(records) == 2
+        for r in records:
+            assert r.info["REFPAIR"] == N_PAIR
+            reference = N_REF + (N_PAIR if max_gap < DEL_END - DEL_START else 0)
+            assert r.samples[0]["AF"][0] == pytest.approx(support / (support + reference), abs=1e-3)
+        with pysam.VariantFile(str(s["out"])) as vcf:
+            assert f"at most {max_gap} bases apart" in vcf.header.info["REFPAIR"].description
 
 
 def _split_bam(path, parts):

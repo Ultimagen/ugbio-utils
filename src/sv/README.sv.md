@@ -14,7 +14,8 @@ sample reads are not evidence; they give the fragment depth at the break and so 
 REF is the reads across the break and REFPAIR the pairs spanning it, both without the supporting fragments (counted
 by read name). AF = VF / (VF + REF + REFPAIR), without REFPAIR for events shorter than 1000 bases. REFPAIR counts only
 pairs that look normal: the left read forward, the right read reverse, and at most 1000 bases between them. Other pairs
-are chimeric or carry an event, so they do not support the reference. No insert size distribution is needed.
+are chimeric or carry an event, so they do not support the reference. `--refpair_max_gap` sets both limits: raise it for
+a library with longer fragments, to the same value in `sv_annotate` and `sv_link`.
 
 The assemblies of a breakpoint are often anchored on one side only. GRIDSS covers the other side with split reads;
 here that side would get QUAL 0, and GRIPSS would drop the whole breakpoint. So the two breakends of a breakpoint
