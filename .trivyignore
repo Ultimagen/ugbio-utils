@@ -1,1 +1,5 @@
 AVD-DS-0002
+
+# pyarrow 17.0.0 bundled Brotli (CRITICAL, fixed only in pyarrow>=26.0.1, which needs NumPy 2; core pins numpy<2).
+# Temporary exemption until the NumPy 2 migration; only pq.read_schema on local files is used.
+CVE-2026-111497
