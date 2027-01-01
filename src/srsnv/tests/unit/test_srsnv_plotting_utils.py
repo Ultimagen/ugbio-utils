@@ -788,6 +788,8 @@ MIXED_EXPECTED_H5_KEYS = {
     "/run_info_table",
     "/run_info_table_mixed_start",
     "/run_quality_summary_table",
+    "/run_quality_summary_table_absolute",
+    "/run_quality_summary_table_absolute_mixed_start",
     "/run_quality_summary_table_mixed_start",
     "/run_quality_table",
     "/run_quality_table_display",
